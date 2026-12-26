@@ -41,7 +41,7 @@ NUGET_PACKAGES="$NUGET_PACKAGES" \
   -o "$STAGE/engine" \
   -p:EnableWindowsTargeting=true \
   -p:RuntimeFrameworkVersion=10.0.15 \
-  -p:Version=0.4.1 \
+  -p:Version=0.1.0 \
   -p:ContinuousIntegrationBuild=true \
   -p:DebugType=None \
   -p:DebugSymbols=false
