@@ -583,13 +583,18 @@ impl Core {
         shadowless_diagnostics::write_bundle(dest, &entries).map_err(|e| contracts::BackendError::Transient(format!("could not write the diagnostics bundle: {}", e.kind())))
     }
 
-    /// With `game_folders` on, moves a just-saved clip into `<clips>/<game>/`; any failure keeps the clip where it is.
+    /// With `game_folders` on (default), moves a just-saved clip into `<clips>/<game>/` (or `<clips>/Desktop/`
+    /// when no game is detected); any failure keeps the clip where it is.
     fn file_clip(&mut self, path: std::path::PathBuf) -> std::path::PathBuf {
-        if self.settings.game_folders != Some(true) || self.media.editing() {
+        if self.settings.game_folders == Some(false) || self.media.editing() {
             return path;
         }
-        let (Some(detect), Some(clips)) = (&self.game_detector, &self.clips_dir) else { return path };
-        let Some(game) = detect() else { return path };
+        let Some(clips) = &self.clips_dir else { return path };
+        let game = self
+            .game_detector
+            .as_ref()
+            .and_then(|detect| detect())
+            .unwrap_or_else(|| "Desktop".to_owned());
         let result = (|| -> Result<_, shadowless_media::MediaError> {
             let history = self.recovery_config().open(clips)?.list()?;
             Ok(crate::game_folders::file_into_game_folder(clips, &path, &game, |candidate| {

@@ -17,7 +17,8 @@ use std::time::{Duration, Instant};
 const APPLICATION_ID: &str = "1571906955054948393";
 const MAX_PAYLOAD: usize = 64 * 1024;
 const IO_TIMEOUT: Duration = Duration::from_secs(10);
-const LARGE_IMAGE: &str = "https://raw.githubusercontent.com/Zefth051/Shadowless/1af4b46fece262eac5446581db52d5f8dee14756/linux/app/assets/shadowless-moon.png";
+const RECONNECT_BACKOFF: Duration = Duration::from_secs(10);
+const LARGE_IMAGE: &str = "https://raw.githubusercontent.com/Zefth051/Shadowless/main/apps/shadowless-app/assets/shadowless-256.png";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PresenceState {
@@ -129,12 +130,18 @@ fn read_frame(stream: &mut impl Read) -> io::Result<(u32, Vec<u8>)> {
 }
 
 pub fn activity_command(nonce: &str, pid: u32, state: PresenceState, game: Option<&str>) -> String {
-    let activity = match (state, game) {
-        (PresenceState::Idle, _) | (_, None) => serde_json::Value::Null,
-        (state, Some(game)) => {
-            let game: String = game.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(100).collect();
+    let activity = match state {
+        PresenceState::Idle => serde_json::Value::Null,
+        state => {
+            let details = match game.map(|g| g.split_whitespace().collect::<Vec<_>>().join(" ")) {
+                Some(g) if !g.is_empty() => {
+                    let g: String = g.chars().take(100).collect();
+                    format!("{} \"{g}\"", state.text())
+                }
+                _ => state.text().to_owned(),
+            };
             serde_json::json!({
-                "details": format!("{} \"{}\"", state.text(), game),
+                "details": details,
                 "assets": { "large_image": LARGE_IMAGE, "large_text": "Shadowless" },
             })
         }
@@ -157,6 +164,7 @@ fn socket_paths() -> Vec<PathBuf> {
         if let Some(rt) = std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from).filter(|p| p.is_absolute()) {
             dirs.push(rt.join("app/com.discordapp.Discord"));
             dirs.push(rt.join("app/com.discordapp.DiscordCanary"));
+            dirs.push(rt.join("snap.discord"));
         }
         dirs.dedup();
     }
@@ -170,14 +178,21 @@ type DiscordStream = PipeStream;
 
 #[cfg(unix)]
 fn open_discord_stream() -> io::Result<DiscordStream> {
-    let path = socket_paths()
-        .into_iter()
-        .find(|p| p.exists())
-        .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "Discord is not running"))?;
-    let stream = DiscordStream::connect(path)?;
-    stream.set_read_timeout(Some(IO_TIMEOUT))?;
-    stream.set_write_timeout(Some(IO_TIMEOUT))?;
-    Ok(stream)
+    let mut last_err = io::Error::new(io::ErrorKind::NotFound, "Discord is not running");
+    for path in socket_paths() {
+        if !path.exists() {
+            continue;
+        }
+        match DiscordStream::connect(&path) {
+            Ok(stream) => {
+                stream.set_read_timeout(Some(IO_TIMEOUT))?;
+                stream.set_write_timeout(Some(IO_TIMEOUT))?;
+                return Ok(stream);
+            }
+            Err(err) => last_err = err,
+        }
+    }
+    Err(last_err)
 }
 
 #[cfg(windows)]
@@ -321,7 +336,7 @@ fn run(shared: &Shared, detect: &dyn Fn() -> Option<String>, poll: Duration) {
             game = if enabled { detect() } else { None };
             next_detect = Instant::now() + poll;
         }
-        let wanted = if enabled && game.is_some() && state != PresenceState::Idle { (state, game.clone()) } else { (PresenceState::Idle, None) };
+        let wanted = if enabled && state != PresenceState::Idle { (state, game.clone()) } else { (PresenceState::Idle, None) };
         if sent.as_ref() == Some(&wanted) || (sent.is_none() && wanted.0 == PresenceState::Idle) {
             continue;
         }
@@ -332,7 +347,7 @@ fn run(shared: &Shared, detect: &dyn Fn() -> Option<String>, poll: Duration) {
             match Connection::open() {
                 Ok(c) => connection = Some(c),
                 Err(_) => {
-                    next_connect = Instant::now() + Duration::from_secs(30);
+                    next_connect = Instant::now() + RECONNECT_BACKOFF;
                     continue;
                 }
             }
@@ -342,7 +357,7 @@ fn run(shared: &Shared, detect: &dyn Fn() -> Option<String>, poll: Duration) {
             Err(_) => {
                 connection = None;
                 sent = None;
-                next_connect = Instant::now() + Duration::from_secs(30);
+                next_connect = Instant::now() + RECONNECT_BACKOFF;
             }
         }
     }
@@ -390,6 +405,10 @@ mod tests {
     fn activity_text_matches_the_existing_client() {
         let v: serde_json::Value = serde_json::from_str(&activity_command("n", 1, PresenceState::InstantClip, Some("Elden  Ring"))).unwrap();
         assert_eq!(v["args"]["activity"]["details"], "Clipping \"Elden Ring\"");
+        assert_eq!(v["args"]["activity"]["assets"]["large_image"], LARGE_IMAGE);
+        assert!(LARGE_IMAGE.ends_with("/Zefth051/Shadowless/main/apps/shadowless-app/assets/shadowless-256.png"));
+        let desktop: serde_json::Value = serde_json::from_str(&activity_command("n", 1, PresenceState::Recording, None)).unwrap();
+        assert_eq!(desktop["args"]["activity"]["details"], "Recording");
         let v: serde_json::Value = serde_json::from_str(&activity_command("n", 1, PresenceState::Idle, Some("G"))).unwrap();
         assert!(v["args"]["activity"].is_null());
         assert!(frame(1, &vec![0; MAX_PAYLOAD + 1]).is_none());

@@ -47,7 +47,7 @@ pub struct Settings {
     /// With exactly one app track, the system track excludes that app (no duplicated audio). Applies at launch.
     pub isolate_apps: Option<bool>,
     pub audio: audio::AudioPreferences,
-    /// File each saved clip into a subfolder named after the focused known game (off by default).
+    /// File each saved clip into a subfolder named after the focused known game, or `Desktop` when none is focused (on by default).
     pub game_folders: Option<bool>,
     pub(crate) clip_while_recording: ClipWhileRecording,
     /// Stored triggers in `shortcuts::IDS` order; `None` = default.

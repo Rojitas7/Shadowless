@@ -177,44 +177,70 @@ pub fn mode_of(file: &str) -> &'static str {
     if starts("Recording_") { "Recording" } else if starts("Replay_") { "Instant Replay" } else { "Clip" }
 }
 
-pub fn scan_clips(directory: &Path) -> io::Result<Vec<ClipFile>> {
-    let mut clips = Vec::new();
+fn is_video_file(path: &Path) -> bool {
+    path.extension()
+        .and_then(|extension| extension.to_str())
+        .is_some_and(|extension| {
+            ["mp4", "mkv", "webm"]
+                .iter()
+                .any(|video| extension.eq_ignore_ascii_case(video))
+        })
+}
+
+fn scan_dir_level(directory: &Path, game: &str, clips: &mut Vec<ClipFile>) -> io::Result<()> {
     let entries = match fs::read_dir(directory) {
         Ok(entries) => entries,
-        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(clips),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(()),
         Err(err) => return Err(err),
     };
     for entry in entries {
         let entry = entry?;
         let path = entry.path();
-        let video = path
-            .extension()
-            .and_then(|extension| extension.to_str())
-            .is_some_and(|extension| {
-                ["mp4", "mkv", "webm"]
-                    .iter()
-                    .any(|video| extension.eq_ignore_ascii_case(video))
-            });
-        if !video {
+        let file_name = path
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        if file_name.is_empty() || file_name.starts_with('.') {
             continue;
         }
-        let metadata = match entry.metadata() {
-            Ok(metadata) if metadata.is_file() => metadata,
-            Ok(_) => continue,
+        let meta = match fs::symlink_metadata(&path) {
+            Ok(meta) => meta,
             Err(err) if err.kind() == io::ErrorKind::NotFound => continue,
             Err(err) => return Err(err),
         };
-        let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-        let mode = mode_of(&name);
+        if meta.file_type().is_symlink() {
+            continue;
+        }
+        if meta.is_dir() {
+            if game.is_empty() {
+                scan_dir_level(&path, &file_name, clips)?;
+            }
+            continue;
+        }
+        if !meta.is_file() || !is_video_file(&path) {
+            continue;
+        }
+        let name = if game.is_empty() {
+            file_name.clone()
+        } else {
+            format!("{game}/{file_name}")
+        };
+        let mode = mode_of(&file_name);
         clips.push(ClipFile {
             path,
             name,
-            game: String::new(),
+            game: game.to_owned(),
             mode,
-            bytes: metadata.len(),
-            modified: metadata.modified()?,
+            bytes: meta.len(),
+            modified: meta.modified()?,
         });
     }
+    Ok(())
+}
+
+pub fn scan_clips(directory: &Path) -> io::Result<Vec<ClipFile>> {
+    let mut clips = Vec::new();
+    scan_dir_level(directory, "", &mut clips)?;
     clips.sort_unstable_by(|a, b| {
         (Reverse(a.modified), &a.path).cmp(&(Reverse(b.modified), &b.path))
     });
@@ -330,19 +356,26 @@ mod tests {
             file.set_times(FileTimes::new().set_modified(modified))
                 .unwrap();
         }
-        fs::create_dir(dir.path().join("directory.mp4")).unwrap();
-        fs::write(dir.path().join("directory.mp4/hidden.mp4"), []).unwrap();
+        fs::create_dir(dir.path().join("Elden Ring")).unwrap();
+        let nested = File::create(dir.path().join("Elden Ring/Replay_boss.mp4")).unwrap();
+        nested.set_len(99).unwrap();
+        nested.set_times(FileTimes::new().set_modified(mtime(250))).unwrap();
+        fs::create_dir(dir.path().join(".hidden")).unwrap();
+        fs::write(dir.path().join(".hidden/skip.mp4"), []).unwrap();
+        fs::create_dir(dir.path().join("Elden Ring/too-deep")).unwrap();
+        fs::write(dir.path().join("Elden Ring/too-deep/skip.mp4"), []).unwrap();
         #[cfg(unix)]
         std::os::unix::fs::symlink("old.mp4", dir.path().join("link.mkv")).unwrap();
 
         let clips = scan_clips(dir.path()).unwrap();
-        let names: Vec<_> = clips
-            .iter()
-            .map(|clip| clip.path.file_name().unwrap())
-            .collect();
-        assert_eq!(names, ["a.MKV", "b.webm", "old.mp4"]);
-        assert_eq!(clips[0].bytes, 42);
-        assert_eq!(clips[0].modified, mtime(200));
-        assert!(scan_clips(&dir.path().join("missing")).is_err());
+        let names: Vec<_> = clips.iter().map(|clip| clip.name.as_str()).collect();
+        assert_eq!(names, ["Elden Ring/Replay_boss.mp4", "a.MKV", "b.webm", "old.mp4"]);
+        assert_eq!(clips[0].game, "Elden Ring");
+        assert_eq!(clips[0].mode, "Instant Replay");
+        assert_eq!(clips[0].bytes, 99);
+        assert_eq!(clips[1].game, "");
+        assert_eq!(clips[1].bytes, 42);
+        assert_eq!(clips[1].modified, mtime(200));
+        assert!(scan_clips(&dir.path().join("missing")).unwrap().is_empty());
     }
 }

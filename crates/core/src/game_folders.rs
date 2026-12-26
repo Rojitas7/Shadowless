@@ -522,4 +522,46 @@ mod tests {
         assert!(clips.join("Replay_1.mp4").is_file());
         assert!(shadowless_media::marker_sidecar_path(&clips.join("Replay_1.mp4")).is_file());
     }
+
+    mod pbt {
+        use super::*;
+        use proptest::prelude::*;
+
+        proptest! {
+            #[test]
+            fn folder_name_invariants_and_idempotence(raw in ".*") {
+                if let Some(name) = folder_name(&raw) {
+                    prop_assert!(!name.is_empty());
+                    prop_assert!(name.len() <= 255);
+                    prop_assert!(name.chars().count() <= 64);
+                    prop_assert!(!name.chars().any(|c| c.is_control() || matches!(c, '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|')));
+                    prop_assert!(!name.starts_with('.') && !name.ends_with('.'));
+                    prop_assert_eq!(name.trim(), name.as_str());
+                    prop_assert_ne!(name.as_str(), ".");
+                    prop_assert_ne!(name.as_str(), "..");
+                    prop_assert!(!is_reserved_device(&name));
+                    // Idempotence: sanitizing an already-sanitized name produces the exact same string.
+                    let again = folder_name(&name);
+                    prop_assert_eq!(again.as_deref(), Some(name.as_str()));
+                }
+            }
+
+            #[test]
+            fn folder_name_rejects_dots_and_whitespace_only(raw in "[. \t\r\n/\\\\:*?\"<>|]{0,80}") {
+                prop_assert_eq!(folder_name(&raw), None);
+            }
+
+            #[test]
+            fn folder_name_rejects_windows_reserved_devices(
+                stem in prop_oneof![
+                    Just("CON"), Just("con"), Just("PRN"), Just("aux"), Just("NUL"),
+                    Just("COM1"), Just("com9"), Just("LPT1"), Just("lpt9"),
+                ],
+                ext in "(\\.[a-zA-Z0-9]{0,5})?"
+            ) {
+                let candidate = format!("{stem}{ext}");
+                prop_assert_eq!(folder_name(&candidate), None);
+            }
+        }
+    }
 }

@@ -675,18 +675,22 @@ fn saved_clip_is_filed_under_the_focused_game_only_when_enabled() {
     std::fs::write(&clip, b"x").unwrap();
     let (core, _inbox) = Core::new(Box::new(MockBackend::new("/mock".into())), AudioPlan::Mixed).unwrap();
     let mut core = core.with_clips_dir(dir.clone()).with_game_detector(|| Some("Test: Game".to_owned()));
-    // off by default: untouched
+    // off explicitly: untouched
+    core.settings.set("game_folders", "off").unwrap();
     assert_eq!(core.file_clip(clip.clone()), clip);
+    // on: files into detected game folder
     core.settings.set("game_folders", "on").unwrap();
     let moved = core.file_clip(clip.clone());
     assert_eq!(moved, dir.join("Test Game").join("clip-1.mp4"));
     assert!(moved.exists() && !clip.exists());
-    // no focused game: untouched
+    // no focused game: files into Desktop subfolder
     let other = dir.join("clip-2.mp4");
     std::fs::write(&other, b"y").unwrap();
     let mut core = core.with_game_detector(|| None);
-    assert_eq!(core.file_clip(other.clone()), other);
-    assert_eq!(core.saved_title(&other), "Clip saved", "not filing is not a failure");
+    let moved_desktop = core.file_clip(other.clone());
+    assert_eq!(moved_desktop, dir.join("Desktop").join("clip-2.mp4"));
+    assert!(moved_desktop.exists() && !other.exists());
+    assert_eq!(core.saved_title(&moved_desktop), "Clip saved", "filing into Desktop is not a failure");
     // a path outside the clips dir is never moved
     let outside = std::env::temp_dir().join(format!("shadowless-outside-{}.mp4", std::process::id()));
     std::fs::write(&outside, b"z").unwrap();
