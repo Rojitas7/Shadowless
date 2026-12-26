@@ -1,4 +1,4 @@
-Arch package glib2 2.90.2-1.1 ships no files under /usr/share/licenses/glib2/.
+Arch package glib2 2.90.3-1.1 ships no files under /usr/share/licenses/glib2/.
 Declared licence: LGPL-2.1-or-later
 Standard SPDX texts for the declared identifiers were copied from the Arch `licenses` package (spdx/): LGPL-2.1-or-later.
 Component-specific copyright statements are NOT included; consult upstream.

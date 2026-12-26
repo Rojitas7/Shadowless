@@ -1,4 +1,4 @@
-Arch package ffmpeg 2:9.1-2.1 ships no files under /usr/share/licenses/ffmpeg/.
+Arch package ffmpeg 2:9.1-4.1 ships no files under /usr/share/licenses/ffmpeg/.
 Declared licence: GPL-3.0-only
 Standard SPDX texts for the declared identifiers were copied from the Arch `licenses` package (spdx/): GPL-3.0-only.
 Component-specific copyright statements are NOT included; consult upstream.

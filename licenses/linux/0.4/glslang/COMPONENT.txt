@@ -1,8 +1,8 @@
 component: glslang
-version: 1:1.4.363.0-1.1
+version: 1:1.4.370.0-1.1
 licence: BSD-3-Clause
 upstream: https://github.com/KhronosGroup/glslang
-source: Arch Linux package glslang-1:1.4.363.0-1.1 (PKGBUILD/sources via the Arch package archive)
+source: Arch Linux package glslang-1:1.4.370.0-1.1 (PKGBUILD/sources via the Arch package archive)
 notice-files: package
 libraries:
   libglslang-default-resource-limits.so.16

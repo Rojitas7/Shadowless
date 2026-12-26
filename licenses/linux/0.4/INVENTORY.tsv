@@ -9,12 +9,12 @@ usr/bin/shadowless-app	shadowless (first-party Rust binary)	0.4.0	GPL-2.0-or-lat
 usr/bin/shadowless-core	shadowless (first-party Rust binary)	0.4.0	GPL-2.0-or-later (statically linked crates: see CRATES.md)	https://github.com/Zefth051/Shadowless ; CRATES.md	CRATES.md
 usr/bin/shadowless-overlay	shadowless (first-party Rust binary)	0.4.0	GPL-2.0-or-later (statically linked crates: see CRATES.md)	https://github.com/Zefth051/Shadowless ; CRATES.md	CRATES.md
 usr/engine/gpu-screen-recorder	gpu-screen-recorder	6.2.1	GPL-3.0-only	https://repo.dec05eba.com/gpu-screen-recorder tag 6.2.1 663efa8d52ec9c4914d521be82f67769a456fdc7	source-tarball
-usr/lib/libFLAC.so.14	flac	1.5.0-1.2	BSD-3-Clause  GPL-2.0-or-later	https://xiph.org/flac/ ; arch-pkg:flac-1.5.0-1.2	package
+usr/lib/libFLAC.so.14	flac	1.5.0-2.1	BSD-3-Clause  GPL-2.0-or-later	https://xiph.org/flac/ ; arch-pkg:flac-1.5.0-2.1	package
 usr/lib/libOpenCL.so.1	ocl-icd	2.3.5-1.1	BSD-2-Clause	https://github.com/OCL-dev/ocl-icd ; arch-pkg:ocl-icd-2.3.5-1.1	package
-usr/lib/libSDL2-2.0.so.0	sdl2-compat	2.32.74-1.1	Zlib	https://github.com/libsdl-org/sdl2-compat ; arch-pkg:sdl2-compat-2.32.74-1.1	package
-usr/lib/libSPIRV-Tools-opt.so	spirv-tools	1:1.4.363.0-1.1	Apache-2.0	https://www.khronos.org/spirv/ ; arch-pkg:spirv-tools-1:1.4.363.0-1.1	spdx-fallback
-usr/lib/libSPIRV-Tools.so	spirv-tools	1:1.4.363.0-1.1	Apache-2.0	https://www.khronos.org/spirv/ ; arch-pkg:spirv-tools-1:1.4.363.0-1.1	spdx-fallback
-usr/lib/libSvtAv1Enc.so.4	svt-av1	4.3.0-1	BSD  custom: Alliance for Open Media Patent License 1.0	https://gitlab.com/AOMediaCodec/SVT-AV1 ; arch-pkg:svt-av1-4.3.0-1	package
+usr/lib/libSDL2-2.0.so.0	sdl2-compat	2.32.76-1.1	Zlib	https://github.com/libsdl-org/sdl2-compat ; arch-pkg:sdl2-compat-2.32.76-1.1	package
+usr/lib/libSPIRV-Tools-opt.so	spirv-tools	1:1.4.370.0-1.1	Apache-2.0	https://www.khronos.org/spirv/ ; arch-pkg:spirv-tools-1:1.4.370.0-1.1	spdx-fallback
+usr/lib/libSPIRV-Tools.so	spirv-tools	1:1.4.370.0-1.1	Apache-2.0	https://www.khronos.org/spirv/ ; arch-pkg:spirv-tools-1:1.4.370.0-1.1	spdx-fallback
+usr/lib/libSvtAv1Enc.so.4	svt-av1	4.3.0-2	BSD  custom: Alliance for Open Media Patent License 1.0	https://gitlab.com/AOMediaCodec/SVT-AV1 ; arch-pkg:svt-av1-4.3.0-2	package
 usr/lib/libXau.so.6	libxau	1.0.12-1.1	MIT-open-group	https://xorg.freedesktop.org/ ; arch-pkg:libxau-1.0.12-1.1	package
 usr/lib/libXdmcp.so.6	libxdmcp	1.1.5-2.1	MIT-open-group	https://gitlab.freedesktop.org/xorg/lib/libxdmcp ; arch-pkg:libxdmcp-1.1.5-2.1	package
 usr/lib/libXext.so.6	libxext	1.3.7-1.1	LicenseRef-libxext	https://gitlab.freedesktop.org/xorg/lib/libxext ; arch-pkg:libxext-1.3.7-1.1	package
@@ -26,15 +26,15 @@ usr/lib/libXss.so.1	libxss	1.2.5-1.1	X11	https://gitlab.freedesktop.org/xorg/lib
 usr/lib/libXv.so.1	libxv	1.0.13-1.1	SMLNJ  HPND-sell-variant	https://xorg.freedesktop.org/ ; arch-pkg:libxv-1.0.13-1.1	package
 usr/lib/libacl.so.1	acl	2.4.0-1.1	LGPL-2.1-or-later AND GPL-2.0-or-later	https://savannah.nongnu.org/projects/acl ; arch-pkg:acl-2.4.0-1.1	spdx-fallback
 usr/lib/libaom.so.3	aom	3.15.3-1.1	BSD-3-Clause	https://aomedia.org/ ; arch-pkg:aom-3.15.3-1.1	package
-usr/lib/libarchive.so.13	libarchive	3.8.11-2.1	BSD-2-Clause  BSD-4-Clause-UC  Apache-2.0 OR CC0-1.0 OR OpenSSL	https://libarchive.org/ ; arch-pkg:libarchive-3.8.11-2.1	package
+usr/lib/libarchive.so.13	libarchive	3.8.12-2.1	BSD-2-Clause  BSD-4-Clause-UC  Apache-2.0 OR CC0-1.0 OR OpenSSL	https://libarchive.org/ ; arch-pkg:libarchive-3.8.12-2.1	package
 usr/lib/libass.so.9	libass	0.17.5-1.1	BSD	https://github.com/libass/libass/ ; arch-pkg:libass-0.17.5-1.1	package
 usr/lib/libasyncns.so.0	libasyncns	1:0.8+r3+g68cd5af-3.2	LGPL	https://0pointer.net/lennart/projects/libasyncns/ ; arch-pkg:libasyncns-1:0.8+r3+g68cd5af-3.2	spdx-fallback
 usr/lib/libavc1394.so.0	libavc1394	0.5.4-7.1	GPL-2.0-or-later AND LGPL-2.1-or-later	https://sourceforge.net/projects/libavc1394/ ; arch-pkg:libavc1394-0.5.4-7.1	spdx-fallback
-usr/lib/libavcodec.so.63	ffmpeg	2:9.1-2.1	GPL-3.0-only	https://ffmpeg.org ; arch-pkg:ffmpeg-2:9.1-2.1	spdx-fallback
-usr/lib/libavdevice.so.63	ffmpeg	2:9.1-2.1	GPL-3.0-only	https://ffmpeg.org ; arch-pkg:ffmpeg-2:9.1-2.1	spdx-fallback
-usr/lib/libavfilter.so.12	ffmpeg	2:9.1-2.1	GPL-3.0-only	https://ffmpeg.org ; arch-pkg:ffmpeg-2:9.1-2.1	spdx-fallback
-usr/lib/libavformat.so.63	ffmpeg	2:9.1-2.1	GPL-3.0-only	https://ffmpeg.org ; arch-pkg:ffmpeg-2:9.1-2.1	spdx-fallback
-usr/lib/libavutil.so.61	ffmpeg	2:9.1-2.1	GPL-3.0-only	https://ffmpeg.org ; arch-pkg:ffmpeg-2:9.1-2.1	spdx-fallback
+usr/lib/libavcodec.so.63	ffmpeg	2:9.1-4.1	GPL-3.0-only	https://ffmpeg.org ; arch-pkg:ffmpeg-2:9.1-4.1	spdx-fallback
+usr/lib/libavdevice.so.63	ffmpeg	2:9.1-4.1	GPL-3.0-only	https://ffmpeg.org ; arch-pkg:ffmpeg-2:9.1-4.1	spdx-fallback
+usr/lib/libavfilter.so.12	ffmpeg	2:9.1-4.1	GPL-3.0-only	https://ffmpeg.org ; arch-pkg:ffmpeg-2:9.1-4.1	spdx-fallback
+usr/lib/libavformat.so.63	ffmpeg	2:9.1-4.1	GPL-3.0-only	https://ffmpeg.org ; arch-pkg:ffmpeg-2:9.1-4.1	spdx-fallback
+usr/lib/libavutil.so.61	ffmpeg	2:9.1-4.1	GPL-3.0-only	https://ffmpeg.org ; arch-pkg:ffmpeg-2:9.1-4.1	spdx-fallback
 usr/lib/libblkid.so.1	util-linux-libs	2.42.4-1.1	BSD-2-Clause  BSD-3-Clause  BSD-4-Clause-UC  GPL-2.0-only  GPL-2.0-or-later  GPL-3.0-or-later  ISC  LGPL-2.1-or-later  LicenseRef-PublicDomain	https://github.com/util-linux/util-linux ; arch-pkg:util-linux-libs-2.42.4-1.1	package
 usr/lib/libbluray.so.4	libbluray	1.5.1-1.1	LGPL-2.1-only	https://www.videolan.org/developers/libbluray.html ; arch-pkg:libbluray-1.5.1-1.1	spdx-fallback
 usr/lib/libbrotlicommon.so.1	brotli	1.2.1-1.1	MIT	https://github.com/google/brotli ; arch-pkg:brotli-1.2.1-1.1	package
@@ -53,25 +53,25 @@ usr/lib/libcurl.so.4	curl	8.24.0-1.1	curl	https://curl.se/ ; arch-pkg:curl-8.24.
 usr/lib/libdatrie.so.1	libdatrie	0.2.14-1.1	LGPL-2.1-or-later	https://linux.thai.net/projects/datrie ; arch-pkg:libdatrie-0.2.14-1.1	spdx-fallback
 usr/lib/libdav1d.so.7	dav1d	1.5.5-1.1	BSD-2-Clause	https://code.videolan.org/videolan/dav1d ; arch-pkg:dav1d-1.5.5-1.1	package
 usr/lib/libdbus-1.so.3	dbus	1.16.6-1.1	AFL-2.1 OR GPL-2.0-or-later	https://www.freedesktop.org/wiki/Software/dbus/ ; arch-pkg:dbus-1.16.6-1.1	package
-usr/lib/libdisplay-info.so.3	libdisplay-info	0.3.0-1.1	MIT	https://gitlab.freedesktop.org/emersion/libdisplay-info ; arch-pkg:libdisplay-info-0.3.0-1.1	package
+usr/lib/libdisplay-info.so.4	libdisplay-info	0.4.0-1.1	MIT	https://gitlab.freedesktop.org/emersion/libdisplay-info ; arch-pkg:libdisplay-info-0.4.0-1.1	package
 usr/lib/libdovi.so.3	libdovi	3.4.0-1.1	MIT	https://github.com/quietvoid/dovi_tool/tree/main/dolby_vision ; arch-pkg:libdovi-3.4.0-1.1	package
 usr/lib/libdvdnav.so.4	libdvdnav	7.0.0-1.1	GPL-2.0-or-later	https://www.videolan.org/developers/libdvdnav.html ; arch-pkg:libdvdnav-7.0.0-1.1	spdx-fallback
 usr/lib/libdvdread.so.8	libdvdread	7.1.1-1.1	GPL-2.0-or-later	https://www.videolan.org/developers/libdvdnav.html ; arch-pkg:libdvdread-7.1.1-1.1	spdx-fallback
 usr/lib/libffi.so.8	libffi	3.8.3-1.1	MIT	https://sourceware.org/libffi/ ; arch-pkg:libffi-3.8.3-1.1	package
 usr/lib/libfftw3.so.3	fftw	3.3.11-1.1	GPL-2.0-or-later	http://www.fftw.org/ ; arch-pkg:fftw-3.3.11-1.1	spdx-fallback
 usr/lib/libgdk_pixbuf-2.0.so.0	gdk-pixbuf2	2.44.8-1.1	LGPL-2.0-or-later	https://gitlab.gnome.org/GNOME/gdk-pixbuf ; arch-pkg:gdk-pixbuf2-2.44.8-1.1	spdx-fallback
-usr/lib/libgio-2.0.so.0	glib2	2.90.2-1.1	LGPL-2.1-or-later	https://gitlab.gnome.org/GNOME/glib ; arch-pkg:glib2-2.90.2-1.1	spdx-fallback
-usr/lib/libglib-2.0.so.0	glib2	2.90.2-1.1	LGPL-2.1-or-later	https://gitlab.gnome.org/GNOME/glib ; arch-pkg:glib2-2.90.2-1.1	spdx-fallback
-usr/lib/libglslang-default-resource-limits.so.16	glslang	1:1.4.363.0-1.1	BSD-3-Clause	https://github.com/KhronosGroup/glslang ; arch-pkg:glslang-1:1.4.363.0-1.1	package
-usr/lib/libglslang.so.16	glslang	1:1.4.363.0-1.1	BSD-3-Clause	https://github.com/KhronosGroup/glslang ; arch-pkg:glslang-1:1.4.363.0-1.1	package
+usr/lib/libgio-2.0.so.0	glib2	2.90.3-1.1	LGPL-2.1-or-later	https://gitlab.gnome.org/GNOME/glib ; arch-pkg:glib2-2.90.3-1.1	spdx-fallback
+usr/lib/libglib-2.0.so.0	glib2	2.90.3-1.1	LGPL-2.1-or-later	https://gitlab.gnome.org/GNOME/glib ; arch-pkg:glib2-2.90.3-1.1	spdx-fallback
+usr/lib/libglslang-default-resource-limits.so.16	glslang	1:1.4.370.0-1.1	BSD-3-Clause	https://github.com/KhronosGroup/glslang ; arch-pkg:glslang-1:1.4.370.0-1.1	package
+usr/lib/libglslang.so.16	glslang	1:1.4.370.0-1.1	BSD-3-Clause	https://github.com/KhronosGroup/glslang ; arch-pkg:glslang-1:1.4.370.0-1.1	package
 usr/lib/libglycin-2.so.0	glycin	2.2.6-2.1	MPL-2.0 OR LGPL-2.1-or-later	https://gnome.pages.gitlab.gnome.org/glycin/ ; arch-pkg:glycin-2.2.6-2.1	spdx-fallback
-usr/lib/libgmodule-2.0.so.0	glib2	2.90.2-1.1	LGPL-2.1-or-later	https://gitlab.gnome.org/GNOME/glib ; arch-pkg:glib2-2.90.2-1.1	spdx-fallback
+usr/lib/libgmodule-2.0.so.0	glib2	2.90.3-1.1	LGPL-2.1-or-later	https://gitlab.gnome.org/GNOME/glib ; arch-pkg:glib2-2.90.3-1.1	spdx-fallback
 usr/lib/libgnutls.so.30	gnutls	3.8.14-1.1	GPL-3.0-or-later AND LGPL-2.1-or-later	https://www.gnutls.org/ ; arch-pkg:gnutls-3.8.14-1.1	spdx-fallback
-usr/lib/libgobject-2.0.so.0	glib2	2.90.2-1.1	LGPL-2.1-or-later	https://gitlab.gnome.org/GNOME/glib ; arch-pkg:glib2-2.90.2-1.1	spdx-fallback
-usr/lib/libgomp.so.1	libgomp	16.2.1+r501+g4c5507b1d4e9-1	GPL-3.0-or-later WITH GCC-exception-3.1  GFDL-1.3-or-later	https://gcc.gnu.org ; arch-pkg:libgomp-16.2.1+r501+g4c5507b1d4e9-1	package
+usr/lib/libgobject-2.0.so.0	glib2	2.90.3-1.1	LGPL-2.1-or-later	https://gitlab.gnome.org/GNOME/glib ; arch-pkg:glib2-2.90.3-1.1	spdx-fallback
+usr/lib/libgomp.so.1	libgomp	16.2.1+r501+g4c5507b1d4e9-2	GPL-3.0-or-later WITH GCC-exception-3.1  GFDL-1.3-or-later	https://gcc.gnu.org ; arch-pkg:libgomp-16.2.1+r501+g4c5507b1d4e9-2	package
 usr/lib/libgraphite2.so.3	graphite	1:1.3.15-1	LGPL-2.1-or-later OR MPL-2.0 OR GPL-2.0-or-later	https://graphite.sil.org/ ; arch-pkg:graphite-1:1.3.15-1	package
 usr/lib/libgsm.so.1	gsm	1.0.24-1.1	custom	https://www.quut.com/gsm/ ; arch-pkg:gsm-1.0.24-1.1	package
-usr/lib/libgssapi_krb5.so.2	krb5	1.22.2-2.1	custom	https://web.mit.edu/kerberos/ ; arch-pkg:krb5-1.22.2-2.1	package
+usr/lib/libgssapi_krb5.so.2	krb5	1.22.5-1.1	custom	https://web.mit.edu/kerberos/ ; arch-pkg:krb5-1.22.5-1.1	package
 usr/lib/libhogweed.so.7	nettle	4.0-1.1	LGPL-3.0-or-later OR GPL-2.0-or-later	https://www.lysator.liu.se/~nisse/nettle ; arch-pkg:nettle-4.0-1.1	spdx-fallback
 usr/lib/libhwy.so.1	highway	1.4.0-1.1	Apache-2.0 OR BSD-3-Clause	https://github.com/google/highway/ ; arch-pkg:highway-1.4.0-1.1	package
 usr/lib/libicudata.so.78	icu	78.3-1.1	LicenseRef-Unicode-3.0  BSD-2-Clause  BSD-3-Clause  NAIST-2003	https://icu.unicode.org ; arch-pkg:icu-78.3-1.1	package
@@ -82,10 +82,10 @@ usr/lib/libjpeg.so.8	libjpeg-turbo	3.2.1-1	BSD-3-Clause  IJG	https://libjpeg-tur
 usr/lib/libjxl.so.0.13	libjxl	0.13.0-1.1	BSD-3-Clause	https://jpeg.org/jpegxl/ ; arch-pkg:libjxl-0.13.0-1.1	package
 usr/lib/libjxl_cms.so.0.13	libjxl	0.13.0-1.1	BSD-3-Clause	https://jpeg.org/jpegxl/ ; arch-pkg:libjxl-0.13.0-1.1	package
 usr/lib/libjxl_threads.so.0.13	libjxl	0.13.0-1.1	BSD-3-Clause	https://jpeg.org/jpegxl/ ; arch-pkg:libjxl-0.13.0-1.1	package
-usr/lib/libk5crypto.so.3	krb5	1.22.2-2.1	custom	https://web.mit.edu/kerberos/ ; arch-pkg:krb5-1.22.2-2.1	package
+usr/lib/libk5crypto.so.3	krb5	1.22.5-1.1	custom	https://web.mit.edu/kerberos/ ; arch-pkg:krb5-1.22.5-1.1	package
 usr/lib/libkeyutils.so.1	keyutils	1.6.3-4.1	GPL-2.0-or-later  LGPL-2.1-or-later	https://www.kernel.org/ ; arch-pkg:keyutils-1.6.3-4.1	spdx-fallback
-usr/lib/libkrb5.so.3	krb5	1.22.2-2.1	custom	https://web.mit.edu/kerberos/ ; arch-pkg:krb5-1.22.2-2.1	package
-usr/lib/libkrb5support.so.0	krb5	1.22.2-2.1	custom	https://web.mit.edu/kerberos/ ; arch-pkg:krb5-1.22.2-2.1	package
+usr/lib/libkrb5.so.3	krb5	1.22.5-1.1	custom	https://web.mit.edu/kerberos/ ; arch-pkg:krb5-1.22.5-1.1	package
+usr/lib/libkrb5support.so.0	krb5	1.22.5-1.1	custom	https://web.mit.edu/kerberos/ ; arch-pkg:krb5-1.22.5-1.1	package
 usr/lib/liblcms2.so.2	lcms2	2.20-1.1	MIT	http://www.littlecms.com/ ; arch-pkg:lcms2-2.20-1.1	package
 usr/lib/libleancrypto.so.1.9	leancrypto	1.9.1-1.1	GPL-2.0-or-later  LicenseRef-BSDvariant  LicenseRef-leancrypto	https://leancrypto.org ; arch-pkg:leancrypto-1.9.1-1.1	package
 usr/lib/libluajit-5.1.so.2	luajit	2.1.1795877850+b82d612-1.1	MIT	https://luajit.org/ ; arch-pkg:luajit-2.1.1795877850+b82d612-1.1	package
@@ -97,13 +97,13 @@ usr/lib/libmodplug.so.1	libmodplug	0.8.9.2-1.1	LicenseRef-PublicDomain	https://g
 usr/lib/libmount.so.1	util-linux-libs	2.42.4-1.1	BSD-2-Clause  BSD-3-Clause  BSD-4-Clause-UC  GPL-2.0-only  GPL-2.0-or-later  GPL-3.0-or-later  ISC  LGPL-2.1-or-later  LicenseRef-PublicDomain	https://github.com/util-linux/util-linux ; arch-pkg:util-linux-libs-2.42.4-1.1	package
 usr/lib/libmp3lame.so.0	lame	4.0-1.1	LGPL-2.0-only	http://lame.sourceforge.net/ ; arch-pkg:lame-4.0-1.1	spdx-fallback
 usr/lib/libmpg123.so.0	mpg123	1.34.1-1.1	LGPL-2.1-only	https://mpg123.de/ ; arch-pkg:mpg123-1.34.1-1.1	spdx-fallback
-usr/lib/libmpv.so.2	mpv	1:0.42.0-3.1	GPL-2.0-or-later AND LGPL-2.1-or-later	https://mpv.io/ ; arch-pkg:mpv-1:0.42.0-3.1	spdx-fallback
+usr/lib/libmpv.so.2	mpv	1:0.42.0-4.1	GPL-2.0-or-later AND LGPL-2.1-or-later	https://mpv.io/ ; arch-pkg:mpv-1:0.42.0-4.1	spdx-fallback
 usr/lib/libmujs.so	mujs	1.3.11-1.1	ISC	https://mujs.com/ ; arch-pkg:mujs-1.3.11-1.1	package
 usr/lib/libnettle.so.9	nettle	4.0-1.1	LGPL-3.0-or-later OR GPL-2.0-or-later	https://www.lysator.liu.se/~nisse/nettle ; arch-pkg:nettle-4.0-1.1	spdx-fallback
-usr/lib/libnghttp2.so.14	libnghttp2	1.71.0-1.1	MIT	https://nghttp2.org/ ; arch-pkg:libnghttp2-1.71.0-1.1	package
-usr/lib/libnghttp3.so.9	libnghttp3	1.19.0-1.1	MIT	https://github.com/ngtcp2/nghttp3 ; arch-pkg:libnghttp3-1.19.0-1.1	package
-usr/lib/libngtcp2.so.16	libngtcp2	1.26.0-2.1	MIT	https://github.com/ngtcp2/ngtcp2 ; arch-pkg:libngtcp2-1.26.0-2.1	package
-usr/lib/libngtcp2_crypto_ossl.so.0	libngtcp2	1.26.0-2.1	MIT	https://github.com/ngtcp2/ngtcp2 ; arch-pkg:libngtcp2-1.26.0-2.1	package
+usr/lib/libnghttp2.so.14	libnghttp2	1.72.0-1.1	MIT	https://nghttp2.org/ ; arch-pkg:libnghttp2-1.72.0-1.1	package
+usr/lib/libnghttp3.so.9	libnghttp3	1.20.0-1.1	MIT	https://github.com/ngtcp2/nghttp3 ; arch-pkg:libnghttp3-1.20.0-1.1	package
+usr/lib/libngtcp2.so.16	libngtcp2	1.27.0-1.1	MIT	https://github.com/ngtcp2/ngtcp2 ; arch-pkg:libngtcp2-1.27.0-1.1	package
+usr/lib/libngtcp2_crypto_ossl.so.0	libngtcp2	1.27.0-1.1	MIT	https://github.com/ngtcp2/ngtcp2 ; arch-pkg:libngtcp2-1.27.0-1.1	package
 usr/lib/libogg.so.0	libogg	1.3.6-1.1	BSD	https://www.xiph.org/ogg/ ; arch-pkg:libogg-1.3.6-1.1	package
 usr/lib/libopenal.so.1	openal	1.25.2-2.1	LGPL-2.0-or-later	https://github.com/kcat/openal-soft ; arch-pkg:openal-1.25.2-2.1	spdx-fallback
 usr/lib/libopencore-amrnb.so.0	opencore-amr	0.1.6-2.1	Apache	https://sourceforge.net/projects/opencore-amr/ ; arch-pkg:opencore-amr-0.1.6-2.1	spdx-fallback
@@ -115,23 +115,23 @@ usr/lib/libp11-kit.so.0	libp11-kit	0.26.6-1.1	BSD-3-Clause	https://p11-glue.free
 usr/lib/libpango-1.0.so.0	pango	1:1.59.0-1.1	LGPL-2.0-or-later	https://www.pango.org/ ; arch-pkg:pango-1:1.59.0-1.1	spdx-fallback
 usr/lib/libpangocairo-1.0.so.0	pango	1:1.59.0-1.1	LGPL-2.0-or-later	https://www.pango.org/ ; arch-pkg:pango-1:1.59.0-1.1	spdx-fallback
 usr/lib/libpangoft2-1.0.so.0	pango	1:1.59.0-1.1	LGPL-2.0-or-later	https://www.pango.org/ ; arch-pkg:pango-1:1.59.0-1.1	spdx-fallback
-usr/lib/libpcre2-8.so.0	pcre2	10.49-1.1	BSD-2-Clause  BSD-3-Clause WITH PCRE2-exception	https://github.com/PCRE2Project/pcre2 ; arch-pkg:pcre2-10.49-1.1	package
+usr/lib/libpcre2-8.so.0	pcre2	10.50-2	BSD-2-Clause  BSD-3-Clause WITH PCRE2-exception	https://github.com/PCRE2Project/pcre2 ; arch-pkg:pcre2-10.50-2	package
 usr/lib/libpgm-5.3.so.0	libpgm	5.3.128-4.1	LGPL-2.1-or-later	https://github.com/steve-o/openpgm ; arch-pkg:libpgm-5.3.128-4.1	spdx-fallback
 usr/lib/libpixman-1.so.0	pixman	0.46.4-1.1	MIT	https://gitlab.freedesktop.org/pixman/pixman ; arch-pkg:pixman-0.46.4-1.1	package
-usr/lib/libplacebo.so.387	libplacebo	7.387.0-1.1	LGPL-2.1-or-later	https://github.com/haasn/libplacebo ; arch-pkg:libplacebo-7.387.0-1.1	spdx-fallback
+usr/lib/libplacebo.so.387	libplacebo	7.387.0-2.1	LGPL-2.1-or-later	https://github.com/haasn/libplacebo ; arch-pkg:libplacebo-7.387.0-2.1	spdx-fallback
 usr/lib/libpng16.so.16	libpng	1.6.59-1.1	libpng-2.0	http://www.libpng.org/pub/png/libpng.html ; arch-pkg:libpng-1.6.59-1.1	package
 usr/lib/libpsl.so.5	libpsl	0.21.5-2.1	MIT	https://github.com/rockdaboot/libpsl ; arch-pkg:libpsl-0.21.5-2.1	package
 usr/lib/libpulse.so.0	libpulse	17.0+r134+g77d25a1e6-2.1	LGPL-2.1-or-later	https://www.freedesktop.org/wiki/Software/PulseAudio/ ; arch-pkg:libpulse-17.0+r134+g77d25a1e6-2.1	spdx-fallback
 usr/lib/libpulsecommon-17.0.so	libpulse	17.0+r134+g77d25a1e6-2.1	LGPL-2.1-or-later	https://www.freedesktop.org/wiki/Software/PulseAudio/ ; arch-pkg:libpulse-17.0+r134+g77d25a1e6-2.1	spdx-fallback
 usr/lib/librav1e.so.0.8	rav1e	0.8.1-3.1	BSD-2-Clause	https://github.com/xiph/rav1e/ ; arch-pkg:rav1e-0.8.1-3.1	package
 usr/lib/libraw1394.so.11	libraw1394	2.1.2-4.1	LGPL-2.1-only	https://ieee1394.wiki.kernel.org/index.php/Main_Page ; arch-pkg:libraw1394-2.1.2-4.1	spdx-fallback
-usr/lib/librist.so.4	librist	0.2.20-1	BSD-2-Clause	https://code.videolan.org/rist/librist/ ; arch-pkg:librist-0.2.20-1	package
+usr/lib/librist.so.4	librist	0.2.21-1.1	BSD-2-Clause	https://code.videolan.org/rist/librist/ ; arch-pkg:librist-0.2.21-1.1	package
 usr/lib/librom1394.so.0	libavc1394	0.5.4-7.1	GPL-2.0-or-later AND LGPL-2.1-or-later	https://sourceforge.net/projects/libavc1394/ ; arch-pkg:libavc1394-0.5.4-7.1	spdx-fallback
-usr/lib/librsvg-2.so.2	librsvg	2:2.63.4-1.1	LGPL-2.1-or-later	https://gitlab.gnome.org/GNOME/librsvg ; arch-pkg:librsvg-2:2.63.4-1.1	spdx-fallback
+usr/lib/librsvg-2.so.2	librsvg	2:2.63.5-1.1	LGPL-2.1-or-later	https://gitlab.gnome.org/GNOME/librsvg ; arch-pkg:librsvg-2:2.63.5-1.1	spdx-fallback
 usr/lib/librubberband.so.3	rubberband	4.0.0-2.1	GPL-2.0-or-later	https://www.breakfastquay.com/rubberband/ ; arch-pkg:rubberband-4.0.0-2.1	spdx-fallback
 usr/lib/libsamplerate.so.0	libsamplerate	0.2.2-3.1	BSD	https://libsndfile.github.io/libsamplerate/ ; arch-pkg:libsamplerate-0.2.2-3.1	package
 usr/lib/libseccomp.so.2	libseccomp	2.6.2-1.1	LGPL-2.1-only	https://github.com/seccomp/libseccomp ; arch-pkg:libseccomp-2.6.2-1.1	spdx-fallback
-usr/lib/libshaderc_shared.so.1	shaderc	2026.4-1.1	Apache-2.0	https://github.com/google/shaderc ; arch-pkg:shaderc-2026.4-1.1	spdx-fallback
+usr/lib/libshaderc_shared.so.1	shaderc	2026.5-1.1	Apache-2.0	https://github.com/google/shaderc ; arch-pkg:shaderc-2026.5-1.1	spdx-fallback
 usr/lib/libsharpyuv.so.0	libwebp	1.6.0-2.1	BSD-3-Clause	https://developers.google.com/speed/webp/ ; arch-pkg:libwebp-1.6.0-2.1	package
 usr/lib/libsixel.so.1	libsixel	1.10.5-1.1	MIT	https://github.com/libsixel/libsixel ; arch-pkg:libsixel-1.10.5-1.1	package
 usr/lib/libsnappy.so.1	snappy	1.3.1-1.1	BSD-3-Clause	https://github.com/google/snappy ; arch-pkg:snappy-1.3.1-1.1	package
@@ -144,9 +144,9 @@ usr/lib/libsrt.so.1.5	srt	1.5.7-3.1	MPL-2.0	https://www.srtalliance.org/ ; arch-
 usr/lib/libssh.so.4	libssh	0.12.2-2.1	LGPL-2.1-or-later	https://www.libssh.org/ ; arch-pkg:libssh-0.12.2-2.1	spdx-fallback
 usr/lib/libssh2.so.1	libssh2	1.11.1-8.1	BSD-3-Clause	https://www.libssh2.org/ ; arch-pkg:libssh2-1.11.1-8.1	package
 usr/lib/libssl.so.4	openssl	4.1.1-1.1	Apache-2.0	https://www.openssl.org ; arch-pkg:openssl-4.1.1-1.1	package
-usr/lib/libswresample.so.7	ffmpeg	2:9.1-2.1	GPL-3.0-only	https://ffmpeg.org ; arch-pkg:ffmpeg-2:9.1-2.1	spdx-fallback
-usr/lib/libswscale.so.10	ffmpeg	2:9.1-2.1	GPL-3.0-only	https://ffmpeg.org ; arch-pkg:ffmpeg-2:9.1-2.1	spdx-fallback
-usr/lib/libsystemd.so.0	systemd-libs	262.2-1	LGPL-2.1-or-later  CC0-1.0  GPL-2.0-or-later WITH Linux-syscall-note	https://www.github.com/systemd/systemd ; arch-pkg:systemd-libs-262.2-1	spdx-fallback
+usr/lib/libswresample.so.7	ffmpeg	2:9.1-4.1	GPL-3.0-only	https://ffmpeg.org ; arch-pkg:ffmpeg-2:9.1-4.1	spdx-fallback
+usr/lib/libswscale.so.10	ffmpeg	2:9.1-4.1	GPL-3.0-only	https://ffmpeg.org ; arch-pkg:ffmpeg-2:9.1-4.1	spdx-fallback
+usr/lib/libsystemd.so.0	systemd-libs	263-1	LGPL-2.1-or-later  CC0-1.0  GPL-2.0-or-later WITH Linux-syscall-note	https://www.github.com/systemd/systemd ; arch-pkg:systemd-libs-263-1	spdx-fallback
 usr/lib/libtasn1.so.6	libtasn1	4.21.0-1.1	GPL-3.0-or-later  LGPL-2.1-or-later  GFDL-1.3-or-later	https://www.gnu.org/software/libtasn1/ ; arch-pkg:libtasn1-4.21.0-1.1	package
 usr/lib/libthai.so.0	libthai	0.1.30-1.1	LGPL-2.1-or-later	https://linux.thai.net/projects/libthai ; arch-pkg:libthai-0.1.30-1.1	spdx-fallback
 usr/lib/libtheoradec.so.2	libtheora	1.2.0-1.1	BSD-3-Clause	https://www.theora.org/ ; arch-pkg:libtheora-1.2.0-1.1	package
@@ -167,15 +167,15 @@ usr/lib/libvmaf.so.3	vmaf	3.2.1-1.1	BSD-2-Clause-Patent	https://github.com/Netfl
 usr/lib/libvorbis.so.0	libvorbis	1.3.7-4.1	BSD-3-Clause	https://www.xiph.org/vorbis/ ; arch-pkg:libvorbis-1.3.7-4.1	package
 usr/lib/libvorbisenc.so.2	libvorbis	1.3.7-4.1	BSD-3-Clause	https://www.xiph.org/vorbis/ ; arch-pkg:libvorbis-1.3.7-4.1	package
 usr/lib/libvorbisfile.so.3	libvorbis	1.3.7-4.1	BSD-3-Clause	https://www.xiph.org/vorbis/ ; arch-pkg:libvorbis-1.3.7-4.1	package
-usr/lib/libvpl.so.2	libvpl	2.17.0-1.1	MIT	https://intel.github.io/libvpl/ ; arch-pkg:libvpl-2.17.0-1.1	package
+usr/lib/libvpl.so.2	libvpl	2.18.0-1.1	MIT	https://intel.github.io/libvpl/ ; arch-pkg:libvpl-2.18.0-1.1	package
 usr/lib/libvpx.so.12	libvpx	1.17.0-1.1	custom:BSD	https://www.webmproject.org/ ; arch-pkg:libvpx-1.17.0-1.1	package
-usr/lib/libvulkan.so.1	vulkan-icd-loader	1.4.363.0-1.1	Apache-2.0	https://www.vulkan.org/ ; arch-pkg:vulkan-icd-loader-1.4.363.0-1.1	spdx-fallback
+usr/lib/libvulkan.so.1	vulkan-icd-loader	1.4.370.0-1.1	Apache-2.0	https://www.vulkan.org/ ; arch-pkg:vulkan-icd-loader-1.4.370.0-1.1	spdx-fallback
 usr/lib/libwayland-cursor.so.0	wayland	1.26.0-1.1	MIT	https://wayland.freedesktop.org/ ; arch-pkg:wayland-1.26.0-1.1	package
 usr/lib/libwayland-egl.so.1	wayland	1.26.0-1.1	MIT	https://wayland.freedesktop.org/ ; arch-pkg:wayland-1.26.0-1.1	package
 usr/lib/libwebp.so.7	libwebp	1.6.0-2.1	BSD-3-Clause	https://developers.google.com/speed/webp/ ; arch-pkg:libwebp-1.6.0-2.1	package
 usr/lib/libwebpmux.so.3	libwebp	1.6.0-2.1	BSD-3-Clause	https://developers.google.com/speed/webp/ ; arch-pkg:libwebp-1.6.0-2.1	package
 usr/lib/libx264.so.165	x264	3:0.165.r3222.b35605a-2.1	GPL-2.0-only	https://www.videolan.org/developers/x264.html ; arch-pkg:x264-3:0.165.r3222.b35605a-2.1	spdx-fallback
-usr/lib/libx265.so.217	x265	4.3-1.1	GPL-2.0-or-later	https://www.x265.org/ ; arch-pkg:x265-4.3-1.1	spdx-fallback
+usr/lib/libx265.so.224	x265	4.4-1.1	GPL-2.0-or-later	https://www.x265.org/ ; arch-pkg:x265-4.4-1.1	spdx-fallback
 usr/lib/libxcb-render.so.0	libxcb	1.17.0-1.2	X11	https://gitlab.freedesktop.org/xorg/lib/libxcb ; arch-pkg:libxcb-1.17.0-1.2	package
 usr/lib/libxcb-shape.so.0	libxcb	1.17.0-1.2	X11	https://gitlab.freedesktop.org/xorg/lib/libxcb ; arch-pkg:libxcb-1.17.0-1.2	package
 usr/lib/libxcb-shm.so.0	libxcb	1.17.0-1.2	X11	https://gitlab.freedesktop.org/xorg/lib/libxcb ; arch-pkg:libxcb-1.17.0-1.2	package
@@ -185,7 +185,7 @@ usr/lib/libxml2.so.16	libxml2	2.15.4-1.1	MIT	https://gitlab.gnome.org/GNOME/libx
 usr/lib/libxvidcore.so.4	xvidcore	1.3.7-4.1	GPL-2.0-only	https://www.xvid.com/ ; arch-pkg:xvidcore-1.3.7-4.1	spdx-fallback
 usr/lib/libzimg.so.2	zimg	3.0.6-2.1	WTFPL	https://github.com/sekrit-twc/zimg ; arch-pkg:zimg-3.0.6-2.1	package
 usr/lib/libzmq.so.5	zeromq	4.3.5-3.1	MPL-2.0	http://www.zeromq.org ; arch-pkg:zeromq-4.3.5-3.1	spdx-fallback
-usr/lib/libzstd.so.1	zstd	1.6.0-2	BSD-3-Clause  GPL-2.0-only	https://facebook.github.io/zstd/ ; arch-pkg:zstd-1.6.0-2	package
+usr/lib/libzstd.so.1	zstd	1.6.0-3	BSD-3-Clause  GPL-2.0-only	https://facebook.github.io/zstd/ ; arch-pkg:zstd-1.6.0-3	package
 usr/libexec/shadowless-host/ffmpeg	shadowless	0.4.0	GPL-2.0-or-later	https://github.com/Zefth051/Shadowless	shadowless/LICENSE
 usr/libexec/shadowless-host/ffprobe	shadowless	0.4.0	GPL-2.0-or-later	https://github.com/Zefth051/Shadowless	shadowless/LICENSE
 usr/libexec/shadowless-host/hyprctl	shadowless	0.4.0	GPL-2.0-or-later	https://github.com/Zefth051/Shadowless	shadowless/LICENSE

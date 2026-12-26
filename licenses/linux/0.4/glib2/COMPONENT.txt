@@ -1,8 +1,8 @@
 component: glib2
-version: 2.90.2-1.1
+version: 2.90.3-1.1
 licence: LGPL-2.1-or-later
 upstream: https://gitlab.gnome.org/GNOME/glib
-source: Arch Linux package glib2-2.90.2-1.1 (PKGBUILD/sources via the Arch package archive)
+source: Arch Linux package glib2-2.90.3-1.1 (PKGBUILD/sources via the Arch package archive)
 notice-files: spdx-fallback
 libraries:
   libgio-2.0.so.0

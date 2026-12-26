@@ -1,8 +1,8 @@
 component: x265
-version: 4.3-1.1
+version: 4.4-1.1
 licence: GPL-2.0-or-later
 upstream: https://www.x265.org/
-source: Arch Linux package x265-4.3-1.1 (PKGBUILD/sources via the Arch package archive)
+source: Arch Linux package x265-4.4-1.1 (PKGBUILD/sources via the Arch package archive)
 notice-files: spdx-fallback
 libraries:
-  libx265.so.217
+  libx265.so.224

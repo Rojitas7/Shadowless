@@ -1,8 +1,8 @@
 component: librist
-version: 0.2.20-1
+version: 0.2.21-1.1
 licence: BSD-2-Clause
 upstream: https://code.videolan.org/rist/librist/
-source: Arch Linux package librist-0.2.20-1 (PKGBUILD/sources via the Arch package archive)
+source: Arch Linux package librist-0.2.21-1.1 (PKGBUILD/sources via the Arch package archive)
 notice-files: package
 libraries:
   librist.so.4

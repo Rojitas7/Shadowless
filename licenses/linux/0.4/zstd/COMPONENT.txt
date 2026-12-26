@@ -1,8 +1,8 @@
 component: zstd
-version: 1.6.0-2
+version: 1.6.0-3
 licence: BSD-3-Clause  GPL-2.0-only
 upstream: https://facebook.github.io/zstd/
-source: Arch Linux package zstd-1.6.0-2 (PKGBUILD/sources via the Arch package archive)
+source: Arch Linux package zstd-1.6.0-3 (PKGBUILD/sources via the Arch package archive)
 notice-files: package
 libraries:
   libzstd.so.1

@@ -1,8 +1,8 @@
 component: mpv
-version: 1:0.42.0-3.1
+version: 1:0.42.0-4.1
 licence: GPL-2.0-or-later AND LGPL-2.1-or-later
 upstream: https://mpv.io/
-source: Arch Linux package mpv-1:0.42.0-3.1 (PKGBUILD/sources via the Arch package archive)
+source: Arch Linux package mpv-1:0.42.0-4.1 (PKGBUILD/sources via the Arch package archive)
 notice-files: spdx-fallback
 libraries:
   libmpv.so.2

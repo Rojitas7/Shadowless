@@ -1,8 +1,8 @@
 component: flac
-version: 1.5.0-1.2
+version: 1.5.0-2.1
 licence: BSD-3-Clause  GPL-2.0-or-later
 upstream: https://xiph.org/flac/
-source: Arch Linux package flac-1.5.0-1.2 (PKGBUILD/sources via the Arch package archive)
+source: Arch Linux package flac-1.5.0-2.1 (PKGBUILD/sources via the Arch package archive)
 notice-files: package
 libraries:
   libFLAC.so.14

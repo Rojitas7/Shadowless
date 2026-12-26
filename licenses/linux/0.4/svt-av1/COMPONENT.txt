@@ -1,8 +1,8 @@
 component: svt-av1
-version: 4.3.0-1
+version: 4.3.0-2
 licence: BSD  custom: Alliance for Open Media Patent License 1.0
 upstream: https://gitlab.com/AOMediaCodec/SVT-AV1
-source: Arch Linux package svt-av1-4.3.0-1 (PKGBUILD/sources via the Arch package archive)
+source: Arch Linux package svt-av1-4.3.0-2 (PKGBUILD/sources via the Arch package archive)
 notice-files: package
 libraries:
   libSvtAv1Enc.so.4

@@ -1,4 +1,4 @@
-Arch package spirv-tools 1:1.4.363.0-1.1 ships no files under /usr/share/licenses/spirv-tools/.
+Arch package spirv-tools 1:1.4.370.0-1.1 ships no files under /usr/share/licenses/spirv-tools/.
 Declared licence: Apache-2.0
 Standard SPDX texts for the declared identifiers were copied from the Arch `licenses` package (spdx/): Apache-2.0.
 Component-specific copyright statements are NOT included; consult upstream.

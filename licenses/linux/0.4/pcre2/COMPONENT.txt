@@ -1,8 +1,8 @@
 component: pcre2
-version: 10.49-1.1
+version: 10.50-2
 licence: BSD-2-Clause  BSD-3-Clause WITH PCRE2-exception
 upstream: https://github.com/PCRE2Project/pcre2
-source: Arch Linux package pcre2-10.49-1.1 (PKGBUILD/sources via the Arch package archive)
+source: Arch Linux package pcre2-10.50-2 (PKGBUILD/sources via the Arch package archive)
 notice-files: package
 libraries:
   libpcre2-8.so.0
