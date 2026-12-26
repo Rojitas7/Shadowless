@@ -26,7 +26,7 @@ export component MainWindow inherits Window {
     no-frame: Theme.overlay;
     always-on-top: Theme.overlay;
     in-out property <bool> editor-fullscreen: false;
-    full-screen: (root.editor-fullscreen && root.page == "editor") || (root.player-fullscreen && root.page == "player");
+    full-screen: !Theme.overlay && ((root.editor-fullscreen && root.page == "editor") || (root.player-fullscreen && root.page == "player"));
     callback gallery-visible(int, int);
     callback recovery-previews-wanted();
     // Editor layout memory (Rust persists it): -1 auto / 0 closed / 1 open, plus the dragged panel widths.

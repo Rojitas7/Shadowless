@@ -727,26 +727,33 @@ export component EditorPage inherits Rectangle {
     if !root.fullscreen : Rectangle {
         background: transparent; border-width: 1px; border-color: Theme.border-control; border-radius: Theme.radius-panel;
     }
-    // ===== full screen: 100% video, no top bar, floating auto-hiding unified bottom transport =====
-    fs-transport := Transport {
-        visible: root.fullscreen;
-        x: 24px;
-        width: max(320px, parent.width - 48px);
-        y: (root.bar-visible || root.bar-pinned) ? parent.height - self.height - 20px : parent.height + 8px;
-        opacity: (root.bar-visible || root.bar-pinned) ? 1 : 0;
-        animate y { duration: (root.bar-visible || root.bar-pinned) ? 180ms : 140ms; easing: ease-out; }
-        animate opacity { duration: (root.bar-visible || root.bar-pinned) ? 180ms : 140ms; easing: ease-out; }
-        time-text: root.transport-time(); paused: root.paused; speed-text: root.speed-text;
-        duration-ms: root.editor-duration-ms; position-ms: root.editor-playhead-ms;
-        volume <=> root.player-volume; busy: root.editor-busy;
-        fullscreen-active: true;
-        center-playback: true;
-        seek(ms) => { root.nudge-bar(); root.editor-playhead-ms = ms; root.seek-editor(ms); }
-        toggle-play() => { root.nudge-bar(); root.toggle-play(); }
-        step-seek(ms) => { root.nudge-bar(); root.step-seek(ms); }
-        change-speed(d) => { root.nudge-bar(); root.change-speed(d); }
-        set-volume(v) => { root.nudge-bar(); root.player-volume = v; root.set-player-volume(v); }
-        toggle-fullscreen() => { root.fullscreen = false; }
-        toggle-mute() => { root.nudge-bar(); root.toggle-mute(); }
+    // ===== full screen: 100% video, no top bar, floating auto-hiding bottom transport over subtle gradient =====
+    Rectangle {
+        x: 0px;
+        width: parent.width;
+        height: 96px;
+        y: parent.height - self.height;
+        opacity: root.fullscreen && (root.bar-visible || root.bar-pinned) ? 1 : 0;
+        visible: root.fullscreen && (root.bar-visible || root.bar-pinned || self.opacity > 0.01);
+        animate opacity { duration: (root.bar-visible || root.bar-pinned) ? 180ms : 220ms; easing: ease-out; }
+        background: @linear-gradient(180deg, #00000000 0%, #000000b3 60%, #000000eb 100%);
+        fs-transport := Transport {
+            x: 24px;
+            width: max(320px, parent.width - 48px);
+            y: parent.height - self.height - 16px;
+            floating: true;
+            time-text: root.transport-time(); paused: root.paused; speed-text: root.speed-text;
+            duration-ms: root.editor-duration-ms; position-ms: root.editor-playhead-ms;
+            volume <=> root.player-volume; busy: root.editor-busy;
+            fullscreen-active: true;
+            center-playback: true;
+            seek(ms) => { root.nudge-bar(); root.editor-playhead-ms = ms; root.seek-editor(ms); }
+            toggle-play() => { root.nudge-bar(); root.toggle-play(); }
+            step-seek(ms) => { root.nudge-bar(); root.step-seek(ms); }
+            change-speed(d) => { root.nudge-bar(); root.change-speed(d); }
+            set-volume(v) => { root.nudge-bar(); root.player-volume = v; root.set-player-volume(v); }
+            toggle-fullscreen() => { root.fullscreen = false; }
+            toggle-mute() => { root.nudge-bar(); root.toggle-mute(); }
+        }
     }
 }

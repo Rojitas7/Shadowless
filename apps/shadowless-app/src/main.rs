@@ -2321,43 +2321,18 @@ struct ScreenRect {
 }
 
 #[cfg(any(windows, test))]
-fn compute_overlay_rect(monitor: ScreenRect, work: ScreenRect) -> (i32, i32, u32, u32) {
+fn compute_overlay_rect(monitor: ScreenRect, _work: ScreenRect) -> (i32, i32, u32, u32) {
     // Normalize degenerate monitor rectangles defensively.
     let m_w = (i64::from(monitor.right) - i64::from(monitor.left)).max(1);
     let m_h = (i64::from(monitor.bottom) - i64::from(monitor.top)).max(1);
-    let m_left = monitor.left;
-    let m_top = monitor.top;
-    let m_right = (i64::from(m_left) + m_w).min(i64::from(i32::MAX)) as i32;
-    let m_bottom = (i64::from(m_top) + m_h).min(i64::from(i32::MAX)) as i32;
+    let x = monitor.left;
+    let y = monitor.top;
+    let w = m_w.clamp(1, i64::from(u32::MAX)) as u32;
+    let mut h = m_h.clamp(1, i64::from(u32::MAX)) as u32;
 
-    // Intersect rcWork with rcMonitor so a taskbar on any edge (top/bottom/left/right)
-    // is respected; fall back to rcMonitor if rcWork is inverted, empty, or disjoint.
-    let c_left = work.left.max(m_left).min(m_right);
-    let c_top = work.top.max(m_top).min(m_bottom);
-    let c_right = work.right.max(m_left).min(m_right);
-    let c_bottom = work.bottom.max(m_top).min(m_bottom);
-
-    let (x, y, w_i64, h_i64) = if c_right > c_left && c_bottom > c_top {
-        (
-            c_left,
-            c_top,
-            i64::from(c_right) - i64::from(c_left),
-            i64::from(c_bottom) - i64::from(c_top),
-        )
-    } else {
-        (m_left, m_top, i64::from(m_right) - i64::from(m_left), i64::from(m_bottom) - i64::from(m_top))
-    };
-
-    let w = w_i64.clamp(1, i64::from(u32::MAX)) as u32;
-    let mut h = h_i64.clamp(1, i64::from(u32::MAX)) as u32;
-
-    // When the work area spans the entire monitor (e.g. auto-hide taskbar), stay 1 px shorter
+    // Cover the entire monitor (including the taskbar on any edge), staying 1 px shorter
     // so Windows DWM keeps per-pixel alpha composition instead of promoting to opaque fullscreen flip.
-    let covers_full_monitor = x == m_left
-        && y == m_top
-        && i64::from(x) + i64::from(w) == i64::from(m_right)
-        && i64::from(y) + i64::from(h) == i64::from(m_bottom);
-    if covers_full_monitor && m_h >= 2 {
+    if m_h >= 2 {
         h = h.saturating_sub(1).max(1);
     }
 
@@ -2408,11 +2383,12 @@ fn position_windows_overlay(window: &MainWindow) {
 #[cfg(windows)]
 fn apply_windows_overlay_style() {
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        FindWindowW, GetWindowLongPtrW, GetWindowThreadProcessId, SetWindowLongPtrW, SetWindowPos,
-        GWL_EXSTYLE, HWND_TOPMOST, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
-        WS_EX_APPWINDOW, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
+        FindWindowW, GetWindowLongPtrW, GetWindowThreadProcessId, SetForegroundWindow,
+        SetWindowLongPtrW, SetWindowPos, GWL_EXSTYLE, HWND_TOPMOST, SWP_FRAMECHANGED,
+        SWP_SHOWWINDOW, WS_EX_APPWINDOW, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
     };
     let title: Vec<u16> = "Shadowless\0".encode_utf16().collect();
+    let (x, y, w, h) = windows_overlay_rect();
     unsafe {
         let hwnd = FindWindowW(std::ptr::null(), title.as_ptr());
         if hwnd.is_null() {
@@ -2427,16 +2403,18 @@ fn apply_windows_overlay_style() {
         let next = (ex | (WS_EX_TOOLWINDOW | WS_EX_TOPMOST) as isize) & !(WS_EX_APPWINDOW as isize);
         if next != ex {
             SetWindowLongPtrW(hwnd, GWL_EXSTYLE, next);
-            SetWindowPos(
-                hwnd,
-                HWND_TOPMOST,
-                0,
-                0,
-                0,
-                0,
-                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_FRAMECHANGED,
-            );
         }
+        // Always re-assert TOPMOST + exact rcMonitor geometry above Shell_TrayWnd on every open.
+        SetWindowPos(
+            hwnd,
+            HWND_TOPMOST,
+            x,
+            y,
+            w as i32,
+            h as i32,
+            SWP_FRAMECHANGED | SWP_SHOWWINDOW,
+        );
+        let _ = SetForegroundWindow(hwnd);
     }
 }
 
@@ -2995,25 +2973,16 @@ mod editor_ui_shots {
             let m_right = (i64::from(monitor.left) + m_w).min(i64::from(i32::MAX));
             let m_bottom = (i64::from(monitor.top) + m_h).min(i64::from(i32::MAX));
 
+            // Always covers the full monitor regardless of taskbar edge (rcWork), minus 1 px DWM alpha guard.
+            assert_eq!(x, monitor.left, "x != m.left: {got:?} m={monitor:?}");
+            assert_eq!(y, monitor.top, "y != m.top: {got:?} m={monitor:?}");
+            assert_eq!(i64::from(w), m_w.clamp(1, i64::from(u32::MAX)), "w != m_w: {got:?} m={monitor:?}");
+            let expected_h = if m_h >= 2 { (m_h - 1).clamp(1, i64::from(u32::MAX)) } else { 1 };
+            assert_eq!(i64::from(h), expected_h, "h != expected DWM-guarded m_h: {got:?} m={monitor:?}");
+
             // Containment inside normalized monitor bounds.
-            assert!(x >= monitor.left, "x < m.left: {got:?} m={monitor:?}");
-            assert!(y >= monitor.top, "y < m.top: {got:?} m={monitor:?}");
             assert!(i64::from(x) + i64::from(w) <= m_right, "right > m.right: {got:?} m={monitor:?}");
             assert!(i64::from(y) + i64::from(h) <= m_bottom, "bottom > m.bottom: {got:?} m={monitor:?}");
-
-            // Non-overlap with taskbar when work is a valid sub-rect intersecting monitor.
-            let c_left = work.left.max(monitor.left).min(m_right as i32);
-            let c_top = work.top.max(monitor.top).min(m_bottom as i32);
-            let c_right = work.right.max(monitor.left).min(m_right as i32);
-            let c_bottom = work.bottom.max(monitor.top).min(m_bottom as i32);
-            if c_right > c_left && c_bottom > c_top {
-                assert!(x >= c_left && y >= c_top, "top-left escapes work: {got:?} w={work:?}");
-                assert!(
-                    i64::from(x) + i64::from(w) <= i64::from(c_right)
-                        && i64::from(y) + i64::from(h) <= i64::from(c_bottom),
-                    "bottom-right escapes work: {got:?} w={work:?}"
-                );
-            }
 
             // Fullscreen DWM alpha guard: never cover 100% of a monitor with height >= 2.
             if m_h >= 2 {

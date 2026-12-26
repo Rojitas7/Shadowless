@@ -16,7 +16,7 @@ export component PlayerPage inherits Rectangle {
     // Rounded panel with a surface margin around the picture. Full screen is edge to edge (no radius, no margin, no top bar).
     property <length> pad: root.fullscreen ? 0px : 12px;
     property <length> header-h: root.fullscreen ? 0px : 44px;
-    property <length> bar-space: root.fullscreen ? 0px : 68px;
+    property <length> bar-space: 0px;
     property <length> pic-radius: root.fullscreen ? 0px : 8px;
     border-radius: root.fullscreen ? 0px : Theme.radius-panel;
     clip: true;
@@ -58,14 +58,14 @@ export component PlayerPage inherits Rectangle {
     in property <bool> has-previous;
     in property <bool> has-next;
     in-out property <bool> fullscreen: false;
-    // Controls auto-hide in fullscreen after 2.5 s of pointer inactivity; never while paused or interacting.
+    // Controls auto-hide after 2.5 s of pointer inactivity while playing (both normal and fullscreen).
     property <bool> idle: false;
     property <int> idle-ticks: 0;
-    property <length> transport-height: 60px;
+    property <length> transport-height: 76px;
     property <bool> pinned: root.paused || tr-bar.bar-hover || tr-bar.scrubbing || root.mixer-open || root.player-error != "";
-    property <bool> shown: !root.fullscreen || root.pinned || !root.idle;
+    property <bool> shown: root.pinned || !root.idle;
     function activity() { root.idle = false; root.idle-ticks = 0; }
-    Timer { interval: 500ms; running: root.fullscreen && !root.pinned && !root.idle; triggered => { root.idle-ticks += 1; if (root.idle-ticks >= 5) { root.idle = true; } } }
+    Timer { interval: 500ms; running: !root.pinned && !root.idle; triggered => { root.idle-ticks += 1; if (root.idle-ticks >= 5) { root.idle = true; } } }
     callback leave-player();
     callback open-editor(string);
     callback seek(float);
@@ -158,7 +158,7 @@ export component PlayerPage inherits Rectangle {
     // video surface: pointer activity wakes the controls, a click toggles playback
     vta := TouchArea {
         x: root.pad; y: root.header-h; width: parent.width - 2 * root.pad; height: parent.height - root.header-h - root.bar-space - root.pad;
-        mouse-cursor: root.fullscreen && !root.shown && !root.paused ? MouseCursor.none : MouseCursor.default;
+        mouse-cursor: !root.shown && !root.paused ? MouseCursor.none : MouseCursor.default;
         changed mouse-x => { root.activity(); }
         changed mouse-y => { root.activity(); }
         clicked => { root.activity(); root.toggle-pause(); }
@@ -192,44 +192,51 @@ export component PlayerPage inherits Rectangle {
     if root.player-error != "" : Text { y: root.fullscreen ? 16px : 52px; x: 40px; width: parent.width - 80px; text: root.player-error; color: Theme.error; font-size: 12px; wrap: word-wrap; }
     SpeedFeedback { x: (parent.width - self.width) / 2; y: root.fullscreen ? 24px : 64px; text: root.speed-text; shown: root.speed-shown; }
 
-    // Unified solid bottom transport (shared with Quick Editor; truly centered playback cluster).
-    tr-bar := Transport {
-        x: root.fullscreen ? 24px : root.pad;
-        width: root.fullscreen ? max(320px, parent.width - 48px) : parent.width - 2 * root.pad;
-        y: root.fullscreen
-            ? (root.shown ? parent.height - self.height - 20px : parent.height + 8px)
-            : parent.height - root.pad - self.height;
-        opacity: root.fullscreen ? (root.shown ? 1 : 0) : 1;
-        visible: !root.fullscreen || root.shown || self.opacity > 0.01;
-        animate y { duration: root.fullscreen ? (root.shown ? 180ms : 140ms) : 0ms; easing: ease-out; }
-        animate opacity { duration: root.fullscreen ? (root.shown ? 180ms : 140ms) : 0ms; easing: ease-out; }
-        time-text: root.clock(root.position) + " / " + root.clock(root.duration);
-        paused: root.paused;
-        speed-text: root.speed-text;
-        duration-ms: root.duration * 1000;
-        position-ms: root.position * 1000;
-        volume <=> root.player-volume;
-        muted: root.player-muted;
-        fullscreen-active: root.fullscreen;
-        center-playback: true;
-        show-prev-next: true;
-        has-previous: root.has-previous;
-        has-next: root.has-next;
-        show-mixer-button: root.shared-mixer-rows.length > 0 || root.player-mix-rows.length > 0;
-        mixer-open: root.mixer-open;
-        show-input-hud-button: root.player-input-keys.length > 0;
-        input-hud-shown: root.player-input-shown;
-        seek(ms) => { root.activity(); if (root.duration > 0) { root.seek(ms / (root.duration * 1000)); } }
-        toggle-play() => { root.activity(); root.toggle-pause(); }
-        step-seek(ms) => { root.activity(); if (root.duration > 0) { root.seek(max(0, min(root.duration, root.position + ms / 1000)) / root.duration); } }
-        previous-replay() => { root.activity(); root.previous-replay(); }
-        next-replay() => { root.activity(); root.next-replay(); }
-        change-speed(d) => { root.activity(); root.change-speed(d); }
-        set-volume(v) => { root.activity(); root.player-volume = v; root.set-player-volume(v); }
-        toggle-mute() => { root.activity(); root.toggle-player-mute(); }
-        toggle-mixer() => { root.activity(); root.mixer-open = !root.mixer-open; }
-        toggle-input-hud() => { root.activity(); root.player-input-shown = !root.player-input-shown; }
-        toggle-fullscreen() => { root.fullscreen = !root.fullscreen; }
+    // Floating transport over the bottom of the video with a subtle dark gradient scrim (normal & fullscreen).
+    Rectangle {
+        x: root.pad;
+        width: parent.width - 2 * root.pad;
+        height: 92px;
+        y: parent.height - root.pad - self.height;
+        border-radius: root.pic-radius;
+        clip: true;
+        opacity: root.shown ? 1 : 0;
+        visible: root.shown || self.opacity > 0.01;
+        animate opacity { duration: root.shown ? 180ms : 220ms; easing: ease-out; }
+        background: @linear-gradient(180deg, #00000000 0%, #000000b3 60%, #000000eb 100%);
+        tr-bar := Transport {
+            x: root.fullscreen ? 24px : 12px;
+            width: max(320px, parent.width - (root.fullscreen ? 48px : 24px));
+            y: parent.height - self.height - (root.fullscreen ? 16px : 10px);
+            floating: true;
+            time-text: root.clock(root.position) + " / " + root.clock(root.duration);
+            paused: root.paused;
+            speed-text: root.speed-text;
+            duration-ms: root.duration * 1000;
+            position-ms: root.position * 1000;
+            volume <=> root.player-volume;
+            muted: root.player-muted;
+            fullscreen-active: root.fullscreen;
+            center-playback: true;
+            show-prev-next: true;
+            has-previous: root.has-previous;
+            has-next: root.has-next;
+            show-mixer-button: root.shared-mixer-rows.length > 0 || root.player-mix-rows.length > 0;
+            mixer-open: root.mixer-open;
+            show-input-hud-button: root.player-input-keys.length > 0;
+            input-hud-shown: root.player-input-shown;
+            seek(ms) => { root.activity(); if (root.duration > 0) { root.seek(ms / (root.duration * 1000)); } }
+            toggle-play() => { root.activity(); root.toggle-pause(); }
+            step-seek(ms) => { root.activity(); if (root.duration > 0) { root.seek(max(0, min(root.duration, root.position + ms / 1000)) / root.duration); } }
+            previous-replay() => { root.activity(); root.previous-replay(); }
+            next-replay() => { root.activity(); root.next-replay(); }
+            change-speed(d) => { root.activity(); root.change-speed(d); }
+            set-volume(v) => { root.activity(); root.player-volume = v; root.set-player-volume(v); }
+            toggle-mute() => { root.activity(); root.toggle-player-mute(); }
+            toggle-mixer() => { root.activity(); root.mixer-open = !root.mixer-open; }
+            toggle-input-hud() => { root.activity(); root.player-input-shown = !root.player-input-shown; }
+            toggle-fullscreen() => { root.fullscreen = !root.fullscreen; }
+        }
     }
     if root.player-overlap || root.player-mix-error : Text {
         x: root.pad + 12px;

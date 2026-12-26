@@ -18,6 +18,7 @@ export component Transport inherits Rectangle {
     in property <float> duration-ms;
     in property <float> position-ms;
     in property <bool> fullscreen-active: false;
+    in property <bool> floating: false;
     in property <bool> center-playback: false;
     in property <bool> show-prev-next: false;
     in property <bool> has-previous: false;
@@ -48,9 +49,9 @@ export component Transport inherits Rectangle {
     property <bool> tiny: root.width < 450px;
     property <bool> micro: root.width < 360px;
     height: 60px;
-    border-radius: 8px;
-    background: Theme.card;
-    border-width: 1px;
+    border-radius: root.floating ? 0px : 8px;
+    background: root.floating ? transparent : Theme.card;
+    border-width: root.floating ? 0px : 1px;
     border-color: Theme.border-control;
     bg-ta := TouchArea { }   // swallow clicks on the bar's background and report hover
     VerticalLayout {
