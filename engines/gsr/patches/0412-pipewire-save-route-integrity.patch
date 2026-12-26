@@ -1,0 +1,670 @@
+From: Shadowless <engine@shadowless.invalid>
+Subject: [PATCH] Validate dynamic audio coverage across saves and graph changes
+
+Fence saves before inspecting route history and conservatively date link loss
+from the last verified healthy graph. Preserve established channel coverage
+and report route transfers that interrupt capture. Resolve first attachment
+at full link readiness and exclude paused time from recording route checks.
+
+diff --git a/include/pipewire_audio.h b/include/pipewire_audio.h
+index 0dea0fea581dda7418bb582893db24a31add01d7..fd7744c27a7b9a19c42f0e76c9210a6a030dbefc 100644
+--- a/include/pipewire_audio.h
++++ b/include/pipewire_audio.h
+@@ -24,7 +24,9 @@ typedef struct {
+     gsr_pipewire_audio_node_type type;
+     bool is_virtual;
+     double route_setup_since, missing_route_since;
++    double route_verified_at, route_loss_from;
+     int route_loss_sync;
++    unsigned int declared_channels, required_channels, required_links, required_sides;
+     bool ever_routed;
+     bool route_failure_reported;
+     bool is_application; /* The node has application properties (application.id, application.name or application.process.binary), so it's an application and not a device or a module stream */
+@@ -85,6 +87,9 @@ typedef struct {
+     struct pw_registry *registry;
+     struct spa_hook registry_listener;
+     int server_version_sync;
++    struct gsr_pipewire_audio_save_fence *save_fences;
++    int route_checkpoint_sync;
++    double route_checkpoint_started;
+     bool core_failed;
+     bool core_sync_done;
+ 
+@@ -198,8 +203,15 @@ typedef void (*gsr_pipewire_audio_route_failure_cb)(const char *name, const char
+ uint64_t gsr_pipewire_audio_describe_route_failures(gsr_pipewire_audio *self, uint64_t since,
+     gsr_pipewire_audio_route_failure_cb callback, void *userdata);
+ void gsr_pipewire_audio_prune_replay_route_failures(gsr_pipewire_audio *self, double oldest_packet);
++void gsr_pipewire_audio_checkpoint_routes(gsr_pipewire_audio *self, double when);
+ uint64_t gsr_pipewire_audio_describe_replay_route_failures(gsr_pipewire_audio *self, double start, double end,
+     gsr_pipewire_audio_route_failure_cb callback, void *userdata);
++typedef struct {
++    double start, end;
++} gsr_pipewire_audio_pause;
++uint64_t gsr_pipewire_audio_describe_recording_route_failures(gsr_pipewire_audio *self, double start, double end,
++    const gsr_pipewire_audio_pause *pauses, size_t num_pauses, double open_pause,
++    gsr_pipewire_audio_route_failure_cb callback, void *userdata);
+ bool gsr_pipewire_audio_router_alive(gsr_pipewire_audio *self);
+ void gsr_pipewire_audio_activate_route(gsr_pipewire_audio *self, const char *input);
+ void gsr_pipewire_audio_remove_route(gsr_pipewire_audio *self, const char *input);
+diff --git a/include/recorder/recording_clock.h b/include/recorder/recording_clock.h
+index 28c5d512eb0aa0f46bf5c1eeb3a34da2628648b3..aff1ec068aa17c7cea907519bd99e77edea46fc6 100644
+--- a/include/recorder/recording_clock.h
++++ b/include/recorder/recording_clock.h
+@@ -27,7 +27,8 @@ gsr_recording_clock_snapshot gsr_recording_clock_sample(const gsr_recording_cloc
+ 
+ double gsr_recording_clock_get_media_time(const gsr_recording_clock *self);
+ 
+-void gsr_recording_clock_set_paused(gsr_recording_clock *self, bool paused);
++/* Returns the monotonic wall time of the transition, or zero without a change. */
++double gsr_recording_clock_set_paused(gsr_recording_clock *self, bool paused);
+ bool gsr_recording_clock_is_paused(const gsr_recording_clock *self);
+ 
+ #endif /* GSR_RECORDER_RECORDING_CLOCK_H */
+diff --git a/src/pipewire_audio.c b/src/pipewire_audio.c
+index 885eefcde533b96f25dbf2f1e8603abffbf3dceb..4d6079d7010c3d4682a265bc8c8fc9765e549598 100644
+--- a/src/pipewire_audio.c
++++ b/src/pipewire_audio.c
+@@ -14,6 +14,23 @@ typedef struct {
+     const gsr_pipewire_audio_port *input_port;
+ } gsr_pipewire_audio_desired_link;
+ 
++typedef struct gsr_pipewire_audio_save_fence {
++    struct gsr_pipewire_audio_save_fence *next;
++    double started;
++    int seq;
++    bool done;
++} gsr_pipewire_audio_save_fence;
++
++/* A reply drains events ordered before the request. Use the request time so
++   delivery latency cannot move the verified point past a queued loss. */
++static void verify_healthy_routes(gsr_pipewire_audio *self, double when) {
++    for(size_t i = 0; i < self->num_stream_nodes; ++i) {
++        gsr_pipewire_audio_node *node = &self->stream_nodes[i];
++        if(node->ever_routed && !node->missing_route_since && when > node->route_verified_at)
++            node->route_verified_at = when;
++    }
++}
++
+ static void on_core_error_cb(void *user_data, uint32_t id, int seq, int res, const char *message) {
+     gsr_pipewire_audio *self = user_data;
+     if(id == PW_ID_CORE && (res == -EPIPE || res == -ECONNRESET || res == -ENOTCONN) && !self->core_failed) {
+@@ -37,6 +54,18 @@ static void on_core_done_cb(void *user_data, uint32_t id, int seq) {
+         self->core_sync_done = true;
+         pw_thread_loop_signal(self->thread_loop, false);
+     }
++    for(gsr_pipewire_audio_save_fence *fence = self->save_fences; fence; fence = fence->next) {
++        if(fence->seq == seq) {
++            verify_healthy_routes(self, fence->started);
++            fence->done = true;
++            pw_thread_loop_signal(self->thread_loop, false);
++            break;
++        }
++    }
++    if(self->route_checkpoint_sync > 0 && self->route_checkpoint_sync == seq) {
++        verify_healthy_routes(self, self->route_checkpoint_started);
++        self->route_checkpoint_sync = 0;
++    }
+ }
+ 
+ static const struct pw_core_events core_events = {
+@@ -45,8 +74,6 @@ static const struct pw_core_events core_events = {
+     .error = on_core_error_cb,
+ };
+ 
+-static bool pipewire_sync(gsr_pipewire_audio *self, const struct timespec *deadline);
+-
+ static gsr_pipewire_audio_node* gsr_pipewire_audio_get_node_by_name_case_insensitive(gsr_pipewire_audio *self, const char *node_name, gsr_pipewire_audio_node_type node_type) {
+     for(size_t i = 0; i < self->num_stream_nodes; ++i) {
+         const gsr_pipewire_audio_node *node = &self->stream_nodes[i];
+@@ -187,11 +214,14 @@ typedef struct {
+ 
+ static void note_owned_link_loss(gsr_pipewire_audio_link_state *state, bool possible_departure);
+ static void confirm_owned_link_loss(gsr_pipewire_audio_link_state *state);
++static void note_owned_link_ready(gsr_pipewire_audio_link_state *state);
+ 
+ static void owned_link_bound(void *userdata, uint32_t id) {
+     gsr_pipewire_audio_link_state *state = userdata;
+     state->bound = true;
+     state->id = id;
++    if(state->established && !state->rejected)
++        note_owned_link_ready(state);
+ }
+ 
+ static void owned_link_removed(void *userdata) {
+@@ -211,6 +241,7 @@ static void owned_link_error(void *userdata, int seq, int res, const char *messa
+ 
+ static void owned_link_info(void *userdata, const struct pw_link_info *info) {
+     gsr_pipewire_audio_link_state *state = userdata;
++    const bool was_established = state->established;
+     if(info->state < PW_LINK_STATE_PAUSED)
+         note_owned_link_loss(state, info->state != PW_LINK_STATE_ERROR);
+     else if(state->route_loss_sync && !state->rejected)
+@@ -218,6 +249,8 @@ static void owned_link_info(void *userdata, const struct pw_link_info *info) {
+     if(info->state <= PW_LINK_STATE_UNLINKED)
+         state->rejected = true;
+     state->established = info->state >= PW_LINK_STATE_PAUSED;
++    if(!was_established && state->established && state->bound && !state->rejected)
++        note_owned_link_ready(state);
+ }
+ 
+ static const struct pw_proxy_events owned_proxy_events = {
+@@ -272,6 +305,8 @@ static bool owned_link_ready(const gsr_pipewire_audio_link_state *state) {
+     return state && state->bound && state->established && !state->rejected;
+ }
+ 
++static gsr_pipewire_audio_node* gsr_pipewire_audio_get_node_by_id(gsr_pipewire_audio *self, uint32_t node_id);
++
+ static bool gsr_pipewire_audio_establish_owned_link(gsr_pipewire_audio *self, const gsr_pipewire_audio_port *output,
+     const gsr_pipewire_audio_port *input) {
+     const double now = clock_get_monotonic_seconds();
+@@ -282,7 +317,9 @@ static bool gsr_pipewire_audio_establish_owned_link(gsr_pipewire_audio *self, co
+         if(owned_link_ready(link->state))
+             return true;
+         /* Allow negotiation first. A rejected or stalled proxy must be recreated. */
+-        const double retry_seconds = !link->state || link->state->rejected ? 0.5 : 2.0;
++        const gsr_pipewire_audio_node *node = gsr_pipewire_audio_get_node_by_id(self, output->node_id);
++        const double rejected_retry_seconds = node && node->route_setup_since > 0.0 ? 0.1 : 0.5;
++        const double retry_seconds = !link->state || link->state->rejected ? rejected_retry_seconds : 2.0;
+         if(now - link->attempted_at < retry_seconds || link->attempted_at == 0.0)
+             return false;
+         gsr_pipewire_audio_remove_owned_link(self, i);
+@@ -335,6 +372,20 @@ static bool gsr_pipewire_audio_should_link(const gsr_pipewire_audio *self,
+     return request->inverted != requested_link_matches_name_case_insensitive_any_type(self, request, node->name);
+ }
+ 
++static const gsr_pipewire_audio_requested_link *dynamic_request_for_link(gsr_pipewire_audio *self,
++        const gsr_pipewire_audio_node *output, uint32_t input_node_id) {
++    const gsr_pipewire_audio_node *input = gsr_pipewire_audio_get_node_by_id(self, input_node_id);
++    if(!input)
++        return NULL;
++    for(size_t i = 0; i < self->num_requested_links; ++i) {
++        const gsr_pipewire_audio_requested_link *request = &self->requested_links[i];
++        if(request->route != GSR_DYNAMIC_AUDIO_ROUTE_NONE && strcasecmp(request->input_name, input->name) == 0 &&
++                gsr_pipewire_audio_should_link(self, request, output))
++            return request;
++    }
++    return NULL;
++}
++
+ static void gsr_pipewire_audio_report_overflow(gsr_pipewire_audio *self, const char *name) {
+     for(size_t i = 0; i < self->num_overflow_apps; ++i) {
+         if(strcasecmp(self->overflow_apps[i], name) == 0)
+@@ -384,6 +435,7 @@ static gsr_replay_route_failure* pop_replay_route_failure(gsr_pipewire_audio *se
+ }
+ 
+ static void remember_replay_route_failure(gsr_pipewire_audio *self, const gsr_pipewire_audio_node *node, double end) {
++    const double start = node->route_loss_from > 0.0 ? node->route_loss_from : node->missing_route_since;
+     gsr_replay_route_failure *failure;
+     if(self->num_replay_route_failures == GSR_REPLAY_ROUTE_FAILURE_HISTORY) {
+         /* Reuse the oldest closed record even when a save pins pruning.
+@@ -393,12 +445,12 @@ static void remember_replay_route_failure(gsr_pipewire_audio *self, const gsr_pi
+     } else {
+         failure = malloc(sizeof(*failure));
+         if(!failure) {
+-            forget_replay_route_failure(self, node->missing_route_since, end);
++            forget_replay_route_failure(self, start, end);
+             return;
+         }
+     }
+     failure->next = NULL;
+-    failure->start = node->missing_route_since;
++    failure->start = start;
+     failure->end = end;
+     snprintf(failure->name, sizeof(failure->name), "%s", node->name);
+     if(self->replay_route_failures_tail)
+@@ -448,6 +500,7 @@ static void dynamic_route_status(gsr_pipewire_audio *self, gsr_pipewire_audio_no
+     if(ready) {
+         remember_replay_route_failure(self, node, now);
+         node->missing_route_since = 0.0;
++        node->route_loss_from = 0.0;
+         node->route_failure_reported = false;
+     }
+ }
+@@ -463,14 +516,14 @@ static void update_dynamic_route(gsr_pipewire_audio *self, gsr_pipewire_audio_no
+             return;
+     }
+     if(ready) {
++        if(!node->ever_routed || node->missing_route_since > 0.0)
++            node->route_verified_at = clock_get_monotonic_seconds();
+         node->ever_routed = true;
+         node->route_setup_since = 0.0;
+     }
+     dynamic_route_status(self, node, ready);
+ }
+ 
+-static gsr_pipewire_audio_node* gsr_pipewire_audio_get_node_by_id(gsr_pipewire_audio *self, uint32_t node_id);
+-
+ static void confirm_owned_link_loss(gsr_pipewire_audio_link_state *state) {
+     gsr_pipewire_audio_node *output = gsr_pipewire_audio_get_node_by_id(state->router, state->output_node_id);
+     if(output && output->route_loss_sync == state->route_loss_sync)
+@@ -486,31 +539,87 @@ static void note_owned_link_loss(gsr_pipewire_audio_link_state *state, bool poss
+ 
+     gsr_pipewire_audio *self = state->router;
+     gsr_pipewire_audio_node *output = gsr_pipewire_audio_get_node_by_id(self, state->output_node_id);
+-    const gsr_pipewire_audio_node *input = gsr_pipewire_audio_get_node_by_id(self, state->input_node_id);
+-    if(!output || !input)
++    if(!output || !dynamic_request_for_link(self, output, state->input_node_id))
+         return;
+ 
+-    for(size_t i = 0; i < self->num_requested_links; ++i) {
+-        const gsr_pipewire_audio_requested_link *request = &self->requested_links[i];
+-        if(request->route != GSR_DYNAMIC_AUDIO_ROUTE_NONE &&
+-                strcasecmp(request->input_name, input->name) == 0 &&
+-                gsr_pipewire_audio_should_link(self, request, output)) {
+-            check_route_setup_timeout(output, clock_get_monotonic_seconds());
+-            output->route_setup_since = 0.0;
+-            if(!possible_departure) {
+-                output->route_loss_sync = 0;
+-            } else if(output->missing_route_since == 0.0 && self->core && !self->core_failed) {
+-                /* PipeWire destroys a node's links and ports before removing the node.
+-                   The round trip confirms a loss if the node survives those events. */
+-                const int seq = pw_core_sync(self->core, PW_ID_CORE, 0);
+-                if(seq > 0)
+-                    output->route_loss_sync = seq;
++    if(output->route_setup_since > 0.0) {
++        check_route_setup_timeout(output, clock_get_monotonic_seconds());
++        return;
++    }
++    if(!possible_departure) {
++        output->route_loss_sync = 0;
++    } else if(output->missing_route_since == 0.0 && self->core && !self->core_failed) {
++        /* PipeWire destroys a node's links and ports before removing the node.
++           The round trip confirms a loss if the node survives those events. */
++        const int seq = pw_core_sync(self->core, PW_ID_CORE, 0);
++        if(seq > 0)
++            output->route_loss_sync = seq;
++    }
++    state->route_loss_sync = output->route_loss_sync;
++    if(!output->missing_route_since)
++        output->route_loss_from = output->route_verified_at;
++    dynamic_route_status(self, output, false);
++}
++
++static void reconcile_owned_route(gsr_pipewire_audio *self, gsr_pipewire_audio_node *output,
++        const gsr_pipewire_audio_port *left, const gsr_pipewire_audio_port *right, bool create) {
++    gsr_pipewire_audio_desired_link desired[64];
++    const size_t count = left && right ? gsr_pipewire_get_node_output_ports(self, output, desired, 64, left, right) : 0;
++    unsigned int sides = 0, channels = 0;
++    bool ready = count > 0;
++    for(size_t i = 0; i < count; ++i) {
++        const gsr_pipewire_audio_port *source = desired[i].output_port;
++        const gsr_pipewire_audio_port *sink = desired[i].input_port;
++        sides |= sink == left ? 1 : 2;
++        if(i == 0 || source != desired[i - 1].output_port)
++            ++channels;
++        if(create) {
++            ready &= gsr_pipewire_audio_establish_owned_link(self, source, sink);
++        } else {
++            bool linked = false;
++            for(size_t j = 0; j < self->num_owned_links; ++j) {
++                const gsr_pipewire_audio_owned_link *link = &self->owned_links[j];
++                if(link->output_port_id == source->id && link->input_port_id == sink->id && owned_link_ready(link->state)) {
++                    linked = true;
++                    break;
++                }
+             }
+-            state->route_loss_sync = output->route_loss_sync;
+-            dynamic_route_status(self, output, false);
+-            return;
++            ready &= linked;
+         }
+     }
++    const bool mono = channels == 1 && string_ends_with(desired[0].output_port->name, "_MONO");
++    /* A confirmed layout can replace a prior one. A smaller port inventory
++       by itself can also be a missing channel and leaves the outage open. */
++    const bool confirmed_layout = channels > 0 && (channels == output->declared_channels || mono);
++    ready &= confirmed_layout ||
++        (channels >= output->required_channels &&
++            count >= output->required_links && (sides & output->required_sides) == output->required_sides);
++    if(ready) {
++        output->route_loss_sync = 0;
++        output->required_channels = channels;
++        output->required_links = count;
++        output->required_sides = sides;
++    }
++    /* Link callbacks establish readiness at delivery time, even if the next
++       recorder poll runs past the setup deadline. */
++    if(ready || create)
++        update_dynamic_route(self, output, ready);
++}
++
++static void note_owned_link_ready(gsr_pipewire_audio_link_state *state) {
++    gsr_pipewire_audio *self = state->router;
++    if(!self)
++        return;
++    gsr_pipewire_audio_node *output = gsr_pipewire_audio_get_node_by_id(self, state->output_node_id);
++    if(!output)
++        return;
++    const gsr_pipewire_audio_requested_link *request = dynamic_request_for_link(self, output, state->input_node_id);
++    if(!request)
++        return;
++    const gsr_pipewire_audio_node *input = gsr_pipewire_audio_get_node_by_id(self, state->input_node_id);
++    const gsr_pipewire_audio_port *left, *right;
++    gsr_pipewire_get_node_input_port_by_type(self, input, request->input_type, &left, &right);
++    reconcile_owned_route(self, output, left, right, false);
+ }
+ 
+ static void gsr_pipewire_audio_create_link(gsr_pipewire_audio *self, const gsr_pipewire_audio_requested_link *requested_link) {
+@@ -538,17 +647,13 @@ static void gsr_pipewire_audio_create_link(gsr_pipewire_audio *self, const gsr_p
+             output_node->route_loss_sync = 0;
+         }
+ 
+-        const size_t num_desired_links = input_fl_port && input_fr_port
+-            ? gsr_pipewire_get_node_output_ports(self, output_node, desired_links, 64, input_fl_port, input_fr_port) : 0;
+-        bool ready = num_desired_links > 0;
+-        for(size_t j = 0; j < num_desired_links; ++j) {
+-            if(dynamic)
+-                ready &= gsr_pipewire_audio_establish_owned_link(self, desired_links[j].output_port, desired_links[j].input_port);
+-            else
++        if(dynamic) {
++            reconcile_owned_route(self, output_node, input_fl_port, input_fr_port, true);
++        } else {
++            const size_t num_desired_links = gsr_pipewire_get_node_output_ports(self, output_node, desired_links, 64, input_fl_port, input_fr_port);
++            for(size_t j = 0; j < num_desired_links; ++j)
+                 gsr_pipewire_audio_establish_link(self, desired_links[j].output_port, desired_links[j].input_port);
+         }
+-        if(dynamic)
+-            update_dynamic_route(self, output_node, ready);
+     }
+ 
+     if(requested_link->route == GSR_DYNAMIC_AUDIO_ROUTE_REMAINDER) {
+@@ -629,45 +734,116 @@ void gsr_pipewire_audio_prune_replay_route_failures(gsr_pipewire_audio *self, do
+     pw_thread_loop_unlock(self->thread_loop);
+ }
+ 
+-static void describe_replay_outage(const char *name, double outage_start, double outage_end,
+-        double start, double end, gsr_pipewire_audio_route_failure_cb callback, void *userdata) {
+-    if(outage_start <= end && outage_end >= start)
+-        callback(name[0] ? name : "Unnamed playback", "route-unavailable", userdata);
++static void describe_save_outage(const char *name, double outage_start, double outage_end,
++        double start, double end, const gsr_pipewire_audio_pause *pauses, size_t num_pauses, double open_pause,
++        gsr_pipewire_audio_route_failure_cb callback, void *userdata) {
++    if(outage_start > end || outage_end < start)
++        return;
++    const double overlap_start = outage_start > start ? outage_start : start;
++    const double overlap_end = outage_end < end ? outage_end : end;
++    if(open_pause > 0.0 && overlap_start >= open_pause)
++        return;
++    for(size_t i = 0; i < num_pauses && pauses[i].start <= overlap_start; ++i) {
++        if(overlap_end <= pauses[i].end)
++            return;
++    }
++    callback(name[0] ? name : "Unnamed playback", "route-unavailable", userdata);
+ }
+ 
+-uint64_t gsr_pipewire_audio_describe_replay_route_failures(gsr_pipewire_audio *self, double start, double end,
++static bool has_pending_route_loss(const gsr_pipewire_audio *self) {
++    for(size_t i = 0; i < self->num_stream_nodes; ++i) {
++        if(self->stream_nodes[i].route_loss_sync)
++            return true;
++    }
++    return false;
++}
++
++static bool fence_save_routes(gsr_pipewire_audio *self) {
++    struct timespec deadline;
++    if(!self->core || pw_thread_loop_get_time(self->thread_loop, &deadline, SPA_NSEC_PER_SEC) < 0)
++        return false;
++    gsr_pipewire_audio_save_fence fence = {.next = self->save_fences};
++    self->save_fences = &fence;
++    do {
++        fence.done = false;
++        fence.started = clock_get_monotonic_seconds();
++        fence.seq = pw_core_sync(self->core, PW_ID_CORE, 0);
++        if(fence.seq < 0)
++            break;
++        while(!fence.done && !self->core_failed) {
++            if(pw_thread_loop_timed_wait_full(self->thread_loop, &deadline) < 0)
++                break;
++        }
++        /* A loss dispatched by this fence may itself have queued a departure
++           confirmation. Include its reply under the same deadline. */
++    } while(fence.done && !self->core_failed && has_pending_route_loss(self));
++
++    gsr_pipewire_audio_save_fence **entry = &self->save_fences;
++    while(*entry != &fence)
++        entry = &(*entry)->next;
++    *entry = fence.next;
++    return fence.done && !self->core_failed;
++}
++
++static uint64_t describe_save_route_failures(gsr_pipewire_audio *self, double start, double end,
++        const gsr_pipewire_audio_pause *pauses, size_t num_pauses, double open_pause,
+         gsr_pipewire_audio_route_failure_cb callback, void *userdata) {
+     pw_thread_loop_lock(self->thread_loop);
+-    for(size_t i = 0; i < self->num_stream_nodes; ++i) {
+-        if(!self->stream_nodes[i].route_loss_sync)
+-            continue;
+-        struct timespec deadline;
+-        if(!self->core_failed && pw_thread_loop_get_time(self->thread_loop, &deadline, SPA_NSEC_PER_SEC) >= 0)
+-            pipewire_sync(self, &deadline);
+-        /* If synchronization failed, the pending timestamps still fail the save. */
+-        break;
++    const bool fence_failed = !self->core_failed &&
++        (self->thread_loop || has_pending_route_loss(self)) && !fence_save_routes(self);
++    if(self->core_failed || fence_failed) {
++        callback("PipeWire routes", self->core_failed ? "router-disconnected" : "route-fence-failed", userdata);
++        pw_thread_loop_unlock(self->thread_loop);
++        return 0;
+     }
+     reconcile_dynamic_links(self);
+     const double now = clock_get_monotonic_seconds();
+     for(const gsr_replay_route_failure *failure = self->replay_route_failures; failure; failure = failure->next)
+-        describe_replay_outage(failure->name, failure->start, failure->end, start, end, callback, userdata);
++        describe_save_outage(failure->name, failure->start, failure->end,
++            start, end, pauses, num_pauses, open_pause, callback, userdata);
+     for(size_t i = 0; i < self->num_stream_nodes; ++i) {
+         const gsr_pipewire_audio_node *node = &self->stream_nodes[i];
+-        if(node->missing_route_since > 0.0)
+-            describe_replay_outage(node->name, node->missing_route_since, now, start, end, callback, userdata);
++        if(node->missing_route_since > 0.0) {
++            const double from = node->route_loss_from > 0.0 ? node->route_loss_from : node->missing_route_since;
++            describe_save_outage(node->name, from, now, start, end, pauses, num_pauses, open_pause, callback, userdata);
++        }
+     }
+-    if(self->core_failed)
+-        callback("PipeWire routes", "router-disconnected", userdata);
+     if(self->replay_route_history_lost_through > 0.0)
+-        describe_replay_outage("PipeWire route history", self->replay_route_history_lost_from,
+-            self->replay_route_history_lost_through, start, end, callback, userdata);
++        describe_save_outage("PipeWire route history", self->replay_route_history_lost_from,
++            self->replay_route_history_lost_through, start, end, pauses, num_pauses, open_pause, callback, userdata);
+     pw_thread_loop_unlock(self->thread_loop);
+     return 0;
+ }
+ 
++uint64_t gsr_pipewire_audio_describe_replay_route_failures(gsr_pipewire_audio *self, double start, double end,
++        gsr_pipewire_audio_route_failure_cb callback, void *userdata) {
++    return describe_save_route_failures(self, start, end, NULL, 0, 0.0, callback, userdata);
++}
++
++uint64_t gsr_pipewire_audio_describe_recording_route_failures(gsr_pipewire_audio *self, double start, double end,
++        const gsr_pipewire_audio_pause *pauses, size_t num_pauses, double open_pause,
++        gsr_pipewire_audio_route_failure_cb callback, void *userdata) {
++    return describe_save_route_failures(self, start, end, pauses, num_pauses, open_pause, callback, userdata);
++}
++
++static void checkpoint_routes(gsr_pipewire_audio *self, double when) {
++    if(self->dynamic_audio && self->thread_loop && self->core && !self->core_failed) {
++        self->route_checkpoint_started = when;
++        self->route_checkpoint_sync = pw_core_sync(self->core, PW_ID_CORE, 0);
++    }
++}
++
++void gsr_pipewire_audio_checkpoint_routes(gsr_pipewire_audio *self, double when) {
++    pw_thread_loop_lock(self->thread_loop);
++    checkpoint_routes(self, when);
++    pw_thread_loop_unlock(self->thread_loop);
++}
++
+ uint64_t gsr_pipewire_audio_route_failures(gsr_pipewire_audio *self, bool check_pending) {
+     pw_thread_loop_lock(self->thread_loop);
+     reconcile_dynamic_links(self);
++    if(self->route_checkpoint_sync <= 0)
++        checkpoint_routes(self, clock_get_monotonic_seconds());
+     uint64_t failures = self->route_failures;
+     if(check_pending) {
+         failures += self->core_failed;
+@@ -927,6 +1103,10 @@ static void on_node_info_cb(void *data, const struct pw_node_info *info) {
+     const char *media_class = spa_dict_lookup(info->props, PW_KEY_MEDIA_CLASS);
+     const char *node_virtual = spa_dict_lookup(info->props, PW_KEY_NODE_VIRTUAL);
+     const bool is_virtual = node_properties_is_virtual(node_virtual, media_class);
++    const char *channels = spa_dict_lookup(info->props, PW_KEY_AUDIO_CHANNELS);
++    uint32_t declared_channels = 0;
++    if(channels)
++        spa_atou32(channels, &declared_channels, 10);
+ 
+     /* application.id is optional and not all applications set it (firefox for example doesn't).
+        Nodes not created by an application (loopback and filter streams for example) have none of these properties. */
+@@ -945,6 +1125,8 @@ static void on_node_info_cb(void *data, const struct pw_node_info *info) {
+             return;
+         }
+ 
++        const bool layout_changed = existing_node->declared_channels != declared_channels;
++        existing_node->declared_channels = declared_channels;
+         const bool name_changed = strcmp(existing_node->name, node_name) != 0;
+         if(name_changed || existing_node->is_virtual != is_virtual || existing_node->is_application != is_application) {
+             if(name_changed) {
+@@ -956,14 +1138,34 @@ static void on_node_info_cb(void *data, const struct pw_node_info *info) {
+             }
+             existing_node->is_virtual = is_virtual;
+             existing_node->is_application = is_application;
++            bool detached = false;
+             for(size_t i = self->num_owned_links; i-- > 0;) {
+-                if(self->owned_links[i].output_node_id == existing_node->id)
++                const gsr_pipewire_audio_owned_link *link = &self->owned_links[i];
++                if(link->output_node_id == existing_node->id &&
++                        !dynamic_request_for_link(self, existing_node, link->input_node_id)) {
++                    detached = true;
+                     gsr_pipewire_audio_remove_owned_link(self, i);
++                }
+             }
++            if(!is_virtual || is_application) {
++                if(detached && existing_node->ever_routed) {
++                    existing_node->route_loss_sync = 0;
++                    dynamic_route_status(self, existing_node, false);
++                }
++            } else {
++                existing_node->route_loss_sync = 0;
++                existing_node->route_setup_since = 0.0;
++                dynamic_route_status(self, existing_node, true);
++            }
++            gsr_pipewire_audio_create_links(self);
++        } else if(layout_changed) {
+             gsr_pipewire_audio_create_links(self);
+         }
+     } else {
+         gsr_pipewire_audio_add_node(self, node_binding->node_id, node_name, GSR_PIPEWIRE_AUDIO_NODE_TYPE_STREAM_OUTPUT, is_virtual, is_application);
++        gsr_pipewire_audio_node *node = gsr_pipewire_audio_get_node_by_id(self, node_binding->node_id);
++        if(node)
++            node->declared_channels = declared_channels;
+     }
+ }
+ 
+diff --git a/src/recorder/recorder.c b/src/recorder/recorder.c
+index cfd481edfd83c5d4e7d615f0fc7374172863d7e0..a7549e35bce0d14fdd673c2a6bad1888420c2054 100644
+--- a/src/recorder/recorder.c
++++ b/src/recorder/recorder.c
+@@ -109,6 +109,12 @@ struct gsr_recorder {
+     bool app_failure_untracked;
+     bool failed_app_limit_reported;
+     double recording_wall_start, recording_wall_end;
++#ifdef GSR_APP_AUDIO
++    gsr_pipewire_audio_pause *recording_pauses;
++    size_t num_recording_pauses, recording_pauses_capacity;
++    double recording_open_pause;
++    bool recording_pause_history_lost;
++#endif
+     bool keep_spools;
+     char manifest_base[PATH_MAX];
+     size_t manifest_base_streams;
+@@ -630,6 +636,11 @@ static bool recorder_begin_audio_spools(gsr_recorder *self) {
+     memset(&self->reserved_base_identity, 0, sizeof(self->reserved_base_identity));
+     self->recording_end_us = 0;
+     self->recording_wall_end = 0.0;
++#ifdef GSR_APP_AUDIO
++    self->num_recording_pauses = 0;
++    self->recording_open_pause = self->paused ? self->recording_wall_start : 0.0;
++    self->recording_pause_history_lost = false;
++#endif
+     self->manifest_base[0] = '\0';
+     self->manifest_base_streams = self->settings.is_replaying ? !self->audio_only : self->av_format_context->nb_streams;
+     if(self->settings.is_replaying) {
+@@ -1534,8 +1545,29 @@ static void recorder_update_frame_hdr_metadata(gsr_recorder *self) {
+ 
+ static void recorder_set_clock_paused(gsr_recorder *self, bool paused) {
+     gsr_audio_capture_lock_filter(&self->audio_capture);
+-    gsr_recording_clock_set_paused(self->recording_clock, paused);
++    const double transition = gsr_recording_clock_set_paused(self->recording_clock, paused);
+     gsr_audio_capture_unlock_filter(&self->audio_capture);
++#ifdef GSR_APP_AUDIO
++    if(transition == 0.0 || !self->spooling || self->recording_wall_end > 0.0 || self->recording_pause_history_lost)
++        return;
++    if(paused) {
++        self->recording_open_pause = transition;
++        if(self->pipewire_audio)
++            gsr_pipewire_audio_checkpoint_routes(self->pipewire_audio, transition);
++    } else if(self->recording_open_pause > 0.0) {
++        if(gsr_array_ensure_capacity((void**)&self->recording_pauses, self->num_recording_pauses,
++                &self->recording_pauses_capacity, sizeof(*self->recording_pauses))) {
++            self->recording_pauses[self->num_recording_pauses++] = (gsr_pipewire_audio_pause){
++                .start = self->recording_open_pause, .end = transition
++            };
++        } else {
++            self->recording_pause_history_lost = true;
++        }
++        self->recording_open_pause = 0.0;
++    }
++#else
++    (void)transition;
++#endif
+ }
+ 
+ static void recorder_capture_and_encode_frame(gsr_recorder *self, bool damaged) {
+@@ -1697,8 +1729,11 @@ static void recorder_omit_route_failure(const char *name, const char *reason, vo
+ static void recorder_check_recording_routes(gsr_recorder *self) {
+ #ifdef GSR_APP_AUDIO
+     if(self->spooling && self->pipewire_audio) {
+-        self->recording_inventory.additional_omissions += gsr_pipewire_audio_describe_replay_route_failures(
++        if(self->recording_pause_history_lost)
++            gsr_audio_inventory_omit(&self->recording_inventory, "PipeWire routes", "pause-history-unavailable");
++        self->recording_inventory.additional_omissions += gsr_pipewire_audio_describe_recording_route_failures(
+             self->pipewire_audio, self->recording_wall_start, self->recording_wall_end,
++            self->recording_pauses, self->num_recording_pauses, self->recording_open_pause,
+             recorder_omit_route_failure, &self->recording_inventory);
+     }
+ #else
+@@ -2220,6 +2255,7 @@ void gsr_recorder_destroy(gsr_recorder *self, bool exiting) {
+ #ifdef GSR_APP_AUDIO
+     recorder_join_audio_discovery(self);
+     free(self->app_choices);
++    free(self->recording_pauses);
+     while(self->failed_apps) {
+         recorder_failed_app *app = self->failed_apps;
+         self->failed_apps = app->next;
+diff --git a/src/recorder/recording_clock.c b/src/recorder/recording_clock.c
+index 5138eb263431db59c98eb5cffd797d6534f423e0..6e7e1e64d7451a35ac1efe1fb629c1cb2374f6a8 100644
+--- a/src/recorder/recording_clock.c
++++ b/src/recorder/recording_clock.c
+@@ -67,10 +67,11 @@ double gsr_recording_clock_get_media_time(const gsr_recording_clock *self) {
+     return gsr_recording_clock_sample(self).time;
+ }
+ 
+-void gsr_recording_clock_set_paused(gsr_recording_clock *self, bool paused) {
++double gsr_recording_clock_set_paused(gsr_recording_clock *self, bool paused) {
+     pthread_mutex_lock(&self->mutex);
++    double now = 0.0;
+     if(paused != self->paused) {
+-        const double now = clock_get_monotonic_seconds();
++        now = clock_get_monotonic_seconds();
+         if(paused)
+             self->paused_time_start = now;
+         else
+@@ -79,6 +80,7 @@ void gsr_recording_clock_set_paused(gsr_recording_clock *self, bool paused) {
+         ++self->generation;
+     }
+     pthread_mutex_unlock(&self->mutex);
++    return now;
+ }
+ 
+ bool gsr_recording_clock_is_paused(const gsr_recording_clock *self) {

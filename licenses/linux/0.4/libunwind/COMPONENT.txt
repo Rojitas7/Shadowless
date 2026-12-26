@@ -1,0 +1,8 @@
+component: libunwind
+version: 1.8.3-1.1
+licence: MIT
+upstream: https://www.nongnu.org/libunwind/
+source: Arch Linux package libunwind-1.8.3-1.1 (PKGBUILD/sources via the Arch package archive)
+notice-files: package
+libraries:
+  libunwind.so.8

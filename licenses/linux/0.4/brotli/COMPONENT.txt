@@ -1,0 +1,10 @@
+component: brotli
+version: 1.2.1-1.1
+licence: MIT
+upstream: https://github.com/google/brotli
+source: Arch Linux package brotli-1.2.1-1.1 (PKGBUILD/sources via the Arch package archive)
+notice-files: package
+libraries:
+  libbrotlicommon.so.1
+  libbrotlidec.so.1
+  libbrotlienc.so.1

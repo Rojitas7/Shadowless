@@ -1,0 +1,14 @@
+component: ffmpeg
+version: 2:9.1-2.1
+licence: GPL-3.0-only
+upstream: https://ffmpeg.org
+source: Arch Linux package ffmpeg-2:9.1-2.1 (PKGBUILD/sources via the Arch package archive)
+notice-files: spdx-fallback
+libraries:
+  libavcodec.so.63
+  libavdevice.so.63
+  libavfilter.so.12
+  libavformat.so.63
+  libavutil.so.61
+  libswresample.so.7
+  libswscale.so.10

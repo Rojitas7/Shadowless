@@ -1,0 +1,8 @@
+component: zeromq
+version: 4.3.5-3.1
+licence: MPL-2.0
+upstream: http://www.zeromq.org
+source: Arch Linux package zeromq-4.3.5-3.1 (PKGBUILD/sources via the Arch package archive)
+notice-files: spdx-fallback
+libraries:
+  libzmq.so.5

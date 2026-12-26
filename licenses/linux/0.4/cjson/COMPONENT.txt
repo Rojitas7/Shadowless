@@ -1,0 +1,8 @@
+component: cjson
+version: 1.7.19-1.1
+licence: MIT
+upstream: https://github.com/DaveGamble/cJSON
+source: Arch Linux package cjson-1.7.19-1.1 (PKGBUILD/sources via the Arch package archive)
+notice-files: package
+libraries:
+  libcjson.so.1

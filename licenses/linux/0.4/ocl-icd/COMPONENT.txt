@@ -1,0 +1,8 @@
+component: ocl-icd
+version: 2.3.5-1.1
+licence: BSD-2-Clause
+upstream: https://github.com/OCL-dev/ocl-icd
+source: Arch Linux package ocl-icd-2.3.5-1.1 (PKGBUILD/sources via the Arch package archive)
+notice-files: package
+libraries:
+  libOpenCL.so.1

@@ -1,0 +1,194 @@
+import { ScrollView } from "std-widgets.slint";
+import { Theme } from "theme.slint";
+import { Icons, Icon } from "icons.slint";
+import { AccentSlider, IconButton } from "controls.slint";
+import { Tr } from "tr.slint";
+
+// Shared row model for the AudioMixer component used by both Main Player and Quick Editor.
+export struct SharedMixerRow {
+    id: string,
+    label: string,
+    detail: string,         // Read-only contributing apps for destructive group mixes
+    is-group: bool,
+    indented: bool,
+    expandable: bool,
+    expanded: bool,
+    volume: float,          // 0.0 .. 2.0 (1.0 = 100%)
+    muted: bool,
+    effectively-muted: bool,
+    stream-ordinal: int,
+}
+
+// Compact, independently scrollable Audio Mixer following the Shadowless Settings visual language
+// and the owner's 0.4.1 mockup (Game, Chat ▸, Music ▸, PC ▸, Microphone).
+// Hit targets >= 32 px; restrained motion; extra gain above 100% indicates limiter engagement.
+export component AudioMixer inherits Rectangle {
+    in property <[SharedMixerRow]> rows;
+    in-out property <float> master-volume: 1.0;
+    in property <bool> master-muted: false;
+    in property <bool> limiter-active: false;
+    in property <bool> show-master: true;
+    in property <string> title: @tr("Audio mixer");
+
+    callback toggle-expand(int);
+    callback toggle-mute(int);
+    callback set-volume(int, float);
+    callback toggle-master-mute();
+    callback set-master-volume(float);
+
+    background: Theme.card;
+    border-color: Theme.border-control;
+    border-width: 1px;
+    border-radius: 10px;
+    clip: true;
+
+    VerticalLayout {
+        padding: 12px;
+        spacing: 8px;
+
+        HorizontalLayout {
+            height: 24px;
+            spacing: 8px;
+            Text {
+                text: root.title;
+                font-size: 13px;
+                font-weight: 700;
+                color: Theme.text;
+                vertical-alignment: center;
+                horizontal-stretch: 1;
+            }
+            if root.limiter-active : Rectangle {
+                height: 20px;
+                border-radius: 4px;
+                background: #3a2d54;
+                border-width: 1px;
+                border-color: Theme.accent-dim;
+                HorizontalLayout {
+                    padding-left: 6px; padding-right: 6px;
+                    Text {
+                        text: @tr("Limiter");
+                        font-size: 10px;
+                        font-weight: 600;
+                        color: Theme.accent;
+                        vertical-alignment: center;
+                    }
+                }
+            }
+        }
+
+        if root.show-master : VerticalLayout {
+            spacing: 4px;
+            HorizontalLayout {
+                height: 32px;
+                spacing: 6px;
+                Text {
+                    text: @tr("Master");
+                    font-size: 12px;
+                    font-weight: 600;
+                    color: root.master-muted ? Theme.text-muted : Theme.text;
+                    vertical-alignment: center;
+                    horizontal-stretch: 1;
+                }
+                Text {
+                    text: Math.round(root.master-volume * 100) + "%";
+                    font-size: 11px;
+                    font-family: "monospace";
+                    color: root.master-volume > 1.0 ? Theme.accent : Theme.text-secondary;
+                    vertical-alignment: center;
+                }
+                IconButton {
+                    width: 32px; height: 32px;
+                    icon: root.master-muted || root.master-volume <= 0 ? Icons.volume-off : Icons.speaker;
+                    tip: root.master-muted ? @tr("Unmute master") : @tr("Mute master");
+                    clicked => { root.toggle-master-mute(); }
+                }
+            }
+            AccentSlider {
+                height: 24px;
+                label: @tr("Master volume");
+                minimum: 0; maximum: 2;
+                value: root.master-volume;
+                edited(v) => { root.master-volume = v; root.set-master-volume(v); }
+            }
+            Rectangle { height: 1px; background: Theme.border-control; }
+        }
+
+        if root.rows.length == 0 : Text {
+            text: @tr("No audio tracks");
+            font-size: 12px;
+            color: Theme.text-muted;
+            vertical-alignment: center;
+            horizontal-alignment: center;
+            vertical-stretch: 1;
+        }
+
+        if root.rows.length > 0 : scroll := ScrollView {
+            vertical-stretch: 1;
+            content-width: self.visible-width;
+            content-height: root.rows.length * 64px;
+
+            VerticalLayout {
+                width: max(0px, scroll.visible-width - 8px);
+                spacing: 6px;
+
+                for row[i] in root.rows : VerticalLayout {
+                    height: row.detail != "" ? 74px : 58px;
+                    spacing: 2px;
+                    padding-left: row.indented ? 16px : 0px;
+
+                    HorizontalLayout {
+                        height: 32px;
+                        spacing: 4px;
+
+                        if row.is-group && row.expandable : IconButton {
+                            width: 32px; height: 32px;
+                            icon: row.expanded ? "M6 9l6 6 6-6" : "M9 6l6 6-6 6";
+                            tip: row.expanded ? @tr("Collapse {}", Tr.audio-group(row.label)) : @tr("Expand {}", Tr.audio-group(row.label));
+                            clicked => { root.toggle-expand(i); }
+                        }
+
+                        Text {
+                            text: row.is-group ? Tr.audio-group(row.label) : row.label;
+                            font-size: row.is-group ? 12.5px : 12px;
+                            font-weight: row.is-group ? 600 : 400;
+                            color: row.effectively-muted ? Theme.text-muted : Theme.text;
+                            vertical-alignment: center;
+                            overflow: elide;
+                            horizontal-stretch: 1;
+                        }
+
+                        Text {
+                            text: Math.round(row.volume * 100) + "%";
+                            font-size: 11px;
+                            font-family: "monospace";
+                            color: row.volume > 1.0 && !row.effectively-muted ? Theme.accent : Theme.text-secondary;
+                            vertical-alignment: center;
+                        }
+
+                        IconButton {
+                            width: 32px; height: 32px;
+                            icon: row.muted || row.volume <= 0 ? Icons.volume-off : Icons.speaker;
+                            tip: row.muted ? @tr("Unmute") : @tr("Mute");
+                            clicked => { root.toggle-mute(i); }
+                        }
+                    }
+
+                    AccentSlider {
+                        height: 24px;
+                        label: row.label;
+                        minimum: 0; maximum: 2;
+                        value: row.volume;
+                        edited(v) => { root.set-volume(i, v); }
+                    }
+
+                    if row.detail != "" : Text {
+                        text: row.detail;
+                        font-size: 10.5px;
+                        color: Theme.text-muted;
+                        overflow: elide;
+                    }
+                }
+            }
+        }
+    }
+}

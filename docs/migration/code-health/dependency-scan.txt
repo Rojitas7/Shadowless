@@ -1,0 +1,222 @@
+
+Cargo.toml
+  virtual workspace
+
+apps/overlay-layer/Cargo.toml
+  package dependencies libc (libc): 4 matching lines
+    ./src/main.rs:597:        let mut fds = vec![libc::pollfd { fd: conn.backend().poll_fd().as_raw_fd(), events: libc::POLLIN, revents: 0 }];
+    ./src/main.rs:598:        if let Some(s) = stream.as_ref() { fds.push(libc::pollfd { fd: s.as_raw_fd(), events: libc::POLLIN, revents: 0 }); }
+  package dependencies slint (slint): 17 matching lines
+    ./src/bin/indicator_shots.rs:4:use slint::platform::software_renderer::{MinimalSoftwareWindow, PremultipliedRgbaColor, RepaintBufferType};
+    ./src/bin/indicator_shots.rs:5:use slint::platform::{Platform, WindowAdapter, WindowEvent};
+  package dependencies smithay-client-toolkit (smithay-client-toolkit): 1 matching lines
+    ./src/main.rs:10:use smithay_client_toolkit::{
+  package dependencies wayland-client (wayland-client): 1 matching lines
+    ./src/main.rs:21:use wayland_client::{globals::registry_queue_init, protocol::{wl_keyboard, wl_output, wl_pointer, wl_seat, wl_shm, wl_surface}, Connection, QueueHandle};
+  package build-dependencies slint-build (slint-build): 1 matching lines
+    ./build.rs:1:fn main() { slint_build::compile("ui/overlay.slint").unwrap(); }
+
+apps/overlay-win/Cargo.toml
+  cfg(windows) dependencies windows-sys (windows-sys): 5 matching lines
+    ./src/main.rs:12:    use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, SIZE, WPARAM};
+    ./src/main.rs:13:    use windows_sys::Win32::Graphics::Gdi::*;
+
+apps/shadowless-app/Cargo.toml
+  package dependencies chrono (chrono): 4 matching lines
+    ./src/library_view.rs:3:use chrono::{DateTime, Datelike, TimeDelta, Utc};
+    ./src/main.rs:37:use chrono::{DateTime, TimeDelta, Utc};
+  package dependencies i-slint-backend-testing (i-slint-backend-testing): 1 matching lines
+    ./src/selftest.rs:2:use i_slint_backend_testing::{TestingBackend, TestingBackendOptions};
+  package dependencies libc (libc): 15 matching lines
+    ./src/layer_host.rs:121:    fn kick(&self) { let one = 1u64.to_ne_bytes(); unsafe { libc::write(self.fd.as_raw_fd(), one.as_ptr().cast(), 8) }; }
+    ./src/layer_host.rs:357:                libc::pollfd { fd: app.conn.backend().poll_fd().as_raw_fd(), events: libc::POLLIN, revents: 0 },
+  package dependencies libmpv2-sys (libmpv2-sys): 1 matching lines
+    ./src/player.rs:7:use libmpv2_sys::*;
+  package dependencies serde_json (serde_json): 7 matching lines
+    ./src/monitors.rs:5:use serde_json::Value;
+    ./src/monitors.rs:38:    let cursor: Value = serde_json::from_str(cursor).ok()?;
+  package dependencies shadowless-client (shadowless-client): 33 matching lines
+    ./src/audio_groups.rs:4:use shadowless_client::{Group, GroupSet, SourceId};
+    ./src/audio_groups.rs:117:        shadowless_client::GroupIssue::TooManyTracks { needed, max } =>
+  package dependencies shadowless-core-proto (shadowless-core-proto): 5 matching lines
+    ./src/language.rs:13:/// Next to Core's settings in this build's profile (`shadowless_core_proto::paths`).
+    ./src/language.rs:15:    Some(shadowless_core_proto::paths::current()?.ui_file("ui-language"))
+  package dependencies shadowless-input (shadowless-input): 3 matching lines
+    ./src/input_playback.rs:4:use shadowless_input::{sidecar_path, InputTimeline, Layout};
+    ./src/system_ui.rs:88:        let keys: Vec<crate::HudKey> = shadowless_input::Layout::builtin(id.as_str())
+  package dependencies shadowless-media (shadowless-media): 1 matching lines
+    ./src/player.rs:619:                                use shadowless_media::{CancellationToken, MediaService, ToolPaths};
+  package dependencies slint (slint): 111 matching lines
+    ./src/editor_markers.rs:4:use slint::{ComponentHandle, Model as _, ModelRc, VecModel};
+    ./src/input_playback.rs:71:            window.set_player_input_keys(slint::ModelRc::new(slint::VecModel::from(p.keys())));
+  package dependencies tempfile (tempfile): 7 matching lines
+    ./src/input_playback.rs:93:        let dir = tempfile::tempdir().unwrap();
+    ./src/launch.rs:6:use tempfile::TempDir;
+  package build-dependencies slint-build (slint-build): 3 matching lines
+    ./build.rs:13:    slint_build::compile_with_config(
+    ./build.rs:15:        slint_build::CompilerConfiguration::new().with_style("fluent-dark".into())
+  cfg(target_os = "linux") dependencies glutin (glutin): 5 matching lines
+    ./src/layer_host.rs:5:use glutin::config::{Api, Config, ConfigSurfaceTypes, ConfigTemplateBuilder};
+    ./src/layer_host.rs:6:use glutin::context::{ContextApi, ContextAttributesBuilder, NotCurrentGlContext, PossiblyCurrentContext, Version};
+  cfg(target_os = "linux") dependencies raw-window-handle (raw-window-handle): 1 matching lines
+    ./src/layer_host.rs:10:use raw_window_handle::{RawDisplayHandle, RawWindowHandle, WaylandDisplayHandle, WaylandWindowHandle};
+  cfg(target_os = "linux") dependencies slint (slint): 111 matching lines
+    ./src/editor_markers.rs:4:use slint::{ComponentHandle, Model as _, ModelRc, VecModel};
+    ./src/input_playback.rs:71:            window.set_player_input_keys(slint::ModelRc::new(slint::VecModel::from(p.keys())));
+  cfg(target_os = "linux") dependencies smithay-client-toolkit (smithay-client-toolkit): 1 matching lines
+    ./src/layer_host.rs:15:use smithay_client_toolkit::{
+  cfg(target_os = "linux") dependencies wayland-backend (wayland-backend): 0 matching lines
+  cfg(target_os = "linux") dependencies wayland-client (wayland-client): 2 matching lines
+    ./src/layer_host.rs:33:use wayland_client::{globals::registry_queue_init, protocol::{wl_keyboard, wl_output, wl_pointer, wl_seat, wl_surface}, Connection, EventQueue, Proxy as _, QueueHandle};
+    ./src/layer_host.rs:239:    fn transform_changed(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_surface::WlSurface, _: wayland_client::protocol::wl_output::Transform) {}
+  cfg(target_os = "linux") dependencies zbus (zbus): 11 matching lines
+    ./src/tray.rs:33:    use zbus::zvariant::{OwnedValue, Value};
+    ./src/tray.rs:34:    use zbus::{blocking::Connection, interface};
+  cfg(windows) dependencies windows-sys (windows-sys): 4 matching lines
+    ./src/tray.rs:266:    use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
+    ./src/tray.rs:267:    use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+
+crates/client/Cargo.toml
+  package dependencies contracts (shadowless-capture-contracts): 8 matching lines
+    ./src/audio.rs:152:    pub fn audio_groups(&mut self) -> io::Result<contracts::GroupSet> {
+    ./src/audio.rs:155:        contracts::group_wire::parse(text.trim())
+  package dependencies serde (serde): 2 matching lines
+    ./src/recovery.rs:10:#[derive(Debug, Clone, PartialEq, Eq, serde::Deserialize)]
+    ./src/recovery.rs:67:    fn recovery_json<T: serde::de::DeserializeOwned>(&mut self, command: &str) -> io::Result<T> {
+  package dependencies serde_json (serde_json): 16 matching lines
+    ./src/audio.rs:3:use serde_json::Value;
+    ./src/audio.rs:220:        return Some(AudioEvent::Effective(Box::new(state(&serde_json::from_str(body).ok()?)?)));
+  package dependencies shadowless-media (shadowless-media): 2 matching lines
+    ./src/lib.rs:55:pub use shadowless_media::{AudioExportMode, AudioLayout, ClipInfo, LayoutGroup, LayoutStream, Marker, MarkerFormat, StreamInfo, StreamKind};
+    ./src/recovery.rs:5:pub use shadowless_media::recovery::{
+  cfg(target_os = "linux") dev-dependencies shadowless-core-proto (shadowless-core-proto): 4 matching lines
+    ./tests/core.rs:5:use shadowless_core_proto::{AudioPlan, BackendError, CaptureBackend, Event, MockBackend};
+    ./tests/core.rs:62:        let _ = send.send(shadowless_core_proto::serve(&endpoint, Box::new(backend)));
+  cfg(windows) dependencies windows-sys (windows-sys): 12 matching lines
+    ./src/windows.rs:7:use windows_sys::core::BOOL;
+    ./src/windows.rs:8:use windows_sys::Win32::Foundation::{
+
+crates/contracts/Cargo.toml
+
+crates/core/Cargo.toml
+  package dependencies contracts (shadowless-capture-contracts): 164 matching lines
+    ./src/audio_devices.rs:5:use contracts::{AppAudioSupport, AudioEntry, AudioEntryKind, BackendError};
+    ./src/audio_watch.rs:3:use contracts::{AudioEntry, AudioEntryKind, BackendError};
+  package dependencies serde (serde): 1 matching lines
+    ./src/legacy_migration_windows.rs:6:use serde::de::{Deserialize, Deserializer, MapAccess, Visitor};
+  package dependencies serde_json (serde_json): 144 matching lines
+    ./src/autostart.rs:151:            serde_json::from_str::<String>(quoted).ok()?
+    ./src/engine_host/protocol.rs:1:use serde_json::Value;
+  package dependencies shadowless-diagnostics (shadowless-diagnostics): 31 matching lines
+    ./src/audio_devices.rs:147:    shadowless_diagnostics::notice!("Shadowless: {message}");
+    ./src/engine_log.rs:3://! Goes through `shadowless_diagnostics::notice!` (stderr plus the in-memory support ring, sanitized on export), so a
+  package dependencies shadowless-input (shadowless-input): 9 matching lines
+    ./src/ipc/core.rs:115:    InputAccessDone { outcome: shadowless_input::AccessOutcome, removing: bool },
+    ./src/ipc/core.rs:1314:        let Some(geometry) = (layout != "none").then(|| shadowless_input::Layout::builtin(&layout).ok()).flatten() else {
+  package dependencies shadowless-media (shadowless-media): 79 matching lines
+    ./src/game_folders.rs:81:    let sidecar = shadowless_media::marker_sidecar_path(Path::new(source));
+    ./src/game_folders.rs:111:        let marker_target = shadowless_media::marker_sidecar_path(Path::new(&filename));
+  package dev-dependencies tempfile (tempfile): 135 matching lines
+    ./src/autostart.rs:513:        let dir = tempfile::tempdir().unwrap();
+    ./src/autostart.rs:527:        let dir = tempfile::tempdir().unwrap();
+  cfg(target_os = "linux") dependencies zbus (zbus): 6 matching lines
+    ./src/shortcuts_linux.rs:12:use zbus::blocking::{Connection, MessageIterator};
+    ./src/shortcuts_linux.rs:13:use zbus::zvariant::{OwnedObjectPath, OwnedValue, Value};
+  cfg(unix) dependencies gsr-adapter (gsr-adapter): 9 matching lines
+    ./src/audio_devices.rs:27:    gsr_adapter::clear_session_env(&mut command);
+    ./src/ipc/audio.rs:547:        let stock = gsr_adapter::GsrBackend::new(
+  cfg(unix) dependencies libc (libc): 73 matching lines
+    ./src/game_folders.rs:150:    let flags = libc::O_DIRECTORY | libc::O_NOFOLLOW;
+    ./src/game_folders.rs:158:    if unsafe { libc::mkdirat(root.as_raw_fd(), name.as_ptr(), 0o700) } != 0 {
+  cfg(unix) dependencies shadowless-update (shadowless-update): 8 matching lines
+    ./src/ipc/core.rs:119:const PRODUCT_VERSION: &str = shadowless_update::CURRENT_VERSION;
+    ./src/ipc/update.rs:7:use shadowless_update::{Check, Phase, Release, Transport, CURRENT_VERSION};
+  cfg(unix) dev-dependencies shadowless-client (shadowless-client): 1 matching lines
+    ./tests/lifecycle.rs:207:    use shadowless_client::{Client, CoreEvent};
+  cfg(windows) dependencies windows-sys (windows-sys): 46 matching lines
+    ./src/autostart.rs:384:    use windows_sys::Win32::Foundation::{ERROR_FILE_NOT_FOUND, ERROR_SUCCESS};
+    ./src/autostart.rs:385:    use windows_sys::Win32::System::Registry::{
+
+crates/diagnostics/Cargo.toml
+  package dev-dependencies tempfile (tempfile): 2 matching lines
+    ./tests/export.rs:65:    let dir = tempfile::tempdir().unwrap();
+    ./tests/export.rs:102:    let dir = tempfile::tempdir().unwrap();
+
+crates/gsr-adapter/Cargo.toml
+  package dependencies contracts (shadowless-capture-contracts): 116 matching lines
+    ./src/audio.rs:1:use contracts::{AudioCapabilities, AudioConfig, AudioEntry, AudioEntryKind, AudioLevels, AudioPlan, AudioRouting, EffectiveAudio, TrackRole};
+    ./src/audio.rs:114:pub(crate) fn gain_roles(config: &AudioConfig, engine: Option<&contracts::EngineInfo>) -> contracts::LiveGainRoles {
+  package dependencies serde_json (serde_json): 3 matching lines
+    ./src/contract_events.rs:5:use serde_json::Value;
+    ./src/contract_events.rs:32:fn object(payload: &str) -> Option<serde_json::Map<String, Value>> {
+
+crates/input/Cargo.toml
+  package dependencies serde_json (serde_json): 7 matching lines
+    ./src/access.rs:283:            .and_then(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+    ./src/layout.rs:2:use serde_json::Value;
+  package dev-dependencies tempfile (tempfile): 22 matching lines
+    ./tests/access.rs:41:fn dirs() -> (tempfile::TempDir, PathBuf, PathBuf) {
+    ./tests/access.rs:42:    let t = tempfile::tempdir().unwrap();
+  cfg(unix) dependencies libc (libc): 72 matching lines
+    ./src/access.rs:158:        .is_ok_and(|c| unsafe { libc::access(c.as_ptr(), libc::R_OK) } == 0)
+    ./src/evdev.rs:81:        if unsafe { libc::pipe2(pipe.as_mut_ptr(), libc::O_NONBLOCK | libc::O_CLOEXEC) } < 0 {
+
+crates/media/Cargo.toml
+  package dependencies serde (serde): 7 matching lines
+    ./src/audio_layout.rs:6:use serde::{Deserialize, Serialize};
+    ./src/chapters.rs:5:use serde::Deserialize;
+  package dependencies serde_json (serde_json): 42 matching lines
+    ./src/chapters.rs:261:            serde_json::from_slice(&bytes).map_err(MediaError::InvalidProbe)?;
+    ./src/lib.rs:297:    InvalidProbe(serde_json::Error),
+  package dependencies tempfile (tempfile): 59 matching lines
+    ./src/audio_layout.rs:303:        let temporary = tempfile::Builder::new()
+    ./src/chapters.rs:325:        let candidate = tempfile::Builder::new()
+  cfg(unix) dependencies libc (libc): 41 matching lines
+    ./src/chapters.rs:620:    const FICLONE: libc::c_ulong = 0x4004_9409;
+    ./src/chapters.rs:621:    if unsafe { libc::ioctl(candidate.as_file().as_raw_fd(), FICLONE, input.as_raw_fd()) } != 0 {
+  cfg(windows) dependencies windows-sys (windows-sys): 13 matching lines
+    ./src/chapters.rs:685:    use windows_sys::Win32::Storage::FileSystem::GetDiskFreeSpaceExW;
+    ./src/process_windows.rs:15:use windows_sys::Win32::Foundation::{
+
+crates/update/Cargo.toml
+  package dependencies serde_json (serde_json): 3 matching lines
+    ./src/lib.rs:8:use serde_json::Value;
+    ./src/lib.rs:284:        let list = match serde_json::from_slice::<Value>(&response.body) {
+  package dev-dependencies tempfile (tempfile): 3 matching lines
+    ./src/lib.rs:365:        let dir = tempfile::tempdir().unwrap();
+    ./tests/update.rs:91:fn setup(content: &[u8]) -> (tempfile::TempDir, std::path::PathBuf, std::path::PathBuf) {
+  cfg(unix) dependencies libc (libc): 2 matching lines
+    ./src/lib.rs:176:        let directory = std::fs::OpenOptions::new().read(true).custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
+    ./src/lib.rs:180:        if metadata.uid() != unsafe { libc::geteuid() } || metadata.mode() & 0o022 != 0 {
+
+prototypes/ui-slint/Cargo.toml
+  package dependencies libc (libc): 4 matching lines
+    ./src/main.rs:73:        #[cfg(target_os = "linux")] libc::malloc_trim(0);   // hand freed decoder/GL staging memory back to the OS (measured in soak test). Windows: no glibc arena; HeapSetInformation/low-fragmentation heap is the CRT default.
+    ./src/main.rs:88:    let mut t: libc::tms = unsafe { std::mem::zeroed() }; unsafe { libc::times(&mut t) };
+  package dependencies libmpv2-sys (libmpv2-sys): 1 matching lines
+    ./src/main.rs:1:use libmpv2_sys::*;
+  package build-dependencies slint-build (slint-build): 1 matching lines
+    ./build.rs:1:fn main() { slint_build::compile("ui/main.slint").unwrap(); }
+  cfg(not(target_os = "linux")) dependencies slint (slint): 24 matching lines
+    ./src/main.rs:2:use slint::{ComponentHandle, Model, ModelRc, SharedString, VecModel};
+    ./src/main.rs:7:slint::include_modules!();
+  cfg(target_os = "linux") dependencies slint (slint): 24 matching lines
+    ./src/main.rs:2:use slint::{ComponentHandle, Model, ModelRc, SharedString, VecModel};
+    ./src/main.rs:7:slint::include_modules!();
+
+tools/dev/o5-shots/Cargo.toml
+  package dependencies slint (slint): 7 matching lines
+    ./src/main.rs:5:use slint::platform::software_renderer::{MinimalSoftwareWindow, PremultipliedRgbaColor, RepaintBufferType};
+    ./src/main.rs:6:use slint::platform::{Platform, WindowAdapter, WindowEvent};
+  package build-dependencies slint-build (slint-build): 1 matching lines
+    ./build.rs:1:fn main() { slint_build::compile("ui/check.slint").unwrap(); }
+
+tools/dev/vinput/Cargo.toml
+  package dependencies wayland-client (wayland-client): 6 matching lines
+    ./src/main.rs:5:use wayland_client::{protocol::{wl_registry, wl_seat}, Connection, Dispatch, QueueHandle, globals::{registry_queue_init, GlobalListContents}};
+    ./src/main.rs:11:impl Dispatch<ZwlrVirtualPointerManagerV1, ()> for S { fn event(_: &mut S, _: &ZwlrVirtualPointerManagerV1, _: <ZwlrVirtualPointerManagerV1 as wayland_client::Proxy>::Event, _: &(), _: &Connection, _: &QueueHandle<S>) {} }
+  package dependencies wayland-protocols-misc (wayland-protocols-misc): 0 matching lines
+  package dependencies wayland-protocols-wlr (wayland-protocols-wlr): 1 matching lines
+    ./src/main.rs:6:use wayland_protocols_wlr::virtual_pointer::v1::client::{zwlr_virtual_pointer_manager_v1::ZwlrVirtualPointerManagerV1, zwlr_virtual_pointer_v1::ZwlrVirtualPointerV1};
+
+15 manifests | 69 declarations | 67 with Rust hits | 2 with zero Rust hits

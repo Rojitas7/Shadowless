@@ -1,0 +1,17 @@
+export struct ShortcutRow { id: string, trigger: string, state: string }
+export struct TrackRow { index: int, on: bool, wave: image }
+export struct PlayerMixRow { label: string, ordinal: int, group: bool, grouped: bool, enabled: bool, open: bool, muted: bool, solo: bool, gain: int }
+export struct Clip { name: string, size: string, modified: string, selected: bool, mode: string, game: string, duration: string, thumb: image, has-thumb: bool, base: string }
+// One row of the Library list: kind 0 = clip, 1 = game card. `idx` = position of the clip in the (filtered, sorted) clips model.
+export struct LibRow { kind: int, key: string, title: string, subtitle: string, band: string, idx: int, clip: Clip }
+export enum Action { start-replay, stop, save-clip, start-recording, stop-recording, attach-recording, detach-recording, pause, resume }
+export struct EditorMarker { ms: int, label: string, auto: bool }
+export struct RecoveryEntry { id: string, name: string, size: string, when: string, expires: string, replaced-by: string, duration: string, thumb: image, has-thumb: bool }
+
+// One row of the Quick Editor audio panel: kind 0 = recorded group, 1 = recorded stream inside a group.
+export struct EditorAudioRow {
+    label: string, detail: string, open: bool, visible: bool, on: bool, partial: bool, track: int,
+    indented: bool, shared: bool, selected-count: int, total-count: int,
+}
+export struct InputDeviceRow { name: string, kind: string, triple: string, readable: bool, selected: bool }
+export struct HudKey { label: string, shape: string, x: float, y: float, w: float, h: float, decoration: bool, down: bool }

@@ -1,0 +1,8 @@
+component: libdatrie
+version: 0.2.14-1.1
+licence: LGPL-2.1-or-later
+upstream: https://linux.thai.net/projects/datrie
+source: Arch Linux package libdatrie-0.2.14-1.1 (PKGBUILD/sources via the Arch package archive)
+notice-files: spdx-fallback
+libraries:
+  libdatrie.so.1

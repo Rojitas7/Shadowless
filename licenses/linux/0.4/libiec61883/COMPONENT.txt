@@ -1,0 +1,8 @@
+component: libiec61883
+version: 1.2.0-9.1
+licence: LGPL
+upstream: https://www.kernel.org/pub/linux/libs/ieee1394/
+source: Arch Linux package libiec61883-1.2.0-9.1 (PKGBUILD/sources via the Arch package archive)
+notice-files: spdx-fallback
+libraries:
+  libiec61883.so.0

@@ -1,0 +1,8 @@
+component: libdovi
+version: 3.4.0-1.1
+licence: MIT
+upstream: https://github.com/quietvoid/dovi_tool/tree/main/dolby_vision
+source: Arch Linux package libdovi-3.4.0-1.1 (PKGBUILD/sources via the Arch package archive)
+notice-files: package
+libraries:
+  libdovi.so.3

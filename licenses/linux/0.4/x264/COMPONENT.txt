@@ -1,0 +1,8 @@
+component: x264
+version: 3:0.165.r3222.b35605a-2.1
+licence: GPL-2.0-only
+upstream: https://www.videolan.org/developers/x264.html
+source: Arch Linux package x264-3:0.165.r3222.b35605a-2.1 (PKGBUILD/sources via the Arch package archive)
+notice-files: spdx-fallback
+libraries:
+  libx264.so.165

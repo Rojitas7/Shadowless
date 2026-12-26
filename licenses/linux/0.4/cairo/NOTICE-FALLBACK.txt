@@ -1,0 +1,4 @@
+Arch package cairo 1.18.6-1.1 ships no files under /usr/share/licenses/cairo/.
+Declared licence: LGPL-2.1-only OR MPL-1.1
+Standard SPDX texts for the declared identifiers were copied from the Arch `licenses` package (spdx/): LGPL-2.1-only, MPL-1.1.
+Component-specific copyright statements are NOT included; consult upstream.

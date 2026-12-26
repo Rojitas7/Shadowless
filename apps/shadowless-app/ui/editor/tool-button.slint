@@ -1,0 +1,41 @@
+import { Theme } from "../theme.slint";
+import { Icon } from "../icons.slint";
+import { HoverTip } from "../controls.slint";
+
+// Icon button for the Quick Editor's playback actions: tooltip after a short hover delay (instant to hide), accessible label,
+// keyboard focus (Space/Enter activate) with a visible ring. `primary` = the one filled accent control (play/pause).
+export component ToolButton inherits Rectangle {
+    in property <string> icon;
+    in property <string> tip;
+    in property <bool> enabled: true;
+    in property <bool> primary: false;
+    in property <bool> filled-icon: false;
+    in property <bool> tip-below: false;
+    // Size of the square button (the primary one is wider); `on-video` = drawn over the picture (white icons, dark hover).
+    in property <length> size: 30px;
+    in property <bool> on-video: false;
+    callback clicked();
+    width: root.primary ? root.size + 16px : root.size;
+    height: root.size;
+    border-radius: 7px;
+    border-width: fs.has-focus ? 2px : 0px;
+    border-color: Theme.accent;
+    background: root.primary ? (ta.has-hover ? Theme.accent-hover : Theme.accent) : ta.has-hover ? (root.on-video ? #ffffff26 : Theme.chip) : transparent;
+    opacity: !root.enabled ? 0.4 : ta.pressed ? 0.78 : 1;
+    animate background { duration: 120ms; }
+    accessible-role: button;
+    accessible-label: root.tip;
+    accessible-enabled: root.enabled;
+    accessible-action-default => { if (root.enabled) { root.clicked(); } }
+    fs := FocusScope {
+        enabled: root.enabled;
+        key-pressed(e) => { if (e.text == Key.Return || e.text == " ") { root.clicked(); return accept; } reject }
+    }
+    Icon {
+        d: root.icon; size: root.size >= 34px ? 18px : 16px; stroke: 2px;
+        tint: root.primary ? Theme.on-accent : root.on-video ? #ffffff : ta.has-hover ? Theme.text : Theme.text-secondary;
+        fill: root.filled-icon ? self.tint : transparent;
+    }
+    ta := TouchArea { enabled: root.enabled; clicked => { root.clicked(); } }
+    HoverTip { text: root.tip; shown: ta.has-hover || fs.has-focus; below: root.tip-below; anchor-width: root.width; anchor-height: root.height; }
+}

@@ -1,0 +1,8 @@
+component: libffi
+version: 3.8.3-1.1
+licence: MIT
+upstream: https://sourceware.org/libffi/
+source: Arch Linux package libffi-3.8.3-1.1 (PKGBUILD/sources via the Arch package archive)
+notice-files: package
+libraries:
+  libffi.so.8

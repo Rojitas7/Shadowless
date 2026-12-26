@@ -1,0 +1,10 @@
+# page: editor:Replay_zz_with_groups.mp4
+# A1: Quick Editor audio groups: recorded map (As recorded shows groups; expand/collapse; layouts), legacy titles, legacy custom group.
+# Needs E2E_EXTRA_SH=tools/dev/quit-e2e/fixtures-audio.sh. Gallery order is by modification time, so the three fixtures are opened with the page argument per run.
+@H@ waitreg
+@H@ gate_open
+key -M alt -k z -m alt
+wait 5
+vin move 1469 151 sleep 200 click 1469 151
+wait 2
+sh grim -c @SH@/A1a-audio-as-recorded.png

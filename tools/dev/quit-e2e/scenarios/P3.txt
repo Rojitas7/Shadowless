@@ -1,0 +1,13 @@
+# page: editor:Replay_a.mp4
+# P3: hide/show round trip in the editor, then switch clips: preview must show in every state.
+@H@ waitreg
+key -M alt -k z -m alt
+wait 4
+key -M alt -k z -m alt
+wait 2
+key -M alt -k z -m alt
+wait 3
+sh grim -c @SH@/P3a-restored.png
+vin move 350 248 sleep 200 click 350 248
+wait 3
+sh grim -c @SH@/P3b-switched.png

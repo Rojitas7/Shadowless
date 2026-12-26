@@ -1,0 +1,51 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Shadowless Dev <dev@localhost.invalid>
+Date: Wed, 9 Dec 2026 22:05:58 -0500
+Subject: [PATCH] Bind the recorder to its parent so a killed Core cannot leave
+ a recording running
+
+The recorder exits when its parent dies (PR_SET_PDEATHSIG). SHADOWLESS_GSR_PARENT_PID, when set, makes it
+refuse to start under a different parent. The KMS-helper staging of the legacy AppImage launcher is not
+carried over.
+
+diff --git a/include/shadowless_parent.h b/include/shadowless_parent.h
+new file mode 100644
+index 0000000..a02eb41
+--- /dev/null
++++ b/include/shadowless_parent.h
+@@ -0,0 +1,17 @@
++#ifndef SHADOWLESS_PARENT_H
++#define SHADOWLESS_PARENT_H
++#include <signal.h>
++#include <unistd.h>
++#ifdef __linux__
++#include <sys/prctl.h>
++#endif
++/* Do not keep capturing when Shadowless has forcibly stopped its launcher. */
++static inline void shadowless_bind_parent(pid_t expected_parent) {
++#ifdef __linux__
++    const pid_t parent = getppid();
++    if(parent == 1 || (expected_parent != 0 && parent != expected_parent) ||
++        prctl(PR_SET_PDEATHSIG, SIGKILL) != 0 || getppid() != parent)
++        _exit(125);
++#endif
++}
++#endif
+diff --git a/src/cli/main.c b/src/cli/main.c
+index 6e397c9..07ac8dc 100644
+--- a/src/cli/main.c
++++ b/src/cli/main.c
+@@ -692,7 +692,10 @@ static int run(args_parser *arg_parser) {
+     return exit_code;
+ }
+ 
++#include "../../include/shadowless_parent.h"
+ int main(int argc, char **argv) {
++    const char *launcher_pid = getenv("SHADOWLESS_GSR_PARENT_PID");
++    shadowless_bind_parent(launcher_pid ? atoi(launcher_pid) : 0);
+     setlocale(LC_ALL, "C"); /* Sigh... stupid C */
+ #ifdef __GLIBC__
+     mallopt(M_MMAP_THRESHOLD, 65536);
+-- 
+2.56.1
+

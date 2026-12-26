@@ -1,0 +1,6 @@
+# page: player:Replay_bad.mp4
+# R2: an undecodable clip: the cover says so (reason in app.log), never the desktop; the app stays responsive.
+@H@ waitreg
+key -M alt -k z -m alt
+wait 5
+sh grim -c @SH@/R2a-bad-clip.png

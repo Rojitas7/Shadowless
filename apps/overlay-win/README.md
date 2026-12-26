@@ -1,0 +1,36 @@
+# Windows overlay
+
+Start the overlay with the local named-pipe path provided by Shadowless Core.
+
+```powershell
+.\overlay-win.exe '<Core overlay pipe>' --no-menu --exit-with-core
+```
+
+The overlay reads Core's JSON-lines feed and uses the same indicator, toast
+styles, and notification timings as Linux. Both overlays build
+[the same Slint UI](../overlay-layer/ui/overlay.slint) and use the same
+[feed state](../overlay-common/state.rs). A saved toast plays the shared WAV
+through WinMM when the sound setting is enabled, once per event.
+
+Windows places the active indicator and toast stack at their configured
+corners on each monitor. The process uses per-monitor DPI awareness and renders
+Slint in software. It passes premultiplied BGRA pixels to `UpdateLayeredWindow`.
+The layered windows stay topmost, pass clicks through, and leave focus with
+the foreground application. The quick menu is handled by the app.
+
+With `--exit-with-core`, the overlay exits when the pipe closes. Without it,
+the overlay clears its state on disconnect and retries the pipe. A Core
+`quit` frame ends the overlay in either mode.
+
+## Validation
+
+- `cargo +stable check -q --target x86_64-pc-windows-msvc` cross-checks the Win32 backend.
+- `cargo +stable test -q` runs shared feed and timing tests on Linux.
+- `overlay-win.exe --selftest` renders an indicator and checks the layered-window
+  API result, style, visibility flag, and dimensions. Run it on a Windows desktop
+  or a Windows CI session with a display.
+
+A physical Windows check is still needed for Core pipe and audio behavior,
+visibility over real borderless and exclusive-fullscreen games, click-through,
+and mixed-DPI or changing monitor setups. Exclusive fullscreen can hide
+desktop overlay windows.

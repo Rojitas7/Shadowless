@@ -1,0 +1,102 @@
+export global Tr {
+    pure public function audio-group(name: string) -> string {
+        name == "Game" ? @tr("Game") :
+        name == "Chat" ? @tr("Chat") :
+        name == "Music" ? @tr("Music") :
+        name == "Microphone" ? @tr("Microphone") :
+        name
+    }
+
+    pure public function message(key: string, a: string, b: string) -> string {
+        key == "That key cannot be used as a shortcut." ? @tr("That key cannot be used as a shortcut.") :
+        key == "Letters, digits and Space need Ctrl, Alt or Super." ? @tr("Letters, digits and Space need Ctrl, Alt or Super.") :
+        key == "That shortcut is already used by Shadowless." ? @tr("That shortcut is already used by Shadowless.") :
+        key == "Replay started" ? @tr("Replay started") :
+        key == "Recording paused" ? @tr("Recording paused") :
+        key == "Recording resumed" ? @tr("Recording resumed") :
+        key == "start recording" ? @tr("start recording") :
+        key == "pause the recording" ? @tr("pause the recording") :
+        key == "resume the recording" ? @tr("resume the recording") :
+        key == "Replay stopped" ? @tr("Replay stopped") :
+        key == "Replay buffer stopped unexpectedly." ? @tr("Replay buffer stopped unexpectedly.") :
+        key == "Recording stopped unexpectedly." ? @tr("Recording stopped unexpectedly.") :
+        key == "Recording started" ? @tr("Recording started") :
+        key == "Recording stopped" ? @tr("Recording stopped") :
+        key == "Clip saved" ? @tr("Clip saved") :
+        key == "Clip saved in main folder" ? @tr("Clip saved in main folder") :
+        key == "Waiting for Core events" ? @tr("Waiting for Core events") :
+        key == "No clips found" ? @tr("No clips found") :
+        key == "Core capabilities unavailable" ? @tr("Core capabilities unavailable") :
+        key == "Available" ? @tr("Available") :
+        key == "Unavailable" ? @tr("Unavailable") :
+        key == "Merging…" ? @tr("Merging…") :
+        key == "System default" ? @tr("System default") :
+        key == "None" ? @tr("None") :
+        key == "Select 2 to 16 clips to merge" ? @tr("Select 2 to 16 clips to merge") :
+        key == "This clip's file was not found in the library folder. It may have been moved or deleted, or the library folder changed." ? @tr("This clip's file was not found in the library folder. It may have been moved or deleted, or the library folder changed.") :
+        key == "Cancelling…" ? @tr("Cancelling…") :
+        key == "No clips folder configured. Launch with --clips-dir to choose a folder." ? @tr("No clips folder configured. Launch with --clips-dir to choose a folder.") :
+        key == "Clip saved · {}" ? @tr("Clip saved · {}", a) :
+        key == "Core reported an error: {}" ? @tr("Core reported an error: {}", a) :
+        key == "Saved as {}" ? @tr("Saved as {}", a) :
+        key == "Trim failed: {}" ? @tr("Trim failed: {}", a) :
+        key == "Could not send command to Core: {}" ? @tr("Could not send command to Core: {}", a) :
+        key == "Core is unavailable. Retrying. ({})" ? @tr("Core is unavailable. Retrying. ({})", a) :
+        key == "Connection to Core lost. Retrying. ({})" ? @tr("Connection to Core lost. Retrying. ({})", a) :
+        key == "Could not {}: {}" ? @tr("Could not {}: {}", a, b) :
+        key == "Update status is unavailable while Core is not connected." ? @tr("Update status is unavailable while Core is not connected.") :
+        key == "In-app updates are off in this build. New versions are published on GitHub Releases." ? @tr("In-app updates are off in this build. New versions are published on GitHub Releases.") :
+        key == "Updates need the system curl program, which was not found. Install curl and reopen Settings." ? @tr("Updates need the system curl program, which was not found. Install curl and reopen Settings.") :
+        key == "Checking for updates…" ? @tr("Checking for updates…") :
+        key == "Verifying the download (SHA-256)…" ? @tr("Verifying the download (SHA-256)…") :
+        key == "Installing…" ? @tr("Installing…") :
+        key == "Update installed. Restart Shadowless to use it." ? @tr("Update installed. Restart Shadowless to use it.") :
+        key == "The update failed." ? @tr("The update failed.") :
+        key == "Check again" ? @tr("Check again") :
+        key == "Install update…" ? @tr("Install update…") :
+        key == "Try again" ? @tr("Try again") :
+        key == "Check for updates" ? @tr("Check for updates") :
+        key == "Input overlay is only available on Linux with Core connected." ? @tr("Input overlay is only available on Linux with Core connected.") :
+        key == "Input overlay is off. Shadowless does not open any input device." ? @tr("Input overlay is off. Shadowless does not open any input device.") :
+        key == "Reading the selected input devices for the overlay." ? @tr("Reading the selected input devices for the overlay.") :
+        key == "No supported keyboard, mouse or controller is connected." ? @tr("No supported keyboard, mouse or controller is connected.") :
+        key == "Shadowless cannot read your input devices yet." ? @tr("Shadowless cannot read your input devices yet.") :
+        key == "The input source is not running." ? @tr("The input source is not running.") :
+        key == "The input access helper is not installed with this build, so access cannot be granted from here." ? @tr("The input access helper is not installed with this build, so access cannot be granted from here.") :
+        key == "Access setup is unavailable: pkexec (polkit) was not found." ? @tr("Access setup is unavailable: pkexec (polkit) was not found.") :
+        key == "Grant access to the devices below. Your system asks for your password once; the permission stays after a restart." ? @tr("Grant access to the devices below. Your system asks for your password once; the permission stays after a restart.") :
+        key == "Input access removed." ? @tr("Input access removed.") :
+        key == "Input access removal is incomplete. Select Revoke access to try again." ? @tr("Input access removal is incomplete. Select Revoke access to try again.") :
+        key == "Input access removal is incomplete. Automatic cleanup is unavailable." ? @tr("Input access removal is incomplete. Automatic cleanup is unavailable.") :
+        key == "Grant access" ? @tr("Grant access") :
+        key == "The request was cancelled." ? @tr("The request was cancelled.") :
+        key == "Exporting diagnostics…" ? @tr("Exporting diagnostics…") :
+        key == "Select at least one device first." ? @tr("Select at least one device first.") :
+        key == "Waiting for the system authorization dialog…" ? @tr("Waiting for the system authorization dialog…") :
+        key == "Shadowless {} is up to date." ? @tr("Shadowless {} is up to date.", a) :
+        key == "Downloading Shadowless {}…" ? @tr("Downloading Shadowless {}…", a) :
+        key == "Shadowless {} is available. Download it from GitHub Releases: in-app install works only when Shadowless runs from its AppImage." ? @tr("Shadowless {} is available. Download it from GitHub Releases: in-app install works only when Shadowless runs from its AppImage.", a) :
+        key == "The input source stopped: {}" ? @tr("The input source stopped: {}", a) :
+        key == "Diagnostics were not exported: {}" ? @tr("Diagnostics were not exported: {}", a) :
+        key == "Saved {}" ? @tr("Saved {}", a) :
+        key == "Not a folder: {}" ? @tr("Not a folder: {}", a) :
+        key == "Your previous Shadowless settings were not carried over: {}" ? @tr("Your previous Shadowless settings were not carried over: {}", a) :
+        key == "Shadowless {} is available ({})." ? @tr("Shadowless {} is available ({}).", a, b) :
+        key == "start replay" ? @tr("start replay") :
+        key == "stop capture" ? @tr("stop capture") :
+        key == "save clip" ? @tr("save clip") :
+        key == "move the clip to the Trash" ? @tr("move the clip to the Trash") :
+        key == "change setting" ? @tr("change setting") :
+        key == "read the clip" ? @tr("read the clip") :
+        key == "trim the clip" ? @tr("trim the clip") :
+        key == "merge the clips" ? @tr("merge the clips") :
+        key == "cancel the trim" ? @tr("cancel the trim") :
+        key == "Per-app audio" ? @tr("Per-app audio") :
+        key == "Audio tracks" ? @tr("Audio tracks") :
+        key == "Game capture" ? @tr("Game capture") :
+        key == "Offline" ? @tr("Offline") :
+        key == "Reconnecting" ? @tr("Reconnecting") :
+        key == "Connected" ? @tr("Connected") :
+        a
+    }
+}

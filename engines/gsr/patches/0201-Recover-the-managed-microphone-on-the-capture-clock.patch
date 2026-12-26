@@ -1,0 +1,605 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Shadowless <engine@shadowless.invalid>
+Date: Wed, 9 Dec 2026 23:03:24 -0500
+Subject: [PATCH] Recover the managed microphone on the capture clock
+
+(rebased onto the engine-stab series)
+
+diff --git a/include/recorder/audio_capture.h b/include/recorder/audio_capture.h
+index 8ce143b..ddc7ec0 100644
+--- a/include/recorder/audio_capture.h
++++ b/include/recorder/audio_capture.h
+@@ -33,6 +33,7 @@ typedef struct {
+ struct gsr_audio_device_capture {
+     SoundDevice sound_device;
+     gsr_audio_input audio_input;
++    gsr_microphone_mode microphone_mode;
+     AVFilterContext *src_filter_ctx;
+     AVFrame *frame;
+     pthread_t thread;
+diff --git a/include/recorder/audio_input.h b/include/recorder/audio_input.h
+index 1d78a25..cf6665b 100644
+--- a/include/recorder/audio_input.h
++++ b/include/recorder/audio_input.h
+@@ -21,6 +21,22 @@ typedef struct {
+     bool inverted;
+ } gsr_audio_input;
+ 
++typedef enum {
++    GSR_MICROPHONE_DISABLED,
++    GSR_MICROPHONE_SELECTED,
++    GSR_MICROPHONE_DEFAULT
++} gsr_microphone_mode;
++
++gsr_microphone_mode gsr_audio_input_microphone_mode(const gsr_audio_input *input, const char *source, const char *follow_default);
++
++typedef struct gsr_microphone_capture gsr_microphone_capture;
++
++gsr_microphone_capture *gsr_microphone_capture_create(const char *source, gsr_microphone_mode mode,
++    unsigned int channels, unsigned int frame_size, gsr_audio_format format);
++void gsr_microphone_capture_destroy(gsr_microphone_capture *mic);
++/* Pumps the server without waiting. A complete chunk is owned by the capture and valid until the next read. */
++bool gsr_microphone_capture_read(gsr_microphone_capture *mic, const void **chunk, double *latency, bool *connected);
++
+ typedef struct {
+     gsr_dynamic_audio_route route;
+     char track_name[GSR_AUDIO_TRACK_NAME_MAX_SIZE];
+diff --git a/src/cli/commands.c b/src/cli/commands.c
+index 377def6..c7a982b 100644
+--- a/src/cli/commands.c
++++ b/src/cli/commands.c
+@@ -44,6 +44,7 @@ static void list_system_info(bool wayland) {
+     printf("shadowless_engine_contract|1\n");
+     printf("shadowless_recording_position|1\n");
+     printf("shadowless_live_gain|1\n");
++    printf("shadowless_mic_hotplug|1\n");
+ #ifdef GSR_APP_AUDIO
+     printf("shadowless_dynamic_audio|%s\n", supports_app_audio ? "1" : "0");
+     printf("shadowless_dynamic_audio_max_apps|%d\n", GSR_MAX_DYNAMIC_AUDIO_APPS);
+diff --git a/src/recorder/audio_capture.c b/src/recorder/audio_capture.c
+index 74bd3c3..472a8e1 100644
+--- a/src/recorder/audio_capture.c
++++ b/src/recorder/audio_capture.c
+@@ -191,11 +191,14 @@ static bool audio_device_send_resampled_frames(gsr_audio_capture *self, gsr_audi
+     return true;
+ }
+ 
+-static int64_t audio_device_get_num_missing_frames(int64_t num_missing_samples, int frame_size, bool got_audio_data, bool has_sound_device) {
++static int64_t audio_device_get_num_missing_frames(int64_t num_missing_samples, int frame_size, bool got_audio_data, bool has_sound_device, bool missing_microphone) {
+     int64_t num_missing_frames = num_missing_samples > 0 ? num_missing_samples / frame_size : 0;
+     if(got_audio_data)
+         num_missing_frames = num_missing_frames > 1 ? num_missing_frames - 1 : 0;
+ 
++    /* A missing microphone fills only the elapsed capture time, including after a pause. */
++    if(missing_microphone)
++        return num_missing_frames;
+     if(!has_sound_device)
+         return num_missing_frames < 1 ? 1 : num_missing_frames;
+ 
+@@ -205,6 +208,12 @@ static int64_t audio_device_get_num_missing_frames(int64_t num_missing_samples,
+     return 0;
+ }
+ 
++static void audio_device_sleep_until_next_frame(double start_time, double frame_duration_seconds) {
++    const double remaining = frame_duration_seconds - (clock_get_monotonic_seconds() - start_time);
++    if(remaining > 0.0)
++        av_usleep(remaining * 1000000.0);
++}
++
+ static bool audio_device_write_silence(gsr_audio_resampler *resampler, const uint8_t *empty_audio, int frame_size, int64_t num_frames) {
+     for(int64_t i = 0; i < num_frames; ++i) {
+         if(!gsr_audio_resampler_write(resampler, empty_audio, frame_size))
+@@ -228,11 +237,7 @@ static void* audio_device_thread(void *userdata) {
+     }
+     gsr_recording_clock *clock = self->clock;
+     const atomic_int *running = self->running;
+-    const bool has_sound_device = device->sound_device.handle != NULL;
+-    const char *microphone_source = getenv("SHADOWLESS_MICROPHONE_SOURCE");
+-    const bool is_microphone = microphone_source && microphone_source[0]
+-        && device->audio_input.type == GSR_AUDIO_INPUT_TYPE_DEVICE
+-        && strcmp(device->audio_input.name, microphone_source) == 0;
++    const bool is_microphone = device->microphone_mode != GSR_MICROPHONE_DISABLED;
+     const char *four_tracks_env = getenv("SHADOWLESS_FOUR_TRACK_AUDIO");
+     const bool four_tracks = four_tracks_env && strcmp(four_tracks_env, "1") == 0;
+ 
+@@ -249,24 +254,39 @@ static void* audio_device_thread(void *userdata) {
+     if(!gsr_audio_resampler_init(&resampler, track->codec_context, sound_device_sample_format))
+         return NULL;
+ 
++    gsr_microphone_capture *microphone = NULL;
++    if(is_microphone) {
++        microphone = gsr_microphone_capture_create(device->audio_input.name,
++            device->microphone_mode, resampler.num_channels, frame_size,
++            audio_codec_context_get_audio_format(track->codec_context));
++    }
++    const bool has_sound_device = device->sound_device.handle != NULL;
++
+     /* The sound device is opened before the recording starts, so it can contain old audio from before the recording started.
+        Discard it so the recording doesn't start with old audio. */
+     if(has_sound_device)
+         sound_device_flush(&device->sound_device);
+ 
+     while(atomic_load(running)) {
+-        void *sound_buffer;
+-        int sound_buffer_size = -1;
++        const void *sound_buffer = NULL;
++        bool got_audio_data = false;
++        bool microphone_connected = false;
+         double latency_seconds = 0.0;
+         const double time_before_read_seconds = clock_get_monotonic_seconds();
+-        if(has_sound_device)
+-            sound_buffer_size = sound_device_read_next_chunk(&device->sound_device, &sound_buffer, frame_duration_seconds * 2.0, &latency_seconds);
+-
+-        const bool got_audio_data = sound_buffer_size >= 0;
++        if(microphone)
++            got_audio_data = gsr_microphone_capture_read(microphone, &sound_buffer, &latency_seconds, &microphone_connected);
++        else if(has_sound_device) {
++            void *chunk = NULL;
++            got_audio_data = sound_device_read_next_chunk(&device->sound_device, &chunk,
++                frame_duration_seconds * 2.0, &latency_seconds) >= 0;
++            sound_buffer = chunk;
++        }
+         const double this_audio_frame_time = gsr_recording_clock_get_time(clock) - latency_seconds;
+ 
+         if(gsr_recording_clock_is_paused(clock)) {
+-            if(!has_sound_device)
++            if(is_microphone && !got_audio_data)
++                audio_device_sleep_until_next_frame(time_before_read_seconds, frame_duration_seconds);
++            else if(!has_sound_device)
+                 av_usleep(frame_duration_us);
+ 
+             continue;
+@@ -284,7 +304,8 @@ static void* audio_device_thread(void *userdata) {
+         // hasn't started to deliver audio at a stable rate yet, which repeats the first audio frame multiple times.
+         const double num_expected_samples = (this_audio_frame_time - gsr_recording_clock_get_start_time(clock)) * sample_rate;
+         const int64_t num_missing_samples = (int64_t)floor(num_expected_samples) - initial_samples - gsr_audio_resampler_get_num_output_samples(&resampler);
+-        const int64_t num_missing_frames = audio_device_get_num_missing_frames(num_missing_samples, frame_size, got_audio_data, has_sound_device);
++        const int64_t num_missing_frames = audio_device_get_num_missing_frames(num_missing_samples, frame_size,
++            got_audio_data, has_sound_device || microphone_connected, is_microphone && !microphone_connected);
+         if(!audio_device_write_silence(&resampler, self->empty_audio, frame_size, num_missing_frames))
+             break;
+ 
+@@ -309,17 +330,15 @@ static void* audio_device_thread(void *userdata) {
+         if(!audio_device_send_resampled_frames(self, track, device, &resampler, gain))
+             break;
+ 
+-        if(!has_sound_device) {
++        if(!has_sound_device && !is_microphone) {
+             av_usleep(frame_duration_us);
+         } else if(!got_audio_data) {
+             // TODO: Maybe sleep for time_to_sleep_until_next_frame/4? for better latency
+-            const double time_to_read_seconds = clock_get_monotonic_seconds() - time_before_read_seconds;
+-            const double time_to_sleep_until_next_frame = frame_duration_seconds - time_to_read_seconds;
+-            if(time_to_sleep_until_next_frame > 0.0)
+-                av_usleep(time_to_sleep_until_next_frame * 1000ULL * 1000ULL);
++            audio_device_sleep_until_next_frame(time_before_read_seconds, frame_duration_seconds);
+         }
+     }
+ 
++    gsr_microphone_capture_destroy(microphone);
+     gsr_audio_resampler_deinit(&resampler);
+     return NULL;
+ }
+@@ -525,16 +544,16 @@ int gsr_audio_track_init_device_inputs(gsr_audio_track *self, const gsr_merged_a
+     if(alloc_result != GSR_ERROR_OK)
+         return alloc_result;
+ 
++    const char *microphone_source = getenv("SHADOWLESS_MICROPHONE_SOURCE");
++    const char *follow_default = getenv("SHADOWLESS_MICROPHONE_FOLLOW_DEFAULT");
+     for(size_t i = 0; i < merged_audio_inputs->num_items; ++i) {
+         const gsr_audio_input *audio_input = &merged_audio_inputs->items[i];
+         gsr_audio_device_capture *device = &self->audio_devices[i];
+         device->audio_input = *audio_input;
++        device->microphone_mode = gsr_audio_input_microphone_mode(audio_input, microphone_source, follow_default);
+         device->src_filter_ctx = use_amix ? src_filter_ctx[i] : NULL;
+ 
+-        if(audio_input->name[0] == '\0') {
+-            device->sound_device.handle = NULL;
+-            device->sound_device.frames = 0;
+-        } else {
++        if(audio_input->name[0] && device->microphone_mode == GSR_MICROPHONE_DISABLED) {
+             char description[GSR_AUDIO_INPUT_NAME_MAX_SIZE + 8];
+             snprintf(description, sizeof(description), "gsr-%s", audio_input->name);
+             if(sound_device_get_by_name(&device->sound_device, description, audio_input->name, description, num_channels, audio_codec_context->frame_size, audio_codec_context_get_audio_format(audio_codec_context)) != 0) {
+diff --git a/src/recorder/audio_input.c b/src/recorder/audio_input.c
+index da63e7a..542f73d 100644
+--- a/src/recorder/audio_input.c
++++ b/src/recorder/audio_input.c
+@@ -2,11 +2,13 @@
+ #include "../../include/recorder/error.h"
+ #include "../../include/utils.h"
+ #include "../../include/log.h"
++#include "../../include/json.h"
+ 
+ #include <string.h>
+ #include <strings.h>
+ #include <stdlib.h>
+ #include <stdio.h>
++#include <pulse/pulseaudio.h>
+ 
+ typedef struct {
+     gsr_merged_audio_inputs *merged_audio_inputs;
+@@ -132,6 +134,14 @@ static const gsr_audio_device* get_audio_device_by_name(const gsr_audio_devices
+     return NULL;
+ }
+ 
++gsr_microphone_mode gsr_audio_input_microphone_mode(const gsr_audio_input *input, const char *source, const char *follow_default) {
++    if(input->type != GSR_AUDIO_INPUT_TYPE_DEVICE || !source || !source[0] || strcmp(input->name, source) != 0)
++        return GSR_MICROPHONE_DISABLED;
++    if((follow_default && strcmp(follow_default, "1") == 0) || strcmp(source, "default_input") == 0)
++        return GSR_MICROPHONE_DEFAULT;
++    return GSR_MICROPHONE_SELECTED;
++}
++
+ static void audio_track_title_append(char *title, size_t title_size, size_t *offset, const char *str) {
+     const int written = snprintf(title + *offset, *offset < title_size ? title_size - *offset : 0, "%s", str);
+     if(written > 0)
+@@ -147,13 +157,18 @@ static int validate_audio_inputs_get_track_name(const gsr_merged_audio_inputs *m
+     bool app_inverse = false;
+     track_name[0] = '\0';
+ 
++    const char *microphone_source = getenv("SHADOWLESS_MICROPHONE_SOURCE");
++    const char *follow_default = getenv("SHADOWLESS_MICROPHONE_FOLLOW_DEFAULT");
+     for(size_t i = 0; i < merged_audio_inputs->num_items; ++i) {
+         const gsr_audio_input *audio_input = &merged_audio_inputs->items[i];
+         if(audio_input->type == GSR_AUDIO_INPUT_TYPE_APPLICATION)
+             continue;
+ 
+         const char *device_description = NULL;
+-        if(strcmp(audio_input->name, "default_output") == 0) {
++        if(gsr_audio_input_microphone_mode(audio_input, microphone_source, follow_default) != GSR_MICROPHONE_DISABLED) {
++            /* A managed microphone may start unplugged and attach later. */
++            device_description = "Microphone";
++        } else if(strcmp(audio_input->name, "default_output") == 0) {
+             if(audio_devices->default_output[0] == '\0') {
+                 gsr_log(GSR_LOG_LEVEL_ERROR, "-a default_output was specified but no default audio output is specified in the audio server");
+                 return GSR_ERROR_UNSUPPORTED;
+@@ -345,3 +360,345 @@ int gsr_audio_input_tracks_validate_app_audio(const gsr_audio_input_tracks *self
+ 
+     return GSR_ERROR_OK;
+ }
++
++#define MIC_RETRY_SECONDS 0.5
++#define MIC_OPEN_TIMEOUT_SECONDS 1.0
++
++typedef enum {
++    MIC_PENDING,
++    MIC_LOST,
++    MIC_RESTORED
++} mic_status;
++
++typedef enum {
++    MIC_STREAM_WAIT,
++    MIC_STREAM_READ,
++    MIC_STREAM_REOPEN
++} mic_stream_action;
++
++struct gsr_microphone_capture {
++    const char *selected_source;
++    bool follow_default;
++    bool default_known;
++    bool default_changed;
++    bool subscribed;
++    pa_mainloop *loop;
++    pa_context *context;
++    pa_stream *stream;
++    pa_operation *lookup;
++    pa_operation *default_lookup;
++    pa_sample_spec samples;
++    char default_source[GSR_AUDIO_INPUT_NAME_MAX_SIZE];
++    char opening_source[GSR_AUDIO_INPUT_NAME_MAX_SIZE];
++    uint32_t source_index;
++    double retry_at;
++    double deadline;
++    double default_deadline;
++    mic_status status;
++    const void *fragment;
++    size_t fragment_size;
++    size_t fragment_offset;
++    size_t chunk_size;
++    size_t chunk_offset;
++    uint8_t chunk[];
++};
++
++static mic_stream_action microphone_stream_action(const char *target, const char *opened, uint32_t source_index,
++        uint32_t stream_index, pa_stream_state_t stream_state, bool timed_out) {
++    if(strcmp(target, opened) != 0 || source_index == PA_INVALID_INDEX || !PA_STREAM_IS_GOOD(stream_state))
++        return MIC_STREAM_REOPEN;
++    if(stream_state == PA_STREAM_READY)
++        return stream_index == source_index ? MIC_STREAM_READ : MIC_STREAM_REOPEN;
++    return timed_out ? MIC_STREAM_REOPEN : MIC_STREAM_WAIT;
++}
++
++static const char *microphone_target(const gsr_microphone_capture *mic) {
++    return mic->follow_default ? mic->default_source : mic->selected_source;
++}
++
++static void microphone_report(gsr_microphone_capture *mic, mic_status status) {
++    if(mic->status == status)
++        return;
++    mic->status = status;
++    const char *source = mic->opening_source;
++    if(!source[0])
++        source = microphone_target(mic);
++    if(!source[0])
++        source = mic->selected_source;
++
++    char escaped[GSR_AUDIO_INPUT_NAME_MAX_SIZE * 6];
++    gsr_json_escape_string(escaped, sizeof(escaped), source);
++    gsr_log(GSR_LOG_LEVEL_INFO, "shadowless-audio-mic: {\"state\":\"%s\",\"source\":\"%s\"}",
++        status == MIC_RESTORED ? "restored" : "lost", escaped);
++}
++
++static void microphone_cancel_lookup(pa_operation **lookup) {
++    if(*lookup) {
++        pa_operation_cancel(*lookup);
++        pa_operation_unref(*lookup);
++        *lookup = NULL;
++    }
++}
++
++static void microphone_close_stream(gsr_microphone_capture *mic) {
++    microphone_cancel_lookup(&mic->lookup);
++    if(mic->stream) {
++        pa_stream_disconnect(mic->stream);
++        pa_stream_unref(mic->stream);
++        mic->stream = NULL;
++    }
++    /* Never carry a borrowed fragment or partial PCM chunk across streams. */
++    mic->fragment = NULL;
++    mic->fragment_size = mic->fragment_offset = mic->chunk_offset = 0;
++    mic->source_index = PA_INVALID_INDEX;
++    mic->opening_source[0] = '\0';
++}
++
++static void microphone_close_context(gsr_microphone_capture *mic) {
++    microphone_cancel_lookup(&mic->default_lookup);
++    if(mic->context) {
++        pa_context_disconnect(mic->context);
++        pa_context_unref(mic->context);
++        mic->context = NULL;
++    }
++    mic->subscribed = mic->default_known = false;
++    mic->default_source[0] = '\0';
++}
++
++static void microphone_lost(gsr_microphone_capture *mic, double now) {
++    microphone_report(mic, MIC_LOST);
++    microphone_close_stream(mic);
++    mic->retry_at = now + MIC_RETRY_SECONDS;
++}
++
++static void microphone_default_cb(pa_context *context, const pa_server_info *info, void *userdata) {
++    (void)context;
++    gsr_microphone_capture *mic = userdata;
++    const char *name = info ? info->default_source_name : NULL;
++    snprintf(mic->default_source, sizeof(mic->default_source), "%s", name ? name : "");
++    mic->default_known = true;
++}
++
++static void microphone_update_default(gsr_microphone_capture *mic, double now) {
++    if(mic->default_lookup) {
++        const pa_operation_state_t state = pa_operation_get_state(mic->default_lookup);
++        if(state == PA_OPERATION_RUNNING && now < mic->default_deadline)
++            return;
++        microphone_cancel_lookup(&mic->default_lookup);
++        if(state != PA_OPERATION_DONE) {
++            mic->default_source[0] = '\0';
++            mic->default_known = true;
++        }
++    }
++
++    if(mic->default_changed || (!mic->default_source[0] && now >= mic->retry_at)) {
++        mic->default_changed = false;
++        mic->default_deadline = now + MIC_OPEN_TIMEOUT_SECONDS;
++        mic->default_lookup = pa_context_get_server_info(mic->context, microphone_default_cb, mic);
++    }
++}
++
++static void microphone_subscribe_cb(pa_context *context, pa_subscription_event_type_t event, uint32_t index, void *userdata) {
++    (void)context;
++    gsr_microphone_capture *mic = userdata;
++    const pa_subscription_event_type_t facility = event & PA_SUBSCRIPTION_EVENT_FACILITY_MASK;
++    if(facility == PA_SUBSCRIPTION_EVENT_SERVER && mic->follow_default)
++        mic->default_changed = true;
++    if(facility == PA_SUBSCRIPTION_EVENT_SOURCE && index == mic->source_index
++            && (event & PA_SUBSCRIPTION_EVENT_TYPE_MASK) == PA_SUBSCRIPTION_EVENT_REMOVE)
++        mic->source_index = PA_INVALID_INDEX;
++}
++
++static void microphone_source_info_cb(pa_context *context, const pa_source_info *info, int eol, void *userdata) {
++    (void)context;
++    gsr_microphone_capture *mic = userdata;
++    if(eol == 0 && info && info->monitor_of_sink == PA_INVALID_INDEX && strcmp(info->name, mic->opening_source) == 0)
++        mic->source_index = info->index;
++}
++
++static bool microphone_connect_stream(gsr_microphone_capture *mic, const char *target) {
++    pa_proplist *props = pa_proplist_new();
++    if(!props)
++        return false;
++    pa_proplist_sets(props, PA_PROP_MEDIA_ROLE, "production");
++    pa_proplist_sets(props, "node.dont-reconnect", "true");
++    mic->stream = pa_stream_new_with_proplist(mic->context, "Shadowless microphone", &mic->samples, NULL, props);
++    pa_proplist_free(props);
++    if(!mic->stream)
++        return false;
++
++    const pa_buffer_attr attrs = {.maxlength = mic->chunk_size, .fragsize = mic->chunk_size,
++        .tlength = (uint32_t)-1, .prebuf = (uint32_t)-1, .minreq = (uint32_t)-1};
++    return pa_stream_connect_record(mic->stream, target, &attrs,
++        PA_STREAM_INTERPOLATE_TIMING | PA_STREAM_ADJUST_LATENCY | PA_STREAM_AUTO_TIMING_UPDATE | PA_STREAM_DONT_MOVE) == 0;
++}
++
++static bool microphone_prepare_context(gsr_microphone_capture *mic, double now) {
++    if(!mic->context) {
++        if(now >= mic->retry_at) {
++            mic->deadline = now + MIC_OPEN_TIMEOUT_SECONDS;
++            mic->context = pa_context_new(pa_mainloop_get_api(mic->loop), "gsr-microphone");
++            if(!mic->context || pa_context_connect(mic->context, NULL, PA_CONTEXT_NOAUTOSPAWN, NULL) < 0) {
++                microphone_lost(mic, now);
++                microphone_close_context(mic);
++            }
++        }
++        return false;
++    }
++
++    const pa_context_state_t state = pa_context_get_state(mic->context);
++    if(state != PA_CONTEXT_READY) {
++        if(!PA_CONTEXT_IS_GOOD(state) || now >= mic->deadline) {
++            microphone_lost(mic, now);
++            microphone_close_context(mic);
++        }
++        return false;
++    }
++    if(!mic->subscribed) {
++        pa_context_set_subscribe_callback(mic->context, microphone_subscribe_cb, mic);
++        pa_subscription_mask_t mask = PA_SUBSCRIPTION_MASK_SOURCE;
++        if(mic->follow_default)
++            mask |= PA_SUBSCRIPTION_MASK_SERVER;
++        pa_operation *op = pa_context_subscribe(mic->context, mask, NULL, NULL);
++        if(!op) {
++            microphone_lost(mic, now);
++            microphone_close_context(mic);
++            return false;
++        }
++        pa_operation_unref(op);
++        mic->subscribed = true;
++    }
++    return true;
++}
++
++static bool microphone_prepare_stream(gsr_microphone_capture *mic, double now) {
++    if(!microphone_prepare_context(mic, now))
++        return false;
++
++    if(mic->follow_default)
++        microphone_update_default(mic, now);
++    const char *target = microphone_target(mic);
++    if(mic->stream) {
++        const pa_stream_state_t state = pa_stream_get_state(mic->stream);
++        const char *source = state == PA_STREAM_READY ? pa_stream_get_device_name(mic->stream) : NULL;
++        const uint32_t index = source && strcmp(source, target) == 0
++            ? pa_stream_get_device_index(mic->stream) : PA_INVALID_INDEX;
++        const mic_stream_action action = microphone_stream_action(target, mic->opening_source,
++            mic->source_index, index, state, now >= mic->deadline);
++        if(action == MIC_STREAM_REOPEN)
++            microphone_lost(mic, now);
++        return action == MIC_STREAM_READ;
++    }
++    if(mic->lookup) {
++        const pa_operation_state_t state = pa_operation_get_state(mic->lookup);
++        if(strcmp(target, mic->opening_source) != 0 || state == PA_OPERATION_CANCELLED || now >= mic->deadline) {
++            microphone_lost(mic, now);
++        } else if(state == PA_OPERATION_DONE) {
++            pa_operation_unref(mic->lookup);
++            mic->lookup = NULL;
++            mic->deadline = now + MIC_OPEN_TIMEOUT_SECONDS;
++            if(mic->source_index == PA_INVALID_INDEX || !microphone_connect_stream(mic, target))
++                microphone_lost(mic, now);
++        }
++        return false;
++    }
++    if(now < mic->retry_at)
++        return false;
++
++    if(target[0]) {
++        snprintf(mic->opening_source, sizeof(mic->opening_source), "%s", target);
++        mic->deadline = now + MIC_OPEN_TIMEOUT_SECONDS;
++        mic->lookup = pa_context_get_source_info_by_name(mic->context, target, microphone_source_info_cb, mic);
++        if(!mic->lookup)
++            microphone_lost(mic, now);
++    } else {
++        if(mic->default_known || now >= mic->deadline)
++            microphone_report(mic, MIC_LOST);
++        mic->retry_at = now + MIC_RETRY_SECONDS;
++    }
++    return false;
++}
++
++gsr_microphone_capture *gsr_microphone_capture_create(const char *source, gsr_microphone_mode mode,
++        unsigned int channels, unsigned int frame_size, gsr_audio_format format) {
++    const pa_sample_format_t pa_formats[] = {
++        [GSR_AUDIO_FORMAT_S16] = PA_SAMPLE_S16LE,
++        [GSR_AUDIO_FORMAT_S32] = PA_SAMPLE_S32LE,
++        [GSR_AUDIO_FORMAT_F32] = PA_SAMPLE_FLOAT32LE,
++    };
++    const pa_sample_spec samples = {.format = pa_formats[format], .rate = 48000, .channels = channels};
++    const size_t chunk_size = frame_size * pa_frame_size(&samples);
++    gsr_microphone_capture *mic = calloc(1, sizeof(*mic) + chunk_size);
++    if(!mic)
++        return NULL;
++    mic->loop = pa_mainloop_new();
++    if(!mic->loop) {
++        free(mic);
++        return NULL;
++    }
++    mic->selected_source = source;
++    mic->follow_default = mode == GSR_MICROPHONE_DEFAULT;
++    mic->samples = samples;
++    mic->chunk_size = chunk_size;
++    mic->source_index = PA_INVALID_INDEX;
++    return mic;
++}
++
++void gsr_microphone_capture_destroy(gsr_microphone_capture *mic) {
++    if(!mic)
++        return;
++    microphone_close_stream(mic);
++    microphone_close_context(mic);
++    pa_mainloop_free(mic->loop);
++    free(mic);
++}
++
++bool gsr_microphone_capture_read(gsr_microphone_capture *mic, const void **chunk, double *latency, bool *connected) {
++    const double now = clock_get_monotonic_seconds();
++    *connected = false;
++    *latency = 0.0;
++    pa_mainloop_iterate(mic->loop, 0, NULL);
++    if(!microphone_prepare_stream(mic, now))
++        return false;
++    *connected = true;
++
++    while(mic->chunk_offset < mic->chunk_size) {
++        if(mic->fragment_size == 0) {
++            if(pa_stream_peek(mic->stream, &mic->fragment, &mic->fragment_size) < 0)
++                goto failed;
++            if(mic->fragment_size == 0)
++                return false;
++        }
++
++        size_t bytes = mic->chunk_size - mic->chunk_offset;
++        const size_t fragment_remaining = mic->fragment_size - mic->fragment_offset;
++        if(bytes > fragment_remaining)
++            bytes = fragment_remaining;
++        if(mic->fragment)
++            memcpy(mic->chunk + mic->chunk_offset, (const uint8_t*)mic->fragment + mic->fragment_offset, bytes);
++        else
++            memset(mic->chunk + mic->chunk_offset, 0, bytes); /* A hole represents elapsed source time. */
++        mic->chunk_offset += bytes;
++        mic->fragment_offset += bytes;
++        if(mic->fragment_offset == mic->fragment_size) {
++            if(pa_stream_drop(mic->stream) < 0)
++                goto failed;
++            mic->fragment = NULL;
++            mic->fragment_offset = mic->fragment_size = 0;
++        }
++    }
++
++    pa_usec_t latency_us = 0;
++    int negative = 0;
++    if(pa_stream_get_latency(mic->stream, &latency_us, &negative) == 0 && !negative)
++        *latency = latency_us / 1000000.0;
++    mic->chunk_offset = 0;
++    *chunk = mic->chunk;
++    microphone_report(mic, MIC_RESTORED);
++    return true;
++
++failed:
++    *connected = false;
++    microphone_lost(mic, now);
++    return false;
++}
+-- 
+2.56.1
+

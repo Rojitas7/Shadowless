@@ -1,0 +1,24 @@
+# page: editor-export:Replay_desktop.mp4
+# A: Quit when finished. A real export is held at the gate, the overlay is hidden, tray Quit shows the confirmation, the user
+# chooses "Quit when finished": quit stays pending, new work is refused, releasing the gate publishes the output and the app exits.
+@H@ waitreg
+@H@ waitstarted
+key -M alt -k z -m alt
+wait 1
+@H@ cmd "event 5"
+wait 1.5
+sh grim -c @SH@/A1-dialog.png
+vin move 1006 598 sleep 200 click 1006 598
+wait 1
+sh grim -c @SH@/A2-pending.png
+key -k Escape
+wait 1
+vin move 828 520 sleep 200 click 828 520
+wait 1
+vin move 803 644 sleep 200 click 803 644
+wait 1
+sh grim -c @SH@/A3-new-work-rejected.png
+@H@ running pending
+@H@ gate_open
+@H@ waitexit
+@H@ verify A

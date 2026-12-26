@@ -1,0 +1,11 @@
+component: libxcb
+version: 1.17.0-1.2
+licence: X11
+upstream: https://gitlab.freedesktop.org/xorg/lib/libxcb
+source: Arch Linux package libxcb-1.17.0-1.2 (PKGBUILD/sources via the Arch package archive)
+notice-files: package
+libraries:
+  libxcb-render.so.0
+  libxcb-shape.so.0
+  libxcb-shm.so.0
+  libxcb-xfixes.so.0

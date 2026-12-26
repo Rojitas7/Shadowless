@@ -1,0 +1,1562 @@
+From 2cdaa979e5b10ce7538cd2425a25637f9e22e18c Mon Sep 17 00:00:00 2001
+From: Shadowless <engine@shadowless.invalid>
+Date: Wed, 9 Dec 2026 23:33:10 -0500
+Subject: [PATCH 301/303] Make dynamic recording saves durable and reject
+ incomplete audio
+
+---
+ include/recorder/audio_spool.h |  43 +++
+ src/args_parser.c              |  17 +-
+ src/cli/commands.c             |   1 +
+ src/recorder/audio_input.c     |  38 +++
+ src/recorder/muxer.c           | 277 ++++++++++++++--
+ src/recorder/recorder.c        | 559 +++++++++++++++++++++++++--------
+ 6 files changed, 773 insertions(+), 162 deletions(-)
+
+diff --git a/include/recorder/audio_spool.h b/include/recorder/audio_spool.h
+index a55ab9a..23c9a16 100644
+--- a/include/recorder/audio_spool.h
++++ b/include/recorder/audio_spool.h
+@@ -3,8 +3,51 @@
+ #include <stdbool.h>
+ #include <stddef.h>
+ #include <stdint.h>
++#include <fcntl.h>
++#include <sys/stat.h>
++#include <unistd.h>
++#include <limits.h>
++#include <string.h>
++
++#include "settings.h"
+ /* The caller closes all muxers first and retains spools until this succeeds.
+    Base timestamps are relative; stem timestamps use the capture clock. */
+ bool gsr_audio_spools_finalize(const char *base_filepath, const char **spool_paths,
+     const char **names, size_t count, int64_t origin_us);
++
++typedef struct {
++    const char *directory;
++    const char *format_name;
++    const gsr_recorder_settings *settings;
++    const struct stat *base_identity;
++    const int64_t *first_audio_us;
++    int64_t end_us;
++} gsr_audio_spool_commit;
++
++bool gsr_audio_spools_commit(const char *base_filepath, const char **spool_paths,
++    const char **names, size_t count, int64_t origin_us, const gsr_audio_spool_commit *commit);
++
++static inline bool gsr_spool_sync(const char *path, bool directory) {
++    const int fd = open(path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK | (directory ? O_DIRECTORY : 0));
++    if(fd < 0)
++        return false;
++    struct stat st;
++    const bool success = fstat(fd, &st) == 0 && (directory || S_ISREG(st.st_mode)) && fsync(fd) == 0;
++    return close(fd) == 0 && success;
++}
++
++static inline bool gsr_spool_sync_parent(const char *path) {
++    char parent[PATH_MAX];
++    const size_t length = strlen(path);
++    if(length >= sizeof(parent))
++        return false;
++    memcpy(parent, path, length + 1);
++    char *slash = strrchr(parent, '/');
++    if(!slash)
++        return gsr_spool_sync(".", true);
++    if(slash == parent)
++        ++slash;
++    *slash = '\0';
++    return gsr_spool_sync(parent, true);
++}
+ #endif
+diff --git a/src/args_parser.c b/src/args_parser.c
+index ff1c973..c63baed 100644
+--- a/src/args_parser.c
++++ b/src/args_parser.c
+@@ -1,4 +1,5 @@
+ #include "../include/args_parser.h"
++#include "../include/recorder/dynamic_audio.h"
+ #include "../include/log.h"
+ #include "../include/defs.h"
+ #include "../include/egl.h"
+@@ -429,6 +430,16 @@ static bool args_parser_set_values(args_parser *self) {
+         self->settings.container_format = "matroska";
+ 
+     self->settings.is_replaying = self->settings.replay_buffer_size_secs != -1;
++    self->settings.replay_recording_directory = args_get_value_by_key(self->args, NUM_ARGS, "-ro");
++    if(gsr_dynamic_audio_enabled() && self->settings.replay_recording_directory && !self->settings.is_replaying) {
++        gsr_log(GSR_LOG_LEVEL_ERROR, "dynamic audio requires replay mode when using -ro");
++        return false;
++    }
++    const Arg *audio_arg = args_get_by_key(self->args, NUM_ARGS, "-a");
++    if(gsr_dynamic_audio_enabled() && audio_arg->num_values > GSR_MAX_DYNAMIC_AUDIO_TRACKS) {
++        gsr_log(GSR_LOG_LEVEL_ERROR, "too many dynamic audio inputs (maximum %d)", GSR_MAX_DYNAMIC_AUDIO_TRACKS);
++        return false;
++    }
+     self->settings.is_livestream = false;
+     self->settings.filename = args_get_value_by_key(self->args, NUM_ARGS, "-o");
+     if(self->settings.filename) {
+@@ -481,14 +492,16 @@ static bool args_parser_set_values(args_parser *self) {
+     }
+ 
+     self->settings.is_output_piped = file_is_pipe_or_char_device(self->settings.filename);
++    if(gsr_dynamic_audio_enabled() && (self->settings.is_output_piped || self->settings.is_livestream)) {
++        gsr_log(GSR_LOG_LEVEL_ERROR, "dynamic audio requires a regular output file");
++        return false;
++    }
+     self->settings.low_latency_recording = self->settings.is_livestream || self->settings.is_output_piped;
+     if(self->settings.write_first_frame_ts && (self->settings.is_livestream || self->settings.is_output_piped)) {
+         gsr_log(GSR_LOG_LEVEL_WARNING, "-write-first-frame-ts is ignored for livestreaming or when output is piped");
+         self->settings.write_first_frame_ts = false;
+     }
+ 
+-    self->settings.replay_recording_directory = args_get_value_by_key(self->args, NUM_ARGS, "-ro");
+-
+     if(self->settings.is_livestream && self->settings.recording_saved_script) {
+         gsr_log(GSR_LOG_LEVEL_WARNING, "live stream detected, -sc script is ignored");
+         self->settings.recording_saved_script = NULL;
+diff --git a/src/cli/commands.c b/src/cli/commands.c
+index c7a982b..6370b73 100644
+--- a/src/cli/commands.c
++++ b/src/cli/commands.c
+@@ -49,6 +49,7 @@ static void list_system_info(bool wayland) {
+     printf("shadowless_dynamic_audio|%s\n", supports_app_audio ? "1" : "0");
+     printf("shadowless_dynamic_audio_max_apps|%d\n", GSR_MAX_DYNAMIC_AUDIO_APPS);
+     printf("shadowless_audio_manifest|1\n");
++    printf("shadowless_audio_spool_commit|1\n");
+     printf("shadowless_audio_overflow|1\n");
+ #endif
+ }
+diff --git a/src/recorder/audio_input.c b/src/recorder/audio_input.c
+index 542f73d..cef7733 100644
+--- a/src/recorder/audio_input.c
++++ b/src/recorder/audio_input.c
+@@ -224,9 +224,36 @@ static int validate_audio_inputs_get_track_name(const gsr_merged_audio_inputs *m
+     return GSR_ERROR_OK;
+ }
+ 
++static bool audio_track_has_managed_microphone(const gsr_merged_audio_inputs *track) {
++    for(size_t i = 0; i < track->num_items; ++i) {
++        if(gsr_audio_input_microphone_mode(&track->items[i], getenv("SHADOWLESS_MICROPHONE_SOURCE"),
++                getenv("SHADOWLESS_MICROPHONE_FOLLOW_DEFAULT")) != GSR_MICROPHONE_DISABLED)
++            return true;
++    }
++    return false;
++}
++
++static bool dynamic_microphone_valid(const gsr_merged_audio_inputs *track) {
++    if(track->num_items != 1 || track->items[0].type != GSR_AUDIO_INPUT_TYPE_DEVICE)
++        return false;
++    const char *name = track->items[0].name;
++    const size_t length = strlen(name);
++    if(strcmp(name, "default_output") == 0 ||
++            (length >= sizeof(".monitor") - 1 && strcmp(name + length - (sizeof(".monitor") - 1), ".monitor") == 0))
++        return false;
++    return strcmp(name, "default_input") == 0 || audio_track_has_managed_microphone(track);
++}
++
+ int gsr_audio_input_tracks_parse(gsr_audio_input_tracks *self, const char **audio_input_args, int num_audio_input_args, const gsr_audio_devices *audio_devices) {
+     memset(self, 0, sizeof(*self));
+ 
++    const bool dynamic = gsr_dynamic_audio_enabled();
++    bool microphone_seen = false;
++    if(dynamic && num_audio_input_args > GSR_MAX_DYNAMIC_AUDIO_TRACKS) {
++        gsr_log(GSR_LOG_LEVEL_ERROR, "too many dynamic audio input tracks (maximum %d)", GSR_MAX_DYNAMIC_AUDIO_TRACKS);
++        return GSR_ERROR_UNSUPPORTED;
++    }
++
+     for(int i = 0; i < num_audio_input_args; ++i) {
+         const char *audio_input = audio_input_args[i];
+         if(!audio_input || audio_input[0] == '\0')
+@@ -239,6 +266,17 @@ int gsr_audio_input_tracks_parse(gsr_audio_input_tracks *self, const char **audi
+             return parse_result;
+         }
+ 
++        const bool microphone = dynamic && strcmp(merged_audio_inputs.track_name, "Microphone") == 0;
++        if((microphone && (microphone_seen || !dynamic_microphone_valid(&merged_audio_inputs))) ||
++                (!dynamic && gsr_audio_inputs_has_app_audio(&merged_audio_inputs) &&
++                    audio_track_has_managed_microphone(&merged_audio_inputs))) {
++            gsr_log(GSR_LOG_LEVEL_ERROR, "Microphone requires a single input device on a separate track");
++            gsr_merged_audio_inputs_deinit(&merged_audio_inputs);
++            gsr_audio_input_tracks_deinit(self);
++            return GSR_ERROR_UNSUPPORTED;
++        }
++        microphone_seen |= microphone;
++
+         char track_name[GSR_AUDIO_TRACK_NAME_MAX_SIZE];
+         const int validate_result = validate_audio_inputs_get_track_name(&merged_audio_inputs, audio_devices, track_name, sizeof(track_name));
+         if(validate_result != GSR_ERROR_OK) {
+diff --git a/src/recorder/muxer.c b/src/recorder/muxer.c
+index e0ed0e9..54f981e 100644
+--- a/src/recorder/muxer.c
++++ b/src/recorder/muxer.c
+@@ -6,6 +6,8 @@
+ #include "../../include/ffmpeg_utils.h"
+ #include "../../include/utils.h"
+ #include "../../include/log.h"
++#include "../../include/json.h"
++#include <inttypes.h>
+ 
+ #include <string.h>
+ #include <stdlib.h>
+@@ -154,7 +156,7 @@ bool av_write_header(AVFormatContext *av_format_context, const gsr_recorder_sett
+ 
+     const int ret = avformat_write_header(av_format_context, &options);
+     if(ret < 0)
+-        gsr_log(GSR_LOG_LEVEL_ERROR, "error occurred when writing header to output file: %s", gsr_av_error_to_string(ret));
++        gsr_log(GSR_LOG_LEVEL_ERROR, "error occurred when writing header to output file: %s", av_err2str(ret));
+ 
+     av_dict_free(&options);
+     return ret >= 0;
+@@ -341,17 +343,138 @@ size_t calculate_estimated_replay_buffer_packets(int64_t replay_buffer_size_secs
+     if(replay_buffer_size_secs == -1)
+         return 0;
+ 
+-    const char *dynamic = getenv("SHADOWLESS_DYNAMIC_AUDIO");
+-    const size_t num_tracks = dynamic && strcmp(dynamic, "1") == 0
+-        ? GSR_MAX_DYNAMIC_AUDIO_TRACKS : audio_inputs->num_items;
++    const bool dynamic = gsr_dynamic_audio_enabled();
++    const size_t num_tracks = dynamic ? GSR_MAX_DYNAMIC_AUDIO_TRACKS : audio_inputs->num_items;
+     int audio_fps = 0;
+-    if(num_tracks > 0)
+-        audio_fps = GSR_AUDIO_SAMPLE_RATE / audio_codec_get_frame_size(audio_codec);
++    if(num_tracks > 0) {
++        const int frame_size = audio_codec_get_frame_size(audio_codec);
++        audio_fps = (GSR_AUDIO_SAMPLE_RATE + (dynamic ? frame_size - 1 : 0)) / frame_size;
++    }
++    if(dynamic)
++        ++replay_buffer_size_secs; /* One second of packet headroom for bursts. */
+ 
+     return replay_buffer_size_secs * (fps + audio_fps * num_tracks);
+ }
+ 
+ 
++/* Matroska/MP4 may round timestamps or omit packet duration. */
++#define GSR_SPOOL_COVERAGE_TOLERANCE_US 250000
++#define GSR_SPOOL_ROUNDING_US 5000
++
++typedef struct {
++    uint64_t packets;
++    int64_t first_us, end_us;
++    int64_t max_gap_us;
++} spool_coverage;
++
++static bool spool_count_packet(spool_coverage *coverage, const AVPacket *packet, const AVStream *stream) {
++    const int64_t pts = packet->pts != AV_NOPTS_VALUE ? packet->pts : packet->dts;
++    if(pts == AV_NOPTS_VALUE)
++        return false;
++    const int64_t time = av_rescale_q(pts, stream->time_base, AV_TIME_BASE_Q);
++    const int64_t duration = av_rescale_q(packet->duration, stream->time_base, AV_TIME_BASE_Q);
++    if(duration < 0 || time == AV_NOPTS_VALUE || time > INT64_MAX - duration)
++        return false;
++    if(coverage->packets == 0 || time < coverage->first_us)
++        coverage->first_us = time;
++    if(coverage->packets > 0 && time - coverage->end_us > coverage->max_gap_us)
++        coverage->max_gap_us = time - coverage->end_us;
++    if(coverage->packets == 0 || time + duration > coverage->end_us)
++        coverage->end_us = time + duration;
++    ++coverage->packets;
++    return true;
++}
++
++/* MOV/MP4 demuxing may expose the container-generated chapter text
++   track as data. The muxer regenerates it from AVChapter. */
++static bool spool_is_chapter_track(const AVFormatContext *context, const AVStream *stream) {
++    return context->nb_chapters && context->iformat && strncmp(context->iformat->name, "mov,", 4) == 0 &&
++        stream->codecpar->codec_type == AVMEDIA_TYPE_DATA && stream->codecpar->codec_id == AV_CODEC_ID_BIN_DATA &&
++        stream->codecpar->codec_tag == MKTAG('t', 'e', 'x', 't') && stream->nb_frames == context->nb_chapters;
++}
++
++static bool spool_validate_stage(AVFormatContext *stage, const spool_coverage *written, unsigned expected_streams) {
++    spool_coverage *read = calloc(stage->nb_streams, sizeof(*read));
++    AVPacket *packet = av_packet_alloc();
++    bool valid = read && packet;
++    int result = 0;
++    while(valid && (result = av_read_frame(stage, packet)) >= 0) {
++        const unsigned index = packet->stream_index;
++        valid = index < stage->nb_streams;
++        if(valid && !spool_is_chapter_track(stage, stage->streams[index]))
++            valid = spool_count_packet(&read[index], packet, stage->streams[index]);
++        av_packet_unref(packet);
++    }
++    unsigned mapped = 0;
++    for(unsigned i = 0; valid && i < stage->nb_streams; ++i) {
++        if(spool_is_chapter_track(stage, stage->streams[i]))
++            continue;
++        valid = mapped < expected_streams && read[i].packets == written[mapped].packets &&
++            llabs(read[i].first_us - written[mapped].first_us) <= GSR_SPOOL_COVERAGE_TOLERANCE_US &&
++            llabs(read[i].end_us - written[mapped].end_us) <= GSR_SPOOL_COVERAGE_TOLERANCE_US;
++        ++mapped;
++    }
++    free(read);
++    av_packet_free(&packet);
++    return valid && mapped == expected_streams && result == AVERROR_EOF && stage->pb && stage->pb->error >= 0;
++}
++
++static bool spool_same_file(const char *path, const struct stat *expected) {
++    struct stat actual;
++    return lstat(path, &actual) == 0 && S_ISREG(actual.st_mode) &&
++        actual.st_dev == expected->st_dev && actual.st_ino == expected->st_ino;
++}
++
++static bool spool_write_commit(const gsr_audio_spool_commit *commit, const char *base,
++        const char *stage, const struct stat *stage_identity, const char *state, int64_t end_us) {
++    char path[PATH_MAX], temp[PATH_MAX], escaped[PATH_MAX * 6 + 1];
++    if(snprintf(path, sizeof(path), "%s/commit.json", commit->directory) >= (int)sizeof(path) ||
++            snprintf(temp, sizeof(temp), "%s/.commit-XXXXXX", commit->directory) >= (int)sizeof(temp))
++        return false;
++    const int fd = mkstemp(temp);
++    if(fd < 0)
++        return false;
++    FILE *file = fdopen(fd, "w");
++    if(!file) {
++        close(fd);
++        unlink(temp);
++        return false;
++    }
++    gsr_json_escape_string(escaped, sizeof(escaped), base);
++    fprintf(file, "{\"version\":1,\"state\":\"%s\",\"base\":\"%s\",", state, escaped);
++    gsr_json_escape_string(escaped, sizeof(escaped), stage);
++    fprintf(file, "\"stage\":\"%s\",\"base_dev\":%ju,\"base_ino\":%ju,"
++        "\"stage_dev\":%ju,\"stage_ino\":%ju,\"end_us\":%" PRId64 "}\n", escaped,
++        (uintmax_t)commit->base_identity->st_dev, (uintmax_t)commit->base_identity->st_ino,
++        (uintmax_t)stage_identity->st_dev, (uintmax_t)stage_identity->st_ino, end_us);
++    bool success = fflush(file) == 0 && fsync(fd) == 0;
++    if(fclose(file) != 0)
++        success = false;
++    if(success && rename(temp, path) == 0)
++        return gsr_spool_sync_parent(path);
++    unlink(temp);
++    return false;
++}
++
++static bool spool_copy_chapters(AVFormatContext *output, const AVFormatContext *input) {
++    if(!input->nb_chapters)
++        return true;
++    output->chapters = av_calloc(input->nb_chapters, sizeof(*output->chapters));
++    if(!output->chapters)
++        return false;
++    for(unsigned i = 0; i < input->nb_chapters; ++i) {
++        AVChapter *chapter = av_mallocz(sizeof(*chapter));
++        if(!chapter)
++            return false;
++        output->chapters[output->nb_chapters++] = chapter;
++        *chapter = *input->chapters[i];
++        chapter->metadata = NULL;
++        if(av_dict_copy(&chapter->metadata, input->chapters[i]->metadata, 0) < 0)
++            return false;
++    }
++    return true;
++}
++
+ typedef struct {
+     AVFormatContext *context;
+     AVPacket *packet;
+@@ -359,6 +482,8 @@ typedef struct {
+     bool finished;
+     int64_t origin_us;
+     int64_t end_us;
++    int64_t capture_origin_us;
++    bool strict;
+ } gsr_audio_spool_input;
+ 
+ static bool audio_spool_read_packet(gsr_audio_spool_input *input, bool stem, int64_t *next_progress_us) {
+@@ -367,7 +492,7 @@ static bool audio_spool_read_packet(gsr_audio_spool_input *input, bool stem, int
+         const int result = av_read_frame(input->context, input->packet);
+         if(result == AVERROR_EOF) {
+             input->finished = true;
+-            return true;
++            return !input->context->pb || input->context->pb->error >= 0;
+         }
+         if(result < 0)
+             return false;
+@@ -383,13 +508,25 @@ static bool audio_spool_read_packet(gsr_audio_spool_input *input, bool stem, int
+             av_packet_unref(input->packet);
+             continue;
+         }
+-        if(stem) {
+-            AVStream *stream = input->context->streams[index];
++        AVStream *stream = input->context->streams[index];
++        const enum AVMediaType type = stream->codecpar->codec_type;
++        const bool timed_av = (type == AVMEDIA_TYPE_AUDIO || type == AVMEDIA_TYPE_VIDEO) &&
++            !(stream->disposition & AV_DISPOSITION_ATTACHED_PIC);
++        if(stem || (input->strict && timed_av)) {
+             const int64_t pts = input->packet->pts != AV_NOPTS_VALUE ? input->packet->pts : input->packet->dts;
+             if(pts == AV_NOPTS_VALUE)
+                 return false;
+             const int64_t time_us = av_rescale_q(pts, stream->time_base, AV_TIME_BASE_Q);
+-            if(time_us < input->origin_us || time_us >= input->end_us) {
++            const int64_t duration_us = av_rescale_q(input->packet->duration, stream->time_base, AV_TIME_BASE_Q);
++            const int64_t start_us = stem ? input->origin_us : 0;
++            const int64_t end_us = stem ? input->end_us : input->end_us - input->capture_origin_us;
++            if(time_us >= end_us && type == AVMEDIA_TYPE_VIDEO && input->packet->pts != input->packet->dts) {
++                gsr_log(GSR_LOG_LEVEL_ERROR, "reordered video crosses the dynamic recording stop boundary");
++                return false;
++            }
++            const bool crosses_audio_end = input->strict && type == AVMEDIA_TYPE_AUDIO &&
++                duration_us > 0 && time_us + duration_us > end_us + GSR_SPOOL_ROUNDING_US;
++            if((stem && time_us < start_us) || time_us >= end_us || crosses_audio_end) {
+                 av_packet_unref(input->packet);
+                 continue;
+             }
+@@ -398,17 +535,24 @@ static bool audio_spool_read_packet(gsr_audio_spool_input *input, bool stem, int
+     }
+ }
+ 
+-bool gsr_audio_spools_finalize(const char *base_filepath, const char **spool_paths,
+-        const char **names, size_t count, int64_t origin_us) {
+-    if(!base_filepath || !base_filepath[0] || (count && (!spool_paths || !names)) || count > GSR_MAX_DYNAMIC_AUDIO_TRACKS)
++bool gsr_audio_spools_commit(const char *base_filepath, const char **spool_paths,
++        const char **names, size_t count, int64_t origin_us, const gsr_audio_spool_commit *commit) {
++    if(!base_filepath || !base_filepath[0] || origin_us < 0 || count > GSR_MAX_DYNAMIC_AUDIO_TRACKS ||
++            (count && (!spool_paths || !names || (commit && commit->end_us > 0 && !commit->first_audio_us))))
+         return false;
+-    if(count == 0)
++    if(count == 0 && !commit)
+         return true;
++    if(commit && (!spool_same_file(base_filepath, commit->base_identity) ||
++            !gsr_spool_sync(base_filepath, false) || !gsr_spool_sync_parent(base_filepath)))
++        return false;
+ 
+     gsr_log(GSR_LOG_LEVEL_INFO, "shadowless-audio-finalizing: progress");
+     int64_t next_progress_us = av_gettime_relative() + 2000000;
+     bool success = false;
+-    bool temporary_created = false;
++    bool temporary_created = false, prepared = false;
++    struct stat stage_identity;
++    spool_coverage *coverage = NULL;
++    unsigned base_streams = 0;
+     AVFormatContext *output = NULL, *validation = NULL;
+     gsr_audio_spool_input *inputs = calloc(count + 1, sizeof(*inputs));
+     char temporary[PATH_MAX] = {0};
+@@ -417,7 +561,7 @@ bool gsr_audio_spools_finalize(const char *base_filepath, const char **spool_pat
+     const int written = snprintf(temporary, sizeof(temporary), "%s.dynamic-XXXXXX", base_filepath);
+     if(written < 0 || (size_t)written >= sizeof(temporary))
+         goto cleanup;
+-    const AVOutputFormat *format = av_guess_format(NULL, base_filepath, NULL);
++    const AVOutputFormat *format = av_guess_format(commit ? commit->format_name : NULL, base_filepath, NULL);
+     if(!format || avformat_alloc_output_context2(&output, format, NULL, temporary) < 0)
+         goto cleanup;
+ 
+@@ -432,7 +576,11 @@ bool gsr_audio_spools_finalize(const char *base_filepath, const char **spool_pat
+         if(origin_us > INT64_MAX - inputs[0].context->duration)
+             goto cleanup;
+         input->origin_us = i == 0 ? 0 : origin_us;
++        input->capture_origin_us = origin_us;
+         input->end_us = origin_us + inputs[0].context->duration;
++        if(commit && commit->end_us > 0 && commit->end_us < input->end_us)
++            input->end_us = commit->end_us;
++        input->strict = commit && commit->end_us > 0;
+         input->stream_map = malloc(input->context->nb_streams * sizeof(*input->stream_map));
+         input->packet = av_packet_alloc();
+         if(!input->stream_map || !input->packet)
+@@ -441,7 +589,8 @@ bool gsr_audio_spools_finalize(const char *base_filepath, const char **spool_pat
+         for(unsigned j = 0; j < input->context->nb_streams; ++j) {
+             AVStream *from = input->context->streams[j];
+             input->stream_map[j] = -1;
+-            if(i > 0 && from->codecpar->codec_type != AVMEDIA_TYPE_AUDIO)
++            if((i > 0 && from->codecpar->codec_type != AVMEDIA_TYPE_AUDIO) ||
++                    (i == 0 && spool_is_chapter_track(input->context, from)))
+                 continue;
+             AVStream *to = avformat_new_stream(output, NULL);
+             if(!to || avcodec_parameters_copy(to->codecpar, from->codecpar) < 0)
+@@ -453,7 +602,15 @@ bool gsr_audio_spools_finalize(const char *base_filepath, const char **spool_pat
+             to->disposition = from->disposition;
+             if(av_dict_copy(&to->metadata, from->metadata, 0) < 0)
+                 goto cleanup;
+-            if(i > 0 && names[i - 1]) {
++            #if LIBAVCODEC_VERSION_INT < AV_VERSION_INT(60, 31, 102)
++            for(int k = 0; k < from->nb_side_data; ++k) {
++                const AVPacketSideData *side = &from->side_data[k];
++                uint8_t *data = av_stream_new_side_data(to, side->type, side->size);
++                if(!data) goto cleanup;
++                memcpy(data, side->data, side->size);
++            }
++            #endif
++            if(i > 0 && names[i - 1] && !(commit && commit->settings && commit->settings->exclude_metadata)) {
+                 if(av_dict_set(&to->metadata, "title", names[i - 1], 0) < 0
+                         || av_dict_set(&to->metadata, "handler_name", names[i - 1], 0) < 0)
+                     goto cleanup;
+@@ -461,10 +618,14 @@ bool gsr_audio_spools_finalize(const char *base_filepath, const char **spool_pat
+             input->stream_map[j] = to->index;
+             ++included;
+         }
+-        if(included == 0)
+-            goto cleanup;
+-        if(i == 0 && av_dict_copy(&output->metadata, input->context->metadata, 0) < 0)
++        if(included == 0 || (i > 0 && commit && (included != 1 || input->context->nb_streams != 1)))
+             goto cleanup;
++        if(i == 0) {
++            base_streams = included;
++            if(av_dict_copy(&output->metadata, input->context->metadata, 0) < 0 ||
++                    !spool_copy_chapters(output, input->context))
++                goto cleanup;
++        }
+         if(!audio_spool_read_packet(input, i > 0, &next_progress_us))
+             goto cleanup;
+     }
+@@ -472,9 +633,30 @@ bool gsr_audio_spools_finalize(const char *base_filepath, const char **spool_pat
+     const int fd = mkstemp(temporary);
+     if(fd < 0)
+         goto cleanup;
+-    close(fd);
+     temporary_created = true;
+-    if(avio_open(&output->pb, temporary, AVIO_FLAG_WRITE) < 0 || avformat_write_header(output, NULL) < 0)
++    bool reserved = fstat(fd, &stage_identity) == 0;
++    if(reserved && commit) {
++        const struct stat *base = commit->base_identity;
++        if(stage_identity.st_uid != base->st_uid || stage_identity.st_gid != base->st_gid)
++            reserved = fchown(fd, base->st_uid, base->st_gid) == 0;
++        reserved = reserved && fchmod(fd, base->st_mode & 0777) == 0;
++    }
++    if(close(fd) != 0 || !reserved)
++        goto cleanup;
++    if(commit && (!gsr_spool_sync_parent(temporary) ||
++            !spool_write_commit(commit, base_filepath, temporary, &stage_identity, "writing", inputs[0].end_us)))
++        goto cleanup;
++    if(avio_open(&output->pb, temporary, AVIO_FLAG_WRITE) < 0)
++        goto cleanup;
++    if(commit && commit->settings) {
++        set_format_context_options(output);
++        if(!av_write_header(output, commit->settings))
++            goto cleanup;
++    } else if(avformat_write_header(output, NULL) < 0) {
++        goto cleanup;
++    }
++    coverage = calloc(output->nb_streams, sizeof(*coverage));
++    if(!coverage)
+         goto cleanup;
+ 
+     for(;;) {
+@@ -507,18 +689,51 @@ bool gsr_audio_spools_finalize(const char *base_filepath, const char **spool_pat
+         av_packet_rescale_ts(packet, from->time_base, to->time_base);
+         packet->stream_index = to->index;
+         packet->pos = -1;
+-        if(av_interleaved_write_frame(output, packet) < 0 || !audio_spool_read_packet(input, next > 0, &next_progress_us))
++        if(!spool_count_packet(&coverage[to->index], packet, to) || av_interleaved_write_frame(output, packet) < 0 ||
++                !audio_spool_read_packet(input, next > 0, &next_progress_us))
++            goto cleanup;
++    }
++    if(commit && commit->end_us > 0) {
++        for(unsigned i = 0; i < output->nb_streams; ++i) {
++            const bool stem = i >= base_streams;
++            const enum AVMediaType type = output->streams[i]->codecpar->codec_type;
++            if((type != AVMEDIA_TYPE_VIDEO && type != AVMEDIA_TYPE_AUDIO) ||
++                    (output->streams[i]->disposition & AV_DISPOSITION_ATTACHED_PIC))
++                continue;
++            const int64_t start_us = stem ? FFMAX(0, commit->first_audio_us[i - base_streams] - origin_us) : 0;
++            const int64_t end_us = inputs[0].end_us - origin_us;
++            const spool_coverage *track = &coverage[i];
++            if(!track->packets || track->first_us > start_us + GSR_SPOOL_COVERAGE_TOLERANCE_US ||
++                    track->end_us < end_us - GSR_SPOOL_COVERAGE_TOLERANCE_US ||
++                    (stem && track->max_gap_us > GSR_SPOOL_COVERAGE_TOLERANCE_US)) {
++                gsr_log(GSR_LOG_LEVEL_ERROR, "dynamic audio incomplete packet coverage for stream %u", i);
++                goto cleanup;
++            }
++        }
++        if(inputs[0].end_us < commit->end_us - GSR_SPOOL_COVERAGE_TOLERANCE_US)
+             goto cleanup;
+     }
+     if(av_write_trailer(output) < 0 || avio_closep(&output->pb) < 0)
+         goto cleanup;
+     if(avformat_open_input(&validation, temporary, NULL, NULL) < 0
+             || avformat_find_stream_info(validation, NULL) < 0
+-            || validation->nb_streams != output->nb_streams
+-            || validation->duration <= 0 || validation->duration == AV_NOPTS_VALUE)
++            || validation->duration <= 0 || validation->duration == AV_NOPTS_VALUE
++            || validation->nb_chapters != output->nb_chapters
++            || !spool_validate_stage(validation, coverage, output->nb_streams)
++            || (commit && llabs(validation->duration - (inputs[0].end_us - origin_us)) > GSR_SPOOL_COVERAGE_TOLERANCE_US))
+         goto cleanup;
+     avformat_close_input(&validation);
+-    if(rename(temporary, base_filepath) != 0)
++    if(commit) {
++        if(!spool_same_file(temporary, &stage_identity) || !gsr_spool_sync(temporary, false) ||
++                !spool_same_file(base_filepath, commit->base_identity) ||
++                !spool_write_commit(commit, base_filepath, temporary, &stage_identity, "prepared", inputs[0].end_us))
++            goto cleanup;
++        prepared = true;
++    }
++    if((commit && !spool_same_file(base_filepath, commit->base_identity)) || rename(temporary, base_filepath) != 0)
++        goto cleanup;
++    if(commit && (!gsr_spool_sync_parent(base_filepath) ||
++            !spool_write_commit(commit, base_filepath, temporary, &stage_identity, "committed", inputs[0].end_us)))
+         goto cleanup;
+     success = true;
+ 
+@@ -536,6 +751,12 @@ cleanup:
+         free(inputs[i].stream_map);
+     }
+     free(inputs);
+-    if(!success && temporary_created) unlink(temporary);
++    free(coverage);
++    if(!success && temporary_created && !prepared) unlink(temporary);
+     return success;
+ }
++
++bool gsr_audio_spools_finalize(const char *base_filepath, const char **spool_paths,
++        const char **names, size_t count, int64_t origin_us) {
++    return gsr_audio_spools_commit(base_filepath, spool_paths, names, count, origin_us, NULL);
++}
+diff --git a/src/recorder/recorder.c b/src/recorder/recorder.c
+index 568fce7..f8412e2 100644
+--- a/src/recorder/recorder.c
++++ b/src/recorder/recorder.c
+@@ -27,6 +27,7 @@
+ #include <stdio.h>
+ #include <math.h>
+ #include <assert.h>
++#include <errno.h>
+ #include <limits.h>
+ #include <inttypes.h>
+ #include <unistd.h>
+@@ -59,7 +60,11 @@ typedef struct {
+     size_t count;
+     size_t base_streams;
+     bool keep_spools;
+-    int64_t origin_us;
++    int64_t origin_us, end_us;
++    int64_t first_audio_us[GSR_MAX_DYNAMIC_AUDIO_TRACKS];
++    const char *format_name;
++    const gsr_recorder_settings *settings;
++    struct stat base_identity;
+ } gsr_audio_finalizer;
+ 
+ struct gsr_recorder {
+@@ -83,12 +88,23 @@ struct gsr_recorder {
+     double audio_discovery_media_time;
+     struct recorder_audio_discovery *audio_discovery;
+     struct recorder_failed_app *failed_apps;
++    char *app_choices;
+     char spool_directory[PATH_MAX];
+     gsr_audio_finalizer *audio_finalizer;
+     struct { char path[PATH_MAX]; AVFormatContext *format; size_t destination; gsr_audio_track *track; } spools[GSR_MAX_DYNAMIC_AUDIO_TRACKS];
+     size_t num_spools;
+     bool spooling;
+     bool spool_failed;
++    bool recording_audio_incomplete;
++    double replay_recording_drain_deadline;
++    const gsr_audio_track *pending_spool;
++    struct stat manifest_base_identity, reserved_base_identity;
++    const char *recording_format_name;
++    int64_t recording_end_us;
++    bool recording_save_failed;
++    size_t num_failed_apps;
++    bool failed_app_limit_reported;
++    uint64_t recording_route_failures;
+     bool keep_spools;
+     char manifest_base[PATH_MAX];
+     size_t manifest_base_streams;
+@@ -362,6 +378,21 @@ static bool recorder_manifest_path(char *path, size_t size, const char *director
+     return length > 0 && (size_t)length < size;
+ }
+ 
++static void recorder_mark_incomplete(const char *directory) {
++    char path[PATH_MAX];
++    if(!directory[0] || !recorder_manifest_path(path, sizeof(path), directory, "incomplete"))
++        return;
++    const int fd = open(path, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
++    if(fd < 0) {
++        if(errno != EEXIST)
++            gsr_log(GSR_LOG_LEVEL_ERROR, "could not create recording failure marker in '%s'", directory);
++        return;
++    }
++    const bool synced = fsync(fd) == 0;
++    if(close(fd) != 0 || !synced || !gsr_spool_sync_parent(path))
++        gsr_log(GSR_LOG_LEVEL_ERROR, "could not persist recording failure marker in '%s'", directory);
++}
++
+ static bool recorder_write_spool_manifest(gsr_recorder *self) {
+     char path[PATH_MAX], temporary[PATH_MAX];
+     if(!recorder_manifest_path(path, sizeof(path), self->spool_directory, "manifest.json") ||
+@@ -391,9 +422,15 @@ static bool recorder_write_spool_manifest(gsr_recorder *self) {
+         fprintf(file, "%" PRId64, self->recording_origin_us);
+     else
+         fputs("null", file);
++    if(self->manifest_base[0] && self->reserved_base_identity.st_mode)
++        fprintf(file, ",\"base_dev\":%ju,\"base_ino\":%ju",
++            (uintmax_t)self->manifest_base_identity.st_dev, (uintmax_t)self->manifest_base_identity.st_ino);
++    if(self->recording_end_us > 0)
++        fprintf(file, ",\"end_us\":%" PRId64, self->recording_end_us);
+     fputs(",\"stems\":[", file);
+-    for(size_t i = 0; i < self->num_spools; ++i) {
+-        const gsr_audio_track *track = self->spools[i].track;
++    for(size_t i = 0; i < self->num_spools + (self->pending_spool != NULL); ++i) {
++        const bool pending = i == self->num_spools;
++        const gsr_audio_track *track = pending ? self->pending_spool : self->spools[i].track;
+         const char *kind = track->application_name[0] ? "app" : strcmp(track->name, "Microphone") == 0 ? "microphone" : "remainder";
+         const int64_t first_frame_us = av_rescale_q(track->initial_frames,
+             (AVRational){track->codec_context->frame_size, track->codec_context->sample_rate}, AV_TIME_BASE_Q);
+@@ -406,15 +443,16 @@ static bool recorder_write_spool_manifest(gsr_recorder *self) {
+         } else {
+             fputs("null", file);
+         }
+-        fprintf(file, ",\"game\":%s,\"stream_index\":%zu,\"first_audio_frame_us\":%" PRId64 "}",
+-            atomic_load(&track->game) ? "true" : "false", self->manifest_base_streams + i, first_frame_us);
++        fprintf(file, ",\"game\":%s,\"stream_index\":%zu,\"first_audio_frame_us\":%" PRId64 "%s}",
++            atomic_load(&track->game) ? "true" : "false", self->manifest_base_streams + i, first_frame_us,
++            pending ? ",\"state\":\"pending\"" : "");
+     }
+     fputs("]}\n", file);
+     bool success = fflush(file) == 0 && fsync(fd) == 0;
+     if(fclose(file) != 0)
+         success = false;
+     if(success && rename(temporary, path) == 0)
+-        return true;
++        return gsr_spool_sync_parent(path);
+ 
+     unlink(temporary);
+     return false;
+@@ -430,7 +468,11 @@ static void recorder_update_spool_manifest(gsr_recorder *self) {
+ static void recorder_set_spool_base(gsr_recorder *self, const char *filepath, size_t base_streams) {
+     if(!self->spooling)
+         return;
+-    if(!realpath(filepath, self->manifest_base)) {
++    if(lstat(filepath, &self->manifest_base_identity) != 0 || !S_ISREG(self->manifest_base_identity.st_mode) ||
++            (self->reserved_base_identity.st_mode &&
++                (self->reserved_base_identity.st_ino != self->manifest_base_identity.st_ino ||
++                 self->reserved_base_identity.st_dev != self->manifest_base_identity.st_dev)) ||
++            !realpath(filepath, self->manifest_base) || !gsr_spool_sync_parent(self->manifest_base)) {
+         self->manifest_base[0] = '\0';
+         self->spool_failed = true;
+         gsr_log(GSR_LOG_LEVEL_ERROR, "failed to resolve the dynamic audio base file '%s'", filepath);
+@@ -518,6 +560,13 @@ static bool recorder_start_audio_spool(gsr_recorder *self, gsr_audio_track *trac
+     AVFormatContext *format = NULL;
+     avformat_alloc_output_context2(&format, NULL, "matroska", self->spools[n].path);
+     if(!format) return false;
++    self->pending_spool = track;
++    const bool reserved = recorder_write_spool_manifest(self);
++    self->pending_spool = NULL;
++    if(!reserved) {
++        avformat_free_context(format);
++        return false;
++    }
+     format->avoid_negative_ts = AVFMT_AVOID_NEG_TS_DISABLED;
+     AVStream *stream = create_stream(format, track->codec_context);
+     if(!stream || avcodec_parameters_from_context(stream->codecpar, track->codec_context) < 0
+@@ -530,6 +579,13 @@ static bool recorder_start_audio_spool(gsr_recorder *self, gsr_audio_track *trac
+         avformat_free_context(format);
+         return false;
+     }
++    avio_flush(format->pb);
++    if(format->pb->error < 0 || !gsr_spool_sync(self->spools[n].path, false)) {
++        avio_closep(&format->pb);
++        avformat_free_context(format);
++        unlink(self->spools[n].path);
++        return false;
++    }
+     size_t destination = gsr_encoder_add_recording_destination(&self->encoder, track->codec_context,
+         format, stream, GSR_RECORDING_FIRST_PTS_CAPTURE_START);
+     if(destination == (size_t)-1) {
+@@ -552,15 +608,20 @@ static void recorder_report_app_failure(const char *name, const char *reason);
+ 
+ static bool recorder_begin_audio_spools(gsr_recorder *self) {
+     if(!self->dynamic_audio) return true;
++    if(self->spooling || self->audio_finalizer) return false;
+     /* Core owns the spool location (SHADOWLESS_AUDIO_SPOOL_DIR, an existing absolute directory). /tmp only when unset. */
+     const char *spool_root = getenv("SHADOWLESS_AUDIO_SPOOL_DIR");
+     if(spool_root && spool_root[0] != '/') return false;
+     const int spool_len = snprintf(self->spool_directory, sizeof(self->spool_directory), "%s/shadowless-audio-XXXXXX", spool_root && spool_root[0] ? spool_root : "/tmp");
+     if(spool_len < 0 || (size_t)spool_len >= sizeof(self->spool_directory)) return false;
+-    if(!mkdtemp(self->spool_directory)) return false;
++    if(!mkdtemp(self->spool_directory) || !gsr_spool_sync_parent(self->spool_directory)) return false;
+     self->spooling = true;
+     self->spool_failed = false;
+     self->keep_spools = spool_root != NULL;
++    self->recording_audio_incomplete = false;
++    self->recording_format_name = NULL;
++    memset(&self->reserved_base_identity, 0, sizeof(self->reserved_base_identity));
++    self->recording_end_us = 0;
+     self->manifest_base[0] = '\0';
+     self->manifest_base_streams = self->settings.is_replaying ? !self->audio_only : self->av_format_context->nb_streams;
+     if(self->settings.is_replaying) {
+@@ -579,23 +640,39 @@ static bool recorder_begin_audio_spools(gsr_recorder *self) {
+             continue;
+         if(recorder_start_audio_spool(self, track))
+             continue;
++        self->spool_failed = true;
+ #ifdef GSR_APP_AUDIO
+         if(track->application_name[0]) {
+             recorder_report_app_failure(track->application_name, "spool-open");
+             continue;
+         }
+ #endif
+-        self->spool_failed = true;
+         gsr_log(GSR_LOG_LEVEL_ERROR, "failed to open the dynamic audio spool for '%s'", track->name);
+     }
+     return true;
+ }
+ 
++static void recorder_report_save_failure(const char *filepath, const char *directory) {
++    char path[PATH_MAX * 6 + 1], spool[PATH_MAX * 6 + 1];
++    gsr_json_escape_string(path, sizeof(path), filepath);
++    gsr_json_escape_string(spool, sizeof(spool), directory);
++    gsr_log(GSR_LOG_LEVEL_INFO, "shadowless-audio-finalize-failed: {\"path\":\"%s\",\"spool\":\"%s\"}", path, spool);
++}
++
+ static void* recorder_finalize_audio_thread(void *userdata) {
+     gsr_audio_finalizer *job = userdata;
+     const char *paths[GSR_MAX_DYNAMIC_AUDIO_TRACKS], *names[GSR_MAX_DYNAMIC_AUDIO_TRACKS];
+     for(size_t i = 0; i < job->count; ++i) { paths[i] = job->paths[i]; names[i] = job->names[i]; }
+-    job->success = gsr_audio_spools_finalize(job->filepath, paths, names, job->count, job->origin_us);
++    const gsr_audio_spool_commit commit = {
++        .directory = job->directory,
++        .format_name = job->format_name,
++        .settings = job->settings,
++        .base_identity = &job->base_identity,
++        .first_audio_us = job->first_audio_us,
++        .end_us = job->end_us,
++    };
++    job->success = gsr_audio_spools_commit(job->filepath, paths, names, job->count, job->origin_us,
++        job->base_identity.st_mode ? &commit : NULL);
+     if(job->success) {
+         if(!job->keep_spools) {
+             for(size_t i = 0; i < job->count; ++i)
+@@ -603,14 +680,20 @@ static void* recorder_finalize_audio_thread(void *userdata) {
+             char manifest[PATH_MAX];
+             if(job->directory[0] && recorder_manifest_path(manifest, sizeof(manifest), job->directory, "manifest.json"))
+                 unlink(manifest);
+-            rmdir(job->directory);
++            if(job->directory[0]) {
++                if(recorder_manifest_path(manifest, sizeof(manifest), job->directory, "commit.json"))
++                    unlink(manifest);
++                if(rmdir(job->directory) == 0)
++                    gsr_spool_sync_parent(job->directory);
++            }
+         }
+         char escaped[PATH_MAX * 6 + 1];
+         gsr_json_escape_string(escaped, sizeof(escaped), job->filepath);
+         gsr_log(GSR_LOG_LEVEL_INFO, "shadowless-audio-finalized: {\"path\":\"%s\",\"streams\":%zu}",
+             escaped, job->base_streams + job->count);
+     } else {
+-        gsr_log(GSR_LOG_LEVEL_ERROR, "dynamic audio finalization failed; retained recording '%s' and stems '%s'", job->filepath, job->directory);
++        recorder_mark_incomplete(job->directory);
++        recorder_report_save_failure(job->filepath, job->directory);
+     }
+     atomic_store(&job->finished, 1);
+     return NULL;
+@@ -621,6 +704,7 @@ static bool recorder_poll_audio_finalizer(gsr_recorder *self, bool wait, bool no
+     if(!job || (!wait && !atomic_load(&job->finished))) return true;
+     pthread_join(job->thread, NULL);
+     const bool success = job->success;
++    self->recording_save_failed |= !success;
+     if(notify && self->callbacks.recording_stopped)
+         self->callbacks.recording_stopped(success ? job->filepath : NULL, self->callbacks.userdata);
+     free(job);
+@@ -631,80 +715,194 @@ static bool recorder_poll_audio_finalizer(gsr_recorder *self, bool wait, bool no
+ static bool recorder_finish_audio_spools(gsr_recorder *self, const char *filepath) {
+     if(!self->dynamic_audio || !self->spooling) return true;
+     recorder_update_spool_manifest(self);
+-    bool success = !self->spool_failed;
++    bool success = !self->spool_failed && !self->recording_audio_incomplete;
+     gsr_audio_finalizer *job = calloc(1, sizeof(*job));
+     if(!job) success = false;
+     for(size_t i = 0; i < self->num_spools; ++i) {
+-        if(!gsr_encoder_remove_recording_destination(&self->encoder, self->spools[i].destination)) {
++        if(self->spools[i].destination != (size_t)-1 &&
++                !gsr_encoder_remove_recording_destination(&self->encoder, self->spools[i].destination)) {
+             self->spool_failed = true;
+             success = false;
+         }
+         if(av_write_trailer(self->spools[i].format) < 0) success = false;
+         if(avio_closep(&self->spools[i].format->pb) < 0) success = false;
++        if(!gsr_spool_sync(self->spools[i].path, false)) success = false;
+         avformat_free_context(self->spools[i].format);
+         self->spools[i].format = NULL;
+         if(job) {
+             snprintf(job->paths[i], sizeof(job->paths[i]), "%s", self->spools[i].path);
+-            snprintf(job->names[i], sizeof(job->names[i]), "%s", self->spools[i].track->name);
++            const gsr_audio_track *track = self->spools[i].track;
++            snprintf(job->names[i], sizeof(job->names[i]), "%s", track->name);
++            if(track->codec_context && track->codec_context->sample_rate > 0)
++                job->first_audio_us[i] = av_rescale_q(track->initial_frames,
++                    (AVRational){track->codec_context->frame_size, track->codec_context->sample_rate}, AV_TIME_BASE_Q);
+         }
+     }
+     self->spooling = false;
++    if(self->manifest_base[0] && (!gsr_spool_sync(self->manifest_base, false) ||
++            !gsr_spool_sync_parent(self->manifest_base)))
++        success = false;
+     if(job) {
+-        snprintf(job->filepath, sizeof(job->filepath), "%s", filepath);
++        snprintf(job->filepath, sizeof(job->filepath), "%s", self->manifest_base[0] ? self->manifest_base : filepath);
+         snprintf(job->directory, sizeof(job->directory), "%s", self->spool_directory);
+         job->count = self->num_spools;
+         job->base_streams = self->manifest_base_streams;
+         job->keep_spools = self->keep_spools;
+         job->origin_us = self->recording_origin_us;
++        job->end_us = self->recording_end_us;
++        job->settings = self->recording_format_name ? &self->settings : NULL;
++        job->format_name = self->recording_format_name;
++        if(self->manifest_base[0])
++            job->base_identity = self->manifest_base_identity;
+         atomic_init(&job->finished, 0);
+         if(success && pthread_create(&job->thread, NULL, recorder_finalize_audio_thread, job) != 0) success = false;
+     }
+     if(success) self->audio_finalizer = job;
+     else {
+         free(job);
+-        gsr_log(GSR_LOG_LEVEL_ERROR, "dynamic audio finalization failed; retained recording '%s' and stems '%s'", filepath, self->spool_directory);
++        recorder_mark_incomplete(self->spool_directory);
++        recorder_report_save_failure(filepath, self->spool_directory);
+     }
+     self->num_spools = 0;
+     return success;
+ }
+ 
+ #ifdef GSR_APP_AUDIO
+-static void recorder_update_app_choice(gsr_audio_track *track) {
+-    bool game = false, included = true;
+-    const char *initial_game = getenv("SHADOWLESS_GAME_AUDIO_APP");
+-    if(initial_game && strcasecmp(initial_game, track->application_name) == 0) game = true;
+-    const char *path = getenv("SHADOWLESS_AUDIO_APPS_FILE");
+-    FILE *file = path ? fopen(path, "rb") : NULL;
+-    if(file) {
+-        char data[65537];
+-        const size_t len = fread(data, 1, sizeof(data)-1, file);
+-        const bool complete = !ferror(file) && feof(file);
+-        fclose(file);
+-        if(complete) {
+-            data[len] = '\0';
+-            sj_Reader reader = sj_reader(data, len);
+-            sj_Value root = sj_read(&reader), key, value;
+-            char escaped[GSR_AUDIO_INPUT_NAME_MAX_SIZE * 6 + 1];
+-            gsr_json_escape_string(escaped, sizeof(escaped), track->application_name);
+-            while(root.type == SJ_OBJECT && sj_iter_object(&reader, root, &key, &value)) {
+-                if(!gsr_json_string_equals(&key, escaped) || value.type != SJ_OBJECT) continue;
+-                sj_Value property, setting;
+-                while(sj_iter_object(&reader, value, &property, &setting)) {
+-                    if(setting.type != SJ_BOOL) continue;
+-                    const bool enabled = setting.end-setting.start == 4 && memcmp(setting.start, "true", 4) == 0;
+-                    if(gsr_json_string_equals(&property, "game")) game = enabled;
+-                    if(gsr_json_string_equals(&property, "included")) included = enabled;
+-                }
+-                break;
++static void choice_whitespace(sj_Reader *reader) {
++    while(reader->cur < reader->end && strchr(" \t\r\n", *reader->cur))
++        ++reader->cur;
++}
++
++static bool choice_take(sj_Reader *reader, char token) {
++    choice_whitespace(reader);
++    if(reader->cur == reader->end || *reader->cur != token)
++        return false;
++    ++reader->cur;
++    return true;
++}
++
++static bool choice_string(sj_Reader *reader, sj_Value *key) {
++    choice_whitespace(reader);
++    if(reader->cur == reader->end || *reader->cur != '"')
++        return false;
++    *key = sj_read(reader);
++    if(key->type != SJ_STRING)
++        return false;
++    for(const char *p = key->start; p < key->end; ++p) {
++        if((unsigned char)*p < 0x20)
++            return false;
++        if(*p != '\\')
++            continue;
++        if(++p == key->end || !strchr("\"\\/bfnrtu", *p))
++            return false;
++        if(*p == 'u') {
++            for(size_t i = 0; i < 4; ++i) {
++                if(++p == key->end || !strchr("0123456789abcdefABCDEF", *p))
++                    return false;
+             }
+         }
+     }
++    return true;
++}
++
++static bool recorder_parse_app_choices(char *data, size_t length, const char *identity, bool *game, bool *included) {
++    sj_Reader reader = sj_reader(data, length);
++    sj_Value key, property;
++    if(!choice_take(&reader, '{'))
++        return false;
++    if(!choice_take(&reader, '}')) {
++        do {
++            if(!choice_string(&reader, &key) || !choice_take(&reader, ':') || !choice_take(&reader, '{'))
++                return false;
++            bool values[2] = {false, false};
++            bool seen[2] = {false, false};
++            for(size_t i = 0; i < 2; ++i) {
++                if(!choice_string(&reader, &property) || !choice_take(&reader, ':'))
++                    return false;
++                const bool is_game = gsr_json_string_equals(&property, "game");
++                if(seen[is_game] || (!is_game && !gsr_json_string_equals(&property, "included")))
++                    return false;
++                choice_whitespace(&reader);
++                if(reader.cur == reader.end || (*reader.cur != 't' && *reader.cur != 'f'))
++                    return false;
++                const sj_Value setting = sj_read(&reader);
++                if(setting.type != SJ_BOOL)
++                    return false;
++                values[is_game] = setting.end - setting.start == 4;
++                seen[is_game] = true;
++                if(i == 0 && !choice_take(&reader, ','))
++                    return false;
++            }
++            if(!choice_take(&reader, '}'))
++                return false;
++            if(identity && strlen(identity) == (size_t)(key.end - key.start) &&
++                    strncasecmp(identity, key.start, key.end - key.start) == 0) {
++                *game = values[true];
++                *included = values[false];
++            }
++        } while(choice_take(&reader, ','));
++        if(!choice_take(&reader, '}'))
++            return false;
++    }
++    choice_whitespace(&reader);
++    return reader.cur == reader.end;
++}
++
++static bool recorder_read_app_choices(char *data, size_t capacity) {
++    const char *path = getenv("SHADOWLESS_AUDIO_APPS_FILE");
++    if(!path)
++        return false;
++    const int fd = open(path, O_RDONLY | O_CLOEXEC | O_NONBLOCK);
++    if(fd < 0)
++        return false;
++    struct stat info;
++    size_t length = 0;
++    ssize_t bytes = -1;
++    if(fstat(fd, &info) == 0 && S_ISREG(info.st_mode) && info.st_size < (off_t)capacity) {
++        do {
++            bytes = read(fd, data + length, capacity - length);
++            if(bytes > 0)
++                length += bytes;
++        } while(bytes > 0 && length < capacity);
++    }
++    close(fd);
++    if(bytes != 0 || !length || memchr(data, '\0', length))
++        return false;
++    data[length] = '\0';
++    return recorder_parse_app_choices(data, length, NULL, NULL, NULL);
++}
++
++static void recorder_apply_app_choice(gsr_audio_track *track, char *choices) {
++    const char *initial_game = getenv("SHADOWLESS_GAME_AUDIO_APP");
++    bool game = initial_game && strcasecmp(initial_game, track->application_name) == 0, included = true;
++    if(choices) {
++        char escaped[GSR_AUDIO_INPUT_NAME_MAX_SIZE * 6 + 1];
++        gsr_json_escape_string(escaped, sizeof(escaped), track->application_name);
++        recorder_parse_app_choices(choices, strlen(choices), escaped, &game, &included);
++    }
+     atomic_store(&track->game, game);
+     track->included = included;
+     if(track->application_name[0])
+         snprintf(track->name, sizeof(track->name), "%s%s: %s", game ? "Game" : "App", included ? "" : " (off)", track->application_name);
+ }
+ 
++static void recorder_update_app_choice(gsr_audio_track *track) {
++    char data[65537];
++    if(recorder_read_app_choices(data, sizeof(data)))
++        recorder_apply_app_choice(track, data);
++}
++
++static void recorder_refresh_app_choices(gsr_recorder *self) {
++    char data[65537];
++    if(!recorder_read_app_choices(data, sizeof(data)))
++        return;
++    char *choices = strdup(data);
++    if(choices) {
++        free(self->app_choices);
++        self->app_choices = choices;
++    }
++}
++
+ typedef struct { char names[GSR_MAX_DYNAMIC_AUDIO_APPS][GSR_AUDIO_INPUT_NAME_MAX_SIZE]; size_t count; bool overflow; } recorder_app_snapshot;
+ static bool recorder_copy_app(const char *name, void *userdata) {
+     recorder_app_snapshot *snapshot = userdata;
+@@ -736,6 +934,7 @@ static int recorder_prepare_app(gsr_recorder *self, const char *name, int stream
+     track->dynamic_source = true;
+     snprintf(track->application_name, sizeof(track->application_name), "%s", input.name);
+     atomic_init(&track->game, false);
++    recorder_apply_app_choice(track, NULL);
+     recorder_update_app_choice(track);
+     return GSR_ERROR_OK;
+ }
+@@ -754,14 +953,24 @@ static bool recorder_app_failed(const gsr_recorder *self, const char *name) {
+ }
+ 
+ static void recorder_reject_app(gsr_recorder *self, const char *name, const char *reason) {
++    if(self->spooling)
++        self->recording_audio_incomplete = true;
+     if(recorder_app_failed(self, name))
+         return;
+     const size_t length = strlen(name);
++    if(length > GSR_AUDIO_INPUT_NAME_MAX_SIZE || self->num_failed_apps >= GSR_MAX_DYNAMIC_AUDIO_APPS) {
++        if(!self->failed_app_limit_reported) {
++            self->failed_app_limit_reported = true;
++            recorder_report_app_failure("", "diagnostic-limit");
++        }
++        return;
++    }
+     recorder_failed_app *app = malloc(sizeof(*app) + length + 1);
+     if(app) {
+         memcpy(app->name, name, length + 1);
+         app->next = self->failed_apps;
+         self->failed_apps = app;
++        ++self->num_failed_apps;
+     }
+     recorder_report_app_failure(name, reason);
+ }
+@@ -844,7 +1053,8 @@ static bool recorder_select_app(const char *name, void *userdata) {
+         recorder_reject_app(scan->recorder, name ? name : "", "invalid-name");
+         return true;
+     }
+-    if(scan->known->count >= GSR_MAX_DYNAMIC_AUDIO_APPS || recorder_app_failed(scan->recorder, name))
++    if(scan->known->count >= GSR_MAX_DYNAMIC_AUDIO_APPS ||
++            scan->recorder->num_failed_apps >= GSR_MAX_DYNAMIC_AUDIO_APPS || recorder_app_failed(scan->recorder, name))
+         return true;
+     for(size_t i = 0; i < scan->known->count; ++i) {
+         if(strcasecmp(scan->known->names[i], name) == 0)
+@@ -861,7 +1071,7 @@ static bool recorder_find_app(gsr_recorder *self, char *name) {
+         if(track->application_name[0]) {
+             if(!recorder_copy_app(track->application_name, &known))
+                 recorder_reject_app(self, track->application_name, "snapshot-capacity");
+-            recorder_update_app_choice(track);
++
+         }
+     }
+     recorder_app_scan scan = {self, &known, name};
+@@ -895,90 +1105,66 @@ static void recorder_join_audio_discovery(gsr_recorder *self) {
+ static int recorder_discover_audio(gsr_recorder *self) {
+     if(!self->dynamic_audio)
+         return GSR_ERROR_OK;
++    recorder_refresh_app_choices(self);
++    if(self->app_choices) {
++        for(size_t i = 0; i < self->audio_capture.num_tracks; ++i) {
++            gsr_audio_track *track = self->audio_capture.tracks[i];
++            if(track->application_name[0])
++                recorder_apply_app_choice(track, self->app_choices);
++        }
++    }
+     if(self->audio_discovery) {
+         recorder_audio_discovery *job = self->audio_discovery;
+         if(!atomic_load(&job->finished))
+             return GSR_ERROR_OK;
+         pthread_join(job->thread, NULL);
+-        if(job->prepared)
++        if(job->prepared) {
++            if(self->app_choices)
++                recorder_apply_app_choice(&job->track, self->app_choices);
+             recorder_register_app(self, &job->track);
+-        else
++        } else {
+             recorder_reject_app(self, job->name, "input-open");
++        }
+         gsr_audio_track_deinit(&job->track);
+         free(job);
+         self->audio_discovery = NULL;
+     }
+ 
+-    for(;;) {
+-        char name[GSR_AUDIO_INPUT_NAME_MAX_SIZE] = {0};
+-        if(!recorder_find_app(self, name))
+-            return GSR_ERROR_OK;
+-        const int index = recorder_next_audio_stream_index(self);
+-        if(self->audio_started) {
+-            recorder_audio_discovery *job = calloc(1, sizeof(*job));
+-            if(!job) {
+-                recorder_reject_app(self, name, "discovery-allocation");
+-                return GSR_ERROR_OK;
+-            }
+-            job->recorder = self;
+-            job->stream_index = index;
+-            memcpy(job->name, name, sizeof(job->name));
+-            atomic_init(&job->finished, false);
+-            if(pthread_create(&job->thread, NULL, recorder_discover_audio_thread, job) != 0) {
+-                free(job);
+-                recorder_reject_app(self, name, "discovery-thread-start");
+-                return GSR_ERROR_OK;
+-            }
+-            self->audio_discovery = job;
+-            return GSR_ERROR_OK;
+-        }
+-
+-        /* Open apps present at startup before starting the capture clock. */
+-        gsr_audio_track track = {0};
+-        if(recorder_prepare_app(self, name, index, &track) == GSR_ERROR_OK)
+-            recorder_register_app(self, &track);
+-        else
+-            recorder_reject_app(self, name, "input-open");
+-        gsr_audio_track_deinit(&track);
+-        /* Allocation failure may also prevent caching the failed identity. */
+-        if(recorder_next_audio_stream_index(self) == index && !recorder_app_failed(self, name))
+-            return GSR_ERROR_OK;
++    char name[GSR_AUDIO_INPUT_NAME_MAX_SIZE] = {0};
++    if(!recorder_find_app(self, name))
++        return GSR_ERROR_OK;
++    recorder_audio_discovery *job = calloc(1, sizeof(*job));
++    if(!job) {
++        recorder_reject_app(self, name, "discovery-allocation");
++        return GSR_ERROR_OK;
++    }
++    job->recorder = self;
++    job->stream_index = recorder_next_audio_stream_index(self);
++    memcpy(job->name, name, sizeof(job->name));
++    atomic_init(&job->finished, false);
++    if(pthread_create(&job->thread, NULL, recorder_discover_audio_thread, job) != 0) {
++        free(job);
++        recorder_reject_app(self, name, "discovery-thread-start");
++        return GSR_ERROR_OK;
+     }
++    self->audio_discovery = job;
++    return GSR_ERROR_OK;
+ }
+ 
+ static void recorder_sample_audio_discovery_clock(gsr_recorder *self) {
+     self->audio_discovery_media_time = gsr_recording_clock_get_media_time(self->recording_clock);
+ }
+ 
+-static void recorder_start_initial_apps(gsr_recorder *self) {
+-    for(size_t i = 0; i < self->audio_capture.num_tracks;) {
+-        gsr_audio_track *track = self->audio_capture.tracks[i];
+-        if(!track->application_name[0]) {
+-            ++i;
+-            continue;
+-        }
+-
+-        gsr_audio_capture_lock_filter(&self->audio_capture);
+-        const char *failure = recorder_start_optional_track(self, track);
+-        if(failure) {
+-            track->start_cancelled = true;
+-            --self->audio_capture.num_tracks;
+-            memmove(&self->audio_capture.tracks[i], &self->audio_capture.tracks[i + 1],
+-                (self->audio_capture.num_tracks - i) * sizeof(*self->audio_capture.tracks));
+-        }
+-        gsr_audio_capture_unlock_filter(&self->audio_capture);
+-
+-        if(failure) {
+-            recorder_reject_app(self, track->application_name, failure);
+-            gsr_audio_track_deinit(track);
+-            free(track);
+-        } else {
+-            recorder_publish_app(track);
+-            ++i;
+-        }
++static bool recorder_check_rejected_app(const char *name, void *userdata) {
++    gsr_recorder *self = userdata;
++    if(!name || !name[0] || strlen(name) >= GSR_AUDIO_INPUT_NAME_MAX_SIZE ||
++            recorder_app_failed(self, name) || self->num_failed_apps >= GSR_MAX_DYNAMIC_AUDIO_APPS) {
++        self->recording_audio_incomplete = true;
++        recorder_report_app_failure(name && strlen(name) < GSR_AUDIO_INPUT_NAME_MAX_SIZE ? name : "", "input-unavailable");
++        return false;
+     }
++    return true;
+ }
+-
+ #endif
+ 
+ static int recorder_setup_audio(gsr_recorder *self) {
+@@ -1026,15 +1212,37 @@ static int recorder_setup_audio(gsr_recorder *self) {
+             self->audio_max_frame_size = audio_track.codec_context->frame_size;
+     }
+ 
+-#ifdef GSR_APP_AUDIO
+-    if(self->dynamic_audio) recorder_discover_audio(self);
+-#endif
+-    if(self->dynamic_audio && !self->settings.is_replaying && !recorder_begin_audio_spools(self)) return GSR_ERROR_GENERIC;
++    if(self->dynamic_audio && !self->settings.is_replaying) {
++        if(!self->av_format_context->nb_streams) {
++            gsr_log(GSR_LOG_LEVEL_ERROR, "dynamic recording requires at least one base stream");
++            return GSR_ERROR_UNSUPPORTED;
++        }
++        if(!recorder_begin_audio_spools(self))
++            return GSR_ERROR_GENERIC;
++    }
+ 
+     return GSR_ERROR_OK;
+ }
+ 
++static bool recorder_reserve_dynamic_output(const char *path, struct stat *identity) {
++    /* FFmpeg opens the reserved path in our recording directory. */
++    const int fd = open(path, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0666);
++    if(fd < 0)
++        return false;
++    const bool reserved = fstat(fd, identity) == 0;
++    return close(fd) == 0 && reserved;
++}
++
+ static int recorder_open_output(gsr_recorder *self) {
++    if(self->spooling) {
++        if(self->av_format_context->oformat->flags & AVFMT_NOFILE ||
++                !recorder_reserve_dynamic_output(self->settings.filename, &self->reserved_base_identity)) {
++            gsr_log(GSR_LOG_LEVEL_ERROR, "dynamic recording requires a new regular output file");
++            return GSR_ERROR_GENERIC;
++        }
++        self->recording_format_name = self->av_format_context->oformat->name;
++        recorder_set_spool_base(self, self->settings.filename, self->av_format_context->nb_streams);
++    }
+     if(!self->settings.is_replaying && !(self->av_format_context->oformat->flags & AVFMT_NOFILE)) {
+         const int ret = avio_open(&self->av_format_context->pb, self->settings.filename, AVIO_FLAG_WRITE);
+         if(ret < 0) {
+@@ -1045,9 +1253,13 @@ static int recorder_open_output(gsr_recorder *self) {
+ 
+     if(!self->settings.is_replaying) {
+         add_video_encoding_metadata(self->av_format_context, self->video_codec_context, &self->settings);
+-        recorder_set_spool_base(self, self->settings.filename, self->av_format_context->nb_streams);
+         if(!av_write_header(self->av_format_context, &self->settings))
+             return GSR_ERROR_GENERIC;
++        if(self->spooling) {
++            avio_flush(self->av_format_context->pb);
++            if(self->av_format_context->pb->error < 0 || !gsr_spool_sync(self->manifest_base, false))
++                self->spool_failed = true;
++        }
+     }
+ 
+     return GSR_ERROR_OK;
+@@ -1382,6 +1594,24 @@ static bool recorder_snapshot_recording_origin(gsr_recorder *self) {
+     return ready;
+ }
+ 
++static int recorder_terminal_result(const gsr_recorder *self) {
++    return (self->should_stop_error || self->recording_save_failed) ? GSR_ERROR_CAPTURE_FAILED : GSR_ERROR_OK;
++}
++
++static void recorder_check_recording_routes(gsr_recorder *self) {
++#ifdef GSR_APP_AUDIO
++    if(self->spooling && self->pipewire_audio &&
++            gsr_pipewire_audio_route_failures(self->pipewire_audio, true) > self->recording_route_failures)
++        self->recording_audio_incomplete = true;
++    if(self->spooling && self->audio_discovery) {
++        self->recording_audio_incomplete = true;
++        recorder_report_app_failure(self->audio_discovery->name, "discovery-pending-at-stop");
++    }
++#else
++    (void)self;
++#endif
++}
++
+ static void recorder_reply_with_recording_position(gsr_recorder *self) {
+     if(!atomic_exchange(&self->recording_position_requested, false) || !self->callbacks.recording_position)
+         return;
+@@ -1401,14 +1631,32 @@ static void recorder_reply_with_recording_position(gsr_recorder *self) {
+     self->callbacks.recording_position(filepath, fmax(0.0, seconds), self->callbacks.userdata);
+ }
+ 
++static void recorder_snapshot_media_end(gsr_recorder *self) {
++    if(self->spooling && self->recording_end_us == 0)
++        self->recording_end_us = llround(fmax(0.0,
++            gsr_recording_clock_get_media_time(self->recording_clock) - self->record_start_time) * AV_TIME_BASE);
++}
++
+ static bool recorder_stop_replay_recording_output(gsr_recorder *self) {
++    recorder_snapshot_media_end(self);
++    recorder_check_recording_routes(self);
+     if(self->spooling && !self->recording_origin_known && !recorder_snapshot_recording_origin(self))
+         self->spool_failed = true;
++    if(self->dynamic_audio)
++        gsr_audio_capture_lock_filter(&self->audio_capture);
+     for(size_t i = 0; i < self->num_replay_recording_items; ++i) {
+         if(!gsr_encoder_remove_recording_destination(&self->encoder, self->replay_recording_items[i]))
+             self->spool_failed = true;
+     }
++    for(size_t i = 0; i < self->num_spools && self->spooling; ++i) {
++        if(!gsr_encoder_remove_recording_destination(&self->encoder, self->spools[i].destination))
++            self->spool_failed = true;
++        self->spools[i].destination = (size_t)-1;
++    }
++    if(self->dynamic_audio)
++        gsr_audio_capture_unlock_filter(&self->audio_capture);
+     self->num_replay_recording_items = 0;
++    self->replay_recording_drain_deadline = 0;
+     self->replay_recording = false;
+     atomic_store(&self->replay_recording_state, 0);
+ 
+@@ -1422,15 +1670,21 @@ static bool recorder_stop_replay_recording_output(gsr_recorder *self) {
+     if(!self->audio_finalizer && self->callbacks.recording_stopped)
+         self->callbacks.recording_stopped(success ? self->replay_recording_filepath : NULL, self->callbacks.userdata);
+     self->replay_recording_filepath[0] = '\0';
++    self->recording_save_failed |= !success;
+     return success;
+ }
+ 
+ static void recorder_apply_replay_recording_toggle(gsr_recorder *self) {
+     const int request = atomic_exchange(&self->replay_recording_request, GSR_REPLAY_RECORDING_REQUEST_NONE);
++    if(self->replay_recording_drain_deadline > 0) {
++        if(clock_get_monotonic_seconds() >= self->replay_recording_drain_deadline)
++            recorder_stop_replay_recording_output(self);
++        return;
++    }
+     if(request == GSR_REPLAY_RECORDING_REQUEST_NONE)
+         return;
+ 
+-    if(!self->settings.replay_recording_directory) {
++    if(!self->settings.replay_recording_directory || (self->dynamic_audio && !self->settings.is_replaying)) {
+         if(request != GSR_REPLAY_RECORDING_REQUEST_STOP && self->callbacks.recording_started)
+             self->callbacks.recording_started(NULL, self->callbacks.userdata);
+         return;
+@@ -1445,26 +1699,48 @@ static void recorder_apply_replay_recording_toggle(gsr_recorder *self) {
+     if(new_replay_recording_state == self->replay_recording)
+         return;
+ 
+-    if(new_replay_recording_state && self->audio_finalizer) {
++    if(new_replay_recording_state && (self->audio_finalizer || self->spooling)) {
+         if(self->callbacks.recording_started) self->callbacks.recording_started(NULL, self->callbacks.userdata);
+         return;
+     }
+     if(new_replay_recording_state) {
+-        gsr_audio_capture_lock_filter(&self->audio_capture);
+         self->num_replay_recording_items = 0;
+         self->spool_failed = false;
+         const bool filepath_created = gsr_create_new_recording_filepath_from_timestamp(self->replay_recording_filepath, sizeof(self->replay_recording_filepath), self->settings.replay_recording_directory, "Video", self->file_extension, self->settings.date_folders);
+         gsr_audio_capture recording_audio = {0};
+         gsr_audio_track *fixed_tracks[GSR_MAX_DYNAMIC_AUDIO_TRACKS];
+         for(size_t i = 0; self->dynamic_audio && i < self->audio_capture.num_tracks; ++i) {
+-            if(!self->audio_capture.tracks[i]->dynamic_source)
+-                fixed_tracks[recording_audio.num_tracks++] = self->audio_capture.tracks[i];
++            if(self->audio_capture.tracks[i]->dynamic_source)
++                continue;
++            if(recording_audio.num_tracks == GSR_MAX_DYNAMIC_AUDIO_TRACKS) {
++                if(self->callbacks.recording_started)
++                    self->callbacks.recording_started(NULL, self->callbacks.userdata);
++                return;
++            }
++            fixed_tracks[recording_audio.num_tracks++] = self->audio_capture.tracks[i];
+         }
+         recording_audio.tracks = self->dynamic_audio ? fixed_tracks : self->audio_capture.tracks;
+         if(!self->dynamic_audio) recording_audio.num_tracks = self->audio_capture.num_tracks;
+         self->recording_origin_us = 0;
+         self->recording_origin_known = false;
+-        if(filepath_created && recorder_begin_audio_spools(self) && gsr_recording_output_start(&self->replay_recording_output, self->replay_recording_filepath, &self->settings, self->video_codec_context, &recording_audio, self->hdr, self->video_sources)) {
++#ifdef GSR_APP_AUDIO
++        if(self->dynamic_audio)
++            self->recording_route_failures = gsr_pipewire_audio_route_failures(self->pipewire_audio, false);
++#endif
++        const bool spool_started = filepath_created && recorder_begin_audio_spools(self);
++        const bool output_reserved = spool_started && (!self->dynamic_audio ||
++            recorder_reserve_dynamic_output(self->replay_recording_filepath, &self->reserved_base_identity));
++        if(output_reserved && self->spooling)
++            recorder_set_spool_base(self, self->replay_recording_filepath, self->manifest_base_streams);
++        if(output_reserved && gsr_recording_output_start(&self->replay_recording_output, self->replay_recording_filepath, &self->settings, self->video_codec_context, &recording_audio, self->hdr, self->video_sources)) {
++            if(self->spooling) {
++                AVFormatContext *base = self->replay_recording_output.av_format_context;
++                self->recording_format_name = base->oformat->name;
++                avio_flush(base->pb);
++                if(base->pb->error < 0 || !gsr_spool_sync(self->manifest_base, false))
++                    self->spool_failed = true;
++            }
++            gsr_audio_capture_lock_filter(&self->audio_capture);
+             const size_t video_recording_destination_id = gsr_encoder_add_recording_destination(&self->encoder, self->video_codec_context, self->replay_recording_output.av_format_context, self->replay_recording_output.video_stream, GSR_RECORDING_FIRST_PTS_NEXT_KEYFRAME);
+             if(self->settings.write_first_frame_ts && video_recording_destination_id != (size_t)-1) {
+                 char ts_filepath[PATH_MAX + 4];
+@@ -1486,9 +1762,20 @@ static void recorder_apply_replay_recording_toggle(gsr_recorder *self) {
+                 }
+             }
+ 
+-            if(self->dynamic_audio && self->num_replay_recording_items != self->replay_recording_output.av_format_context->nb_streams)
+-                self->spool_failed = true;
++            gsr_audio_capture_unlock_filter(&self->audio_capture);
++#ifdef GSR_APP_AUDIO
++            if(self->spooling && (self->num_failed_apps > 0 || self->failed_app_limit_reported))
++                gsr_pipewire_audio_for_each_app(self->pipewire_audio, recorder_check_rejected_app, self);
++#endif
+             recorder_set_spool_base(self, self->replay_recording_filepath, self->replay_recording_output.av_format_context->nb_streams);
++            if(self->dynamic_audio && (!self->manifest_base[0] ||
++                    self->num_replay_recording_items != self->replay_recording_output.av_format_context->nb_streams)) {
++                self->spool_failed = true;
++                recorder_stop_replay_recording_output(self);
++                if(self->callbacks.recording_started)
++                    self->callbacks.recording_started(NULL, self->callbacks.userdata);
++                return;
++            }
+             self->replay_recording = true;
+             atomic_store(&self->replay_recording_state, 1);
+             self->force_iframe_frame = true;
+@@ -1497,17 +1784,24 @@ static void recorder_apply_replay_recording_toggle(gsr_recorder *self) {
+                 self->callbacks.recording_started(self->replay_recording_filepath, self->callbacks.userdata);
+         } else {
+             if(self->spooling) {
+-                if(access(self->replay_recording_filepath, F_OK) == 0)
++                if(output_reserved)
+                     recorder_set_spool_base(self, self->replay_recording_filepath, self->manifest_base_streams);
+                 self->spool_failed = true;
+                 recorder_finish_audio_spools(self, self->replay_recording_filepath);
++                self->recording_save_failed = true;
+             }
+             if(self->callbacks.recording_started)
+                 self->callbacks.recording_started(NULL, self->callbacks.userdata);
+         }
+-        gsr_audio_capture_unlock_filter(&self->audio_capture);
+     } else if(self->replay_recording_output.av_format_context) {
+-        recorder_stop_replay_recording_output(self);
++        if(self->spooling && self->recording_origin_known) {
++            /* Leave shared encoders running while delayed packets arrive.
++               The remux clips both sets of inputs at the frozen media end. */
++            recorder_snapshot_media_end(self);
++            self->replay_recording_drain_deadline = clock_get_monotonic_seconds() + 0.15;
++        } else {
++            recorder_stop_replay_recording_output(self);
++        }
+     }
+ }
+ 
+@@ -1598,10 +1892,6 @@ int gsr_recorder_run(gsr_recorder *self) {
+         return GSR_ERROR_GENERIC;
+     }
+ 
+-#ifdef GSR_APP_AUDIO
+-    if(self->dynamic_audio)
+-        recorder_start_initial_apps(self);
+-#endif
+     self->audio_started = true;
+ 
+     // Set update_fps to 24 to test if duplicate/delayed frames cause video/audio desync or too fast/slow video.
+@@ -1642,9 +1932,11 @@ int gsr_recorder_run(gsr_recorder *self) {
+ 
+     while(atomic_load(&self->running)) {
+ #ifdef GSR_APP_AUDIO
+-        if(self->dynamic_audio && clock_get_monotonic_seconds() >= self->next_audio_discovery) {
++        if(self->dynamic_audio && self->replay_recording_drain_deadline == 0 &&
++                clock_get_monotonic_seconds() >= self->next_audio_discovery) {
+             self->next_audio_discovery = clock_get_monotonic_seconds() + 0.10;
+             recorder_sample_audio_discovery_clock(self);
++            gsr_pipewire_audio_route_failures(self->pipewire_audio, false);
+             recorder_discover_audio(self);
+         }
+ #endif
+@@ -1659,10 +1951,11 @@ int gsr_recorder_run(gsr_recorder *self) {
+         recorder_sleep_until_next_frame(self);
+     }
+ 
++    recorder_check_recording_routes(self);
+     if(self->should_stop_error && self->spooling)
+         self->spool_failed = true;
+     gsr_recorder_stop_recording(self);
+-    return self->should_stop_error ? GSR_ERROR_CAPTURE_FAILED : GSR_ERROR_OK;
++    return recorder_terminal_result(self);
+ }
+ 
+ static void gsr_recorder_flush_video(gsr_recorder *self) {
+@@ -1695,6 +1988,7 @@ static bool recorder_finish_continuous_output(gsr_recorder *self) {
+ 
+ static void gsr_recorder_stop_recording(gsr_recorder *self) {
+     atomic_store(&self->running, 0);
++    recorder_snapshot_media_end(self);
+ #ifdef GSR_APP_AUDIO
+     recorder_join_audio_discovery(self);
+ #endif
+@@ -1723,7 +2017,7 @@ static void gsr_recorder_stop_recording(gsr_recorder *self) {
+         const bool saved = recorder_finish_continuous_output(self);
+         if(!saved) self->should_stop_error = true;
+         if(self->callbacks.recording_stopped)
+-            self->callbacks.recording_stopped(saved ? self->settings.filename : NULL, self->callbacks.userdata);
++            self->callbacks.recording_stopped(saved && !self->should_stop_error ? self->settings.filename : NULL, self->callbacks.userdata);
+     }
+ }
+ 
+@@ -1733,6 +2027,7 @@ void gsr_recorder_destroy(gsr_recorder *self, bool exiting) {
+ 
+ #ifdef GSR_APP_AUDIO
+     recorder_join_audio_discovery(self);
++    free(self->app_choices);
+     while(self->failed_apps) {
+         recorder_failed_app *app = self->failed_apps;
+         self->failed_apps = app->next;
+-- 
+2.56.1
+

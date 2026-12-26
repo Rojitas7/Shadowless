@@ -1,0 +1,537 @@
+From: Shadowless <engine@shadowless.invalid>
+Subject: [PATCH] Scope replay validation and publish without replacing files
+
+Match transient route outages to the monotonic timestamps of the saved
+packets. Keep router disconnects sticky and check the demuxed packet
+counts and timestamp coverage for every replay stream.
+
+Write dynamic replays inside a private staging directory and move them
+into place atomically without replacing an existing destination.
+
+diff --git a/include/pipewire_audio.h b/include/pipewire_audio.h
+index f447ebb..9df4d06 100644
+--- a/include/pipewire_audio.h
++++ b/include/pipewire_audio.h
+@@ -23,7 +23,7 @@ typedef struct {
+     gsr_pipewire_audio_node_type type;
+     bool is_virtual;
+     double missing_route_since;
+-    bool route_failure_reported;
++    uint64_t route_failure_id;
+     bool is_application; /* The node has application properties (application.id, application.name or application.process.binary), so it's an application and not a device or a module stream */
+ } gsr_pipewire_audio_node;
+ 
+@@ -118,7 +118,11 @@ typedef struct {
+     size_t num_overflow_apps, overflow_apps_capacity;
+     size_t num_active_stems;
+     uint64_t route_failures;
+-    char route_failure_names[GSR_ROUTE_FAILURE_HISTORY][256];
++    struct {
++        char name[256];
++        double start, end;
++    } route_failure_history[GSR_ROUTE_FAILURE_HISTORY];
++    double evicted_route_failure_start, evicted_route_failure_end;
+     bool overflow_limit_reported;
+     bool dynamic_audio;
+     bool running;
+@@ -189,6 +193,8 @@ uint64_t gsr_pipewire_audio_route_failures(gsr_pipewire_audio *self, bool check_
+ typedef void (*gsr_pipewire_audio_route_failure_cb)(const char *name, const char *reason, void *userdata);
+ uint64_t gsr_pipewire_audio_describe_route_failures(gsr_pipewire_audio *self, uint64_t since,
+     gsr_pipewire_audio_route_failure_cb callback, void *userdata);
++uint64_t gsr_pipewire_audio_describe_replay_route_failures(gsr_pipewire_audio *self, double start, double end,
++    gsr_pipewire_audio_route_failure_cb callback, void *userdata);
+ bool gsr_pipewire_audio_router_alive(gsr_pipewire_audio *self);
+ void gsr_pipewire_audio_activate_route(gsr_pipewire_audio *self, const char *input);
+ void gsr_pipewire_audio_remove_route(gsr_pipewire_audio *self, const char *input);
+diff --git a/include/recorder/replay_save.h b/include/recorder/replay_save.h
+index 30e86d1..43f35c5 100644
+--- a/include/recorder/replay_save.h
++++ b/include/recorder/replay_save.h
+@@ -29,8 +29,10 @@ typedef struct {
+     atomic_int finished;
+     bool success;
+     char output_filepath[PATH_MAX];
++    char staged_filepath[PATH_MAX];
+     gsr_audio_inventory *inventory;
+     gsr_audio_packet_stats video_stats;
++    double window_start, window_end;
+     size_t output_streams;
+ 
+     AVCodecContext *video_codec_context;
+diff --git a/include/replay_buffer/replay_buffer.h b/include/replay_buffer/replay_buffer.h
+index bf2e4e6..221369b 100644
+--- a/include/replay_buffer/replay_buffer.h
++++ b/include/replay_buffer/replay_buffer.h
+@@ -18,6 +18,7 @@ struct gsr_replay_buffer {
+     bool (*append)(gsr_replay_buffer *self, const AVPacket *av_packet, double timestamp);
+     void (*clear)(gsr_replay_buffer *self);
+     AVPacket* (*iterator_get_packet)(gsr_replay_buffer *self, gsr_replay_buffer_iterator iterator);
++    double (*iterator_get_timestamp)(gsr_replay_buffer *self, gsr_replay_buffer_iterator iterator);
+     /* The returned data should be free'd with free */
+     uint8_t* (*iterator_get_packet_data)(gsr_replay_buffer *self, gsr_replay_buffer_iterator iterator);
+     /* The clone has to be destroyed before the replay buffer it clones is destroyed */
+diff --git a/src/pipewire_audio.c b/src/pipewire_audio.c
+index 9dc5887..b814c1f 100644
+--- a/src/pipewire_audio.c
++++ b/src/pipewire_audio.c
+@@ -3,6 +3,8 @@
+ #include "../include/utils.h"
+ #include "../include/json.h"
+ 
++#include <float.h>
++
+ #include <pipewire/pipewire.h>
+ #include <pipewire/extensions/metadata.h>
+ #include <pipewire/impl-module.h>
+@@ -335,23 +337,45 @@ static void gsr_pipewire_audio_report_overflow(gsr_pipewire_audio *self, const c
+     free(escaped);
+ }
+ 
++static void extend_route_failure(gsr_pipewire_audio *self, const gsr_pipewire_audio_node *node, double now) {
++    if(!node->route_failure_id)
++        return;
++
++    if(self->route_failures - node->route_failure_id < GSR_ROUTE_FAILURE_HISTORY)
++        self->route_failure_history[(node->route_failure_id - 1) % GSR_ROUTE_FAILURE_HISTORY].end = now;
++    else if(now > self->evicted_route_failure_end)
++        self->evicted_route_failure_end = now;
++}
++
+ static void dynamic_route_status(gsr_pipewire_audio *self, gsr_pipewire_audio_node *node, bool ready) {
+     const double now = clock_get_monotonic_seconds();
+-    if(ready) {
+-        node->missing_route_since = 0.0;
+-        node->route_failure_reported = false;
+-        return;
+-    }
+-    if(node->missing_route_since == 0.0)
++    extend_route_failure(self, node, now);
++    if(!ready && node->missing_route_since == 0.0)
+         node->missing_route_since = now;
+-    if(!node->route_failure_reported && now - node->missing_route_since >= 0.5) {
++    if(!node->route_failure_id && node->missing_route_since > 0.0 && now - node->missing_route_since >= 0.5) {
+         char escaped[256 * 6 + 1];
+         gsr_json_escape_string(escaped, sizeof(escaped), node->name);
+         gsr_log(GSR_LOG_LEVEL_INFO, "shadowless-audio-app-failed: {\"name\":\"%s\",\"reason\":\"route-unavailable\"}", escaped);
+-        node->route_failure_reported = true;
+-        snprintf(self->route_failure_names[self->route_failures % GSR_ROUTE_FAILURE_HISTORY],
+-            sizeof(self->route_failure_names[0]), "%s", node->name);
+-        ++self->route_failures;
++
++        const size_t slot = self->route_failures % GSR_ROUTE_FAILURE_HISTORY;
++        if(self->route_failures >= GSR_ROUTE_FAILURE_HISTORY) {
++            const double start = self->route_failure_history[slot].start;
++            const double end = self->route_failure_history[slot].end;
++            if(!self->evicted_route_failure_start || start < self->evicted_route_failure_start)
++                self->evicted_route_failure_start = start;
++            if(end > self->evicted_route_failure_end)
++                self->evicted_route_failure_end = end;
++        }
++        snprintf(self->route_failure_history[slot].name, sizeof(self->route_failure_history[slot].name),
++            "%s", node->name);
++        self->route_failure_history[slot].start = node->missing_route_since;
++        self->route_failure_history[slot].end = now;
++        node->route_failure_id = ++self->route_failures;
++    }
++
++    if(ready) {
++        node->missing_route_since = 0.0;
++        node->route_failure_id = 0;
+     }
+ }
+ 
+@@ -430,15 +454,20 @@ bool gsr_pipewire_audio_router_alive(gsr_pipewire_audio *self) {
+     return alive;
+ }
+ 
+-uint64_t gsr_pipewire_audio_describe_route_failures(gsr_pipewire_audio *self, uint64_t since,
++static uint64_t describe_route_failures(gsr_pipewire_audio *self, uint64_t since, double start, double end,
+         gsr_pipewire_audio_route_failure_cb callback, void *userdata) {
+     pw_thread_loop_lock(self->thread_loop);
+     reconcile_dynamic_links(self);
+     const uint64_t oldest = self->route_failures > GSR_ROUTE_FAILURE_HISTORY
+         ? self->route_failures - GSR_ROUTE_FAILURE_HISTORY : 0;
+-    const uint64_t unlisted = since < oldest ? oldest - since : 0;
++    // The evicted range can overlap the replay even when individual records are gone.
++    const bool evicted_overlap = self->evicted_route_failure_start <= end && self->evicted_route_failure_end >= start;
++    const uint64_t unlisted = evicted_overlap && since < oldest ? oldest - since : 0;
+     for(uint64_t i = since < oldest ? oldest : since; i < self->route_failures; ++i) {
+-        const char *name = self->route_failure_names[i % GSR_ROUTE_FAILURE_HISTORY];
++        const size_t slot = i % GSR_ROUTE_FAILURE_HISTORY;
++        if(self->route_failure_history[slot].start > end || self->route_failure_history[slot].end < start)
++            continue;
++        const char *name = self->route_failure_history[slot].name;
+         callback(name[0] ? name : "Unnamed playback", "route-unavailable", userdata);
+     }
+     if(self->core_failed) {
+@@ -450,7 +479,8 @@ uint64_t gsr_pipewire_audio_describe_route_failures(gsr_pipewire_audio *self, ui
+                 continue;
+             for(size_t j = 0; j < self->num_stream_nodes; ++j) {
+                 const gsr_pipewire_audio_node *node = &self->stream_nodes[j];
+-                if(node->missing_route_since > 0.0 && gsr_pipewire_audio_should_link(self, request, node))
++                if(node->missing_route_since > 0.0 && node->missing_route_since <= end &&
++                        gsr_pipewire_audio_should_link(self, request, node))
+                     callback(node->name[0] ? node->name : "Unnamed playback", "route-unavailable", userdata);
+             }
+         }
+@@ -459,6 +489,16 @@ uint64_t gsr_pipewire_audio_describe_route_failures(gsr_pipewire_audio *self, ui
+     return unlisted;
+ }
+ 
++uint64_t gsr_pipewire_audio_describe_route_failures(gsr_pipewire_audio *self, uint64_t since,
++        gsr_pipewire_audio_route_failure_cb callback, void *userdata) {
++    return describe_route_failures(self, since, 0.0, DBL_MAX, callback, userdata);
++}
++
++uint64_t gsr_pipewire_audio_describe_replay_route_failures(gsr_pipewire_audio *self, double start, double end,
++        gsr_pipewire_audio_route_failure_cb callback, void *userdata) {
++    return describe_route_failures(self, 0, start, end, callback, userdata);
++}
++
+ uint64_t gsr_pipewire_audio_route_failures(gsr_pipewire_audio *self, bool check_pending) {
+     pw_thread_loop_lock(self->thread_loop);
+     reconcile_dynamic_links(self);
+@@ -905,6 +945,8 @@ static bool gsr_pipewire_audio_remove_node_by_id(gsr_pipewire_audio *self, uint3
+         if(self->stream_nodes[i].id != node_id)
+             continue;
+ 
++        if(self->stream_nodes[i].missing_route_since > 0.0)
++            dynamic_route_status(self, &self->stream_nodes[i], true);
+         free(self->stream_nodes[i].name);
+         self->stream_nodes[i] = self->stream_nodes[self->num_stream_nodes - 1];
+         --self->num_stream_nodes;
+@@ -1135,7 +1177,9 @@ void gsr_pipewire_audio_deinit(gsr_pipewire_audio *self) {
+ 
+     if(self->stream_nodes) {
+         for(size_t i = 0; i < self->num_stream_nodes; ++i) {
+-            free(self->stream_nodes[i].name);
++            if(self->stream_nodes[i].missing_route_since > 0.0)
++            dynamic_route_status(self, &self->stream_nodes[i], true);
++        free(self->stream_nodes[i].name);
+         }
+         self->num_stream_nodes = 0;
+         self->stream_nodes_capacity_items = 0;
+diff --git a/src/recorder/recorder.c b/src/recorder/recorder.c
+index 3ffec20..3355687 100644
+--- a/src/recorder/recorder.c
++++ b/src/recorder/recorder.c
+@@ -1880,13 +1880,19 @@ static void recorder_prepare_replay_inventory(gsr_recorder *self) {
+     inventory->additional_omissions += self->app_failure_untracked;
+     if(self->audio_discovery)
+         gsr_audio_inventory_omit(inventory, self->audio_discovery->name, "discovery-pending-at-save");
+-    inventory->additional_omissions += gsr_pipewire_audio_describe_route_failures(self->pipewire_audio,
+-        0, recorder_omit_route_failure, inventory);
+ #endif
+ }
+ 
+ static void recorder_report_replay_result(gsr_recorder *self, bool success, const char *path, const char *failure) {
+     if(self->dynamic_audio) {
++#ifdef GSR_APP_AUDIO
++        if(self->replay_save.window_end > 0) {
++            self->replay_inventory.additional_omissions += gsr_pipewire_audio_describe_replay_route_failures(
++                self->pipewire_audio, self->replay_save.window_start, self->replay_save.window_end,
++                recorder_omit_route_failure, &self->replay_inventory);
++            success = success && !gsr_audio_inventory_has_omissions(&self->replay_inventory);
++        }
++#endif
+         char absolute[PATH_MAX];
+         const char *reported_path = path && *path && realpath(path, absolute) ? absolute : path;
+         if(!gsr_audio_inventory_report(&self->replay_inventory, reported_path, self->replay_save.output_streams,
+diff --git a/src/recorder/replay_save.c b/src/recorder/replay_save.c
+index 90a9573..70b69e8 100644
+--- a/src/recorder/replay_save.c
++++ b/src/recorder/replay_save.c
+@@ -7,6 +7,11 @@
+ #include <string.h>
+ #include <stdlib.h>
+ #include <assert.h>
++#include <errno.h>
++#include <fcntl.h>
++#include <linux/fs.h>
++#include <sys/syscall.h>
++#include <unistd.h>
+ 
+ void gsr_replay_save_init(gsr_replay_save *self) {
+     memset(self, 0, sizeof(*self));
+@@ -17,6 +22,39 @@ bool gsr_replay_save_is_running(const gsr_replay_save *self) {
+     return self->thread_created;
+ }
+ 
++static bool replay_stage_output(gsr_replay_save *self) {
++    const char *filename = strrchr(self->output_filepath, '/');
++    if(!filename)
++        return false;
++
++    char directory[PATH_MAX];
++    const int size = snprintf(directory, sizeof(directory), "%.*s/.shadowless-replay-XXXXXX",
++        (int)(filename - self->output_filepath), self->output_filepath);
++    if(size < 0 || size >= (int)sizeof(directory) || (size_t)size + strlen(filename) >= sizeof(self->staged_filepath)
++            || !mkdtemp(directory))
++        return false;
++
++    memcpy(self->staged_filepath, directory, size);
++    strcpy(self->staged_filepath + size, filename);
++    return true;
++}
++
++static const char *replay_mux_path(const gsr_replay_save *self) {
++    return self->staged_filepath[0] ? self->staged_filepath : self->output_filepath;
++}
++
++static void replay_remove_stage(gsr_replay_save *self) {
++    if(!self->staged_filepath[0])
++        return;
++
++    if(unlink(self->staged_filepath) != 0 && errno != ENOENT)
++        gsr_log(GSR_LOG_LEVEL_WARNING, "failed to remove replay stage: %s", strerror(errno));
++    *strrchr(self->staged_filepath, '/') = '\0';
++    if(rmdir(self->staged_filepath) != 0)
++        gsr_log(GSR_LOG_LEVEL_WARNING, "failed to remove replay stage directory: %s", strerror(errno));
++    self->staged_filepath[0] = '\0';
++}
++
+ static void gsr_replay_save_cleanup(gsr_replay_save *self) {
+     if(self->cloned_replay_buffer) {
+         pthread_mutex_lock(&self->encoder->replay_mutex);
+@@ -32,30 +70,44 @@ static void gsr_replay_save_cleanup(gsr_replay_save *self) {
+     self->num_audio_pts_offsets = 0;
+ }
+ 
++static bool replay_coverage_matches(const gsr_audio_packet_stats *actual, const gsr_audio_packet_stats *expected) {
++    const int64_t start_delta = av_sat_sub64(actual->first_us, expected->first_us);
++    const int64_t end_delta = av_sat_sub64(actual->end_us, expected->end_us);
++    return start_delta >= -GSR_AUDIO_COVERAGE_TOLERANCE_US && start_delta <= GSR_AUDIO_COVERAGE_TOLERANCE_US &&
++        end_delta >= -GSR_AUDIO_COVERAGE_TOLERANCE_US && end_delta <= GSR_AUDIO_COVERAGE_TOLERANCE_US &&
++        av_sat_sub64(actual->max_gap_us, expected->max_gap_us) <= GSR_AUDIO_COVERAGE_TOLERANCE_US;
++}
++
+ static bool replay_validate_file(gsr_replay_save *self) {
+     AVFormatContext *context = NULL;
+     AVPacket *packet = av_packet_alloc();
++    gsr_audio_packet_stats video = {0};
+     gsr_audio_packet_stats stats[GSR_MAX_DYNAMIC_AUDIO_TRACKS] = {0};
+-    bool valid = packet && avformat_open_input(&context, self->output_filepath, NULL, NULL) >= 0 &&
+-        avformat_find_stream_info(context, NULL) >= 0 && context->nb_streams == self->output_streams;
++    bool valid = packet && avformat_open_input(&context, replay_mux_path(self), NULL, NULL) >= 0 &&
++        avformat_find_stream_info(context, NULL) >= 0 && context->nb_streams == self->output_streams &&
++        context->nb_streams == self->inventory->count + 1;
+     int result = 0;
+     while(valid && (result = av_read_frame(context, packet)) >= 0) {
+-        if(packet->stream_index > 0) {
+-            const size_t row = packet->stream_index - 1;
+-            valid = row < self->inventory->count &&
+-                gsr_audio_count_packet(&stats[row], packet, context->streams[packet->stream_index]);
+-        }
++        const int index = packet->stream_index;
++        valid = index >= 0 && (unsigned int)index < context->nb_streams &&
++            gsr_audio_count_packet(index == 0 ? &video : &stats[index - 1], packet, context->streams[index]);
+         av_packet_unref(packet);
+     }
+     valid = valid && result == AVERROR_EOF && context->pb && context->pb->error >= 0;
+     if(valid) {
++        valid = context->streams[0]->codecpar->codec_type == AVMEDIA_TYPE_VIDEO &&
++            video.packets > 0 && video.packets == self->video_stats.packets &&
++            replay_coverage_matches(&video, &self->video_stats);
+         for(size_t i = 0; i < self->inventory->count; ++i) {
+             gsr_audio_inventory_row *row = &self->inventory->rows[i];
+             if(stats[i].packets != row->stats.packets ||
+-                    context->streams[row->index]->codecpar->codec_type != AVMEDIA_TYPE_AUDIO) {
++                    context->streams[i + 1]->codecpar->codec_type != AVMEDIA_TYPE_AUDIO)
+                 row->reason = "muxed-packet-mismatch";
++            else if(!replay_coverage_matches(&stats[i], &row->stats) ||
++                    stats[i].max_gap_us > GSR_AUDIO_COVERAGE_TOLERANCE_US)
++                row->reason = "muxed-packet-coverage";
++            if(row->reason)
+                 valid = false;
+-            }
+             row->stats = stats[i];
+         }
+     }
+@@ -86,21 +138,27 @@ static void* replay_save_thread(void *userdata) {
+     gsr_replay_buffer_iterator replay_iterator = self->video_start_iterator;
+ 
+     for(;;) {
+-        AVPacket *replay_packet = gsr_replay_buffer_iterator_get_packet(self->cloned_replay_buffer, replay_iterator);
++        AVPacket packet;
+         uint8_t *replay_packet_data = NULL;
+-        if(replay_packet) {
+-            pthread_mutex_lock(&self->encoder->replay_mutex);
++        double timestamp = 0;
++        pthread_mutex_lock(&self->encoder->replay_mutex);
++        const AVPacket *replay_packet = gsr_replay_buffer_iterator_get_packet(self->cloned_replay_buffer, replay_iterator);
++        const bool have_packet = replay_packet != NULL;
++        if(have_packet) {
++            packet = *replay_packet;
+             replay_packet_data = gsr_replay_buffer_iterator_get_packet_data(self->cloned_replay_buffer, replay_iterator);
+-            pthread_mutex_unlock(&self->encoder->replay_mutex);
++            if(self->inventory)
++                timestamp = self->cloned_replay_buffer->iterator_get_timestamp(self->cloned_replay_buffer, replay_iterator);
+         }
++        pthread_mutex_unlock(&self->encoder->replay_mutex);
+ 
+-        if(!replay_packet) {
++        if(!have_packet) {
+             gsr_log(GSR_LOG_LEVEL_ERROR, "gsr_replay_save: no replay packet");
+             success = false;
+             break;
+         }
+ 
+-        if(!replay_packet->data && !replay_packet_data) {
++        if(!packet.data && !replay_packet_data) {
+             gsr_log(GSR_LOG_LEVEL_ERROR, "gsr_replay_save: no replay packet data");
+             success = false;
+             break;
+@@ -109,15 +167,15 @@ static void* replay_save_thread(void *userdata) {
+         // TODO: Check if successful
+         AVPacket av_packet;
+         memset(&av_packet, 0, sizeof(av_packet));
+-        //av_packet_from_data(av_packet, replay_packet->data, replay_packet->size);
+-        av_packet.data = replay_packet->data ? replay_packet->data : replay_packet_data;
+-        av_packet.size = replay_packet->size;
+-        av_packet.stream_index = replay_packet->stream_index;
+-        av_packet.pts = replay_packet->pts;
+-        av_packet.dts = replay_packet->dts;
+-        av_packet.flags = replay_packet->flags;
++        //av_packet_from_data(av_packet, packet.data, packet.size);
++        av_packet.data = packet.data ? packet.data : replay_packet_data;
++        av_packet.size = packet.size;
++        av_packet.stream_index = packet.stream_index;
++        av_packet.pts = packet.pts;
++        av_packet.dts = packet.dts;
++        av_packet.flags = packet.flags;
+         if(self->encoder->dynamic_audio)
+-            av_packet.duration = replay_packet->duration;
++            av_packet.duration = packet.duration;
+ 
+         AVStream *stream = self->recording_output.video_stream;
+         AVCodecContext *codec_context = self->video_codec_context;
+@@ -166,10 +224,14 @@ static void* replay_save_thread(void *userdata) {
+         av_packet.stream_index = stream->index;
+         av_packet_rescale_ts(&av_packet, codec_context->time_base, stream->time_base);
+ 
++        const AVPacket expected_packet = av_packet;
+         const int ret = av_write_frame(self->recording_output.av_format_context, &av_packet);
+         if(ret >= 0) {
+             gsr_av_format_context_mark_packet_written(self->recording_output.av_format_context);
+             if(self->inventory) {
++                if(self->window_end == 0)
++                    self->window_start = timestamp;
++                self->window_end = timestamp;
+                 gsr_audio_packet_stats *stats = &self->video_stats;
+                 if(stream != self->recording_output.video_stream) {
+                     const size_t row = stream->index - 1;
+@@ -180,7 +242,7 @@ static void* replay_save_thread(void *userdata) {
+                     }
+                     stats = &self->inventory->rows[row].stats;
+                 }
+-                if(!gsr_audio_count_packet(stats, &av_packet, stream))
++                if(!gsr_audio_count_packet(stats, &expected_packet, stream))
+                     success = false;
+             }
+         } else {
+@@ -202,6 +264,15 @@ static void* replay_save_thread(void *userdata) {
+         const bool complete = replay_inventory_complete(self);
+         success = success && complete && replay_validate_file(self);
+     }
++    if(self->staged_filepath[0]) {
++        // Publish atomically without clobbering a destination created while muxing.
++        if(syscall(SYS_renameat2, AT_FDCWD, self->staged_filepath, AT_FDCWD, self->output_filepath, RENAME_NOREPLACE) != 0) {
++            gsr_log(GSR_LOG_LEVEL_ERROR, "failed to publish replay: %s", strerror(errno));
++            self->output_filepath[0] = '\0';
++            success = false;
++        }
++        replay_remove_stage(self);
++    }
+     self->success = success;
+     gsr_replay_save_cleanup(self);
+     atomic_store(&self->finished, 1);
+@@ -227,6 +298,7 @@ bool gsr_replay_save_start(gsr_replay_save *self, AVCodecContext *video_codec_co
+     self->video_codec_context = video_codec_context;
+     self->video_stream_index = video_stream_index;
+     self->output_filepath[0] = '\0';
++    self->window_start = self->window_end = 0;
+     self->success = false;
+     self->output_streams = 0;
+     atomic_store(&self->finished, 0);
+@@ -284,19 +356,11 @@ bool gsr_replay_save_start(gsr_replay_save *self, AVCodecContext *video_codec_co
+         return false;
+     }
+ 
+-    if(encoder->dynamic_audio) {
+-        const int fd = open(self->output_filepath, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0666);
+-        if(fd < 0) {
+-            gsr_replay_save_cleanup(self);
+-            return false;
+-        }
+-        if(close(fd) != 0) {
+-            gsr_replay_save_cleanup(self);
+-            return false;
+-        }
+-    }
+-
+-    if(!gsr_recording_output_start(&self->recording_output, self->output_filepath, settings, video_codec_context, audio_capture, hdr, video_sources)) {
++    if((encoder->dynamic_audio && !replay_stage_output(self)) ||
++            !gsr_recording_output_start(&self->recording_output, replay_mux_path(self), settings, video_codec_context, audio_capture, hdr, video_sources)) {
++        replay_remove_stage(self);
++        if(encoder->dynamic_audio)
++            self->output_filepath[0] = '\0';
+         gsr_replay_save_cleanup(self);
+         return false;
+     }
+@@ -305,6 +369,9 @@ bool gsr_replay_save_start(gsr_replay_save *self, AVCodecContext *video_codec_co
+     if(pthread_create(&self->thread, NULL, replay_save_thread, self) != 0) {
+         gsr_log(GSR_LOG_LEVEL_ERROR, "failed to save replay: failed to create thread");
+         gsr_recording_output_stop(&self->recording_output);
++        replay_remove_stage(self);
++        if(encoder->dynamic_audio)
++            self->output_filepath[0] = '\0';
+         gsr_replay_save_cleanup(self);
+         return false;
+     }
+diff --git a/src/replay_buffer/replay_buffer_disk.c b/src/replay_buffer/replay_buffer_disk.c
+index b61ccfa..b309a7b 100644
+--- a/src/replay_buffer/replay_buffer_disk.c
++++ b/src/replay_buffer/replay_buffer_disk.c
+@@ -222,6 +222,11 @@ static AVPacket* gsr_replay_buffer_disk_iterator_get_packet(gsr_replay_buffer *r
+     return &self->files[iterator.file_index]->packets[iterator.packet_index].packet;
+ }
+ 
++static double gsr_replay_buffer_disk_iterator_get_timestamp(gsr_replay_buffer *replay_buffer, gsr_replay_buffer_iterator iterator) {
++    gsr_replay_buffer_disk *self = (gsr_replay_buffer_disk*)replay_buffer;
++    return self->files[iterator.file_index]->packets[iterator.packet_index].timestamp;
++}
++
+ static uint8_t* gsr_replay_buffer_disk_iterator_get_packet_data(gsr_replay_buffer *replay_buffer, gsr_replay_buffer_iterator iterator) {
+     gsr_replay_buffer_disk *self = (gsr_replay_buffer_disk*)replay_buffer;
+     assert(iterator.file_index < self->num_files);
+@@ -398,6 +403,7 @@ static void gsr_replay_buffer_disk_set_impl_funcs(gsr_replay_buffer_disk *self)
+     self->replay_buffer.append = gsr_replay_buffer_disk_append;
+     self->replay_buffer.clear = gsr_replay_buffer_disk_clear;
+     self->replay_buffer.iterator_get_packet = gsr_replay_buffer_disk_iterator_get_packet;
++    self->replay_buffer.iterator_get_timestamp = gsr_replay_buffer_disk_iterator_get_timestamp;
+     self->replay_buffer.iterator_get_packet_data = gsr_replay_buffer_disk_iterator_get_packet_data;
+     self->replay_buffer.clone = gsr_replay_buffer_disk_clone;
+     self->replay_buffer.find_packet_index_by_time_passed = gsr_replay_buffer_disk_find_file_index_by_time_passed;
+diff --git a/src/replay_buffer/replay_buffer_ram.c b/src/replay_buffer/replay_buffer_ram.c
+index 53da928..c3f77d8 100644
+--- a/src/replay_buffer/replay_buffer_ram.c
++++ b/src/replay_buffer/replay_buffer_ram.c
+@@ -148,6 +148,10 @@ static AVPacket* gsr_replay_buffer_ram_iterator_get_packet(gsr_replay_buffer *re
+     return &gsr_replay_buffer_ram_get_packet_at_index(replay_buffer, iterator.packet_index)->packet;
+ }
+ 
++static double gsr_replay_buffer_ram_iterator_get_timestamp(gsr_replay_buffer *replay_buffer, gsr_replay_buffer_iterator iterator) {
++    return gsr_replay_buffer_ram_get_packet_at_index(replay_buffer, iterator.packet_index)->timestamp;
++}
++
+ static uint8_t* gsr_replay_buffer_ram_iterator_get_packet_data(gsr_replay_buffer *replay_buffer, gsr_replay_buffer_iterator iterator) {
+     (void)replay_buffer;
+     (void)iterator;
+@@ -250,6 +254,7 @@ static void gsr_replay_buffer_ram_set_impl_funcs(gsr_replay_buffer_ram *self) {
+     self->replay_buffer.append = gsr_replay_buffer_ram_append;
+     self->replay_buffer.clear = gsr_replay_buffer_ram_clear;
+     self->replay_buffer.iterator_get_packet = gsr_replay_buffer_ram_iterator_get_packet;
++    self->replay_buffer.iterator_get_timestamp = gsr_replay_buffer_ram_iterator_get_timestamp;
+     self->replay_buffer.iterator_get_packet_data = gsr_replay_buffer_ram_iterator_get_packet_data;
+     self->replay_buffer.clone = gsr_replay_buffer_ram_clone;
+     self->replay_buffer.find_packet_index_by_time_passed = gsr_replay_buffer_ram_find_packet_index_by_time_passed;

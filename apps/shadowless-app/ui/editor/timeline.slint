@@ -1,0 +1,206 @@
+import { Theme } from "../theme.slint";
+import { EditorMarker } from "../types.slint";
+
+// Range timeline of the original editor (RangeTimeline, SettingsWindow/ClipEditorWindow.xaml:1654-1750) plus markers.
+// Thumbnail strip, shaded outside of the selection, start/end thumbs, playhead, click-to-seek, marker diamonds.
+// Contract: all positions in ms. Drag a thumb to trim, click/drag elsewhere to seek, click a diamond to jump to it.
+export component Timeline inherits Rectangle {
+    in property <int> duration-ms;
+    in property <[image]> thumbs;
+    // Zoom-aware pictures for the visible window (replaces the stretched overview strip while zoomed).
+    in property <[image]> detail-thumbs;
+    in property <float> detail-from;
+    in property <float> detail-span;
+    callback view-changed(float, float, float); // view-start-ms, span-ms, zoom
+    in property <[EditorMarker]> markers;
+    in property <bool> enabled: true;
+    in-out property <float> start-ms;
+    in-out property <float> end-ms;
+    in-out property <float> playhead-ms;
+    in property <int> selected-marker: -1;
+    // Zoom: the lane shows [view-start-ms, view-start-ms + duration / zoom].
+    in-out property <float> zoom: 1;
+    in-out property <float> view-start-ms: 0;
+    callback seek(float);
+    callback pause-for-trim();
+    callback seek-exact(float);
+    changed zoom => { root.view-changed(root.view-start-ms, root.span-ms, root.zoom); }
+    changed view-start-ms => { root.view-changed(root.view-start-ms, root.span-ms, root.zoom); }
+    callback marker-clicked(int);
+    callback range-changed();
+    out property <length> lane-w: root.width - 2 * 10px;
+    property <int> drag: 0; // 1 start, 2 end, 3 seek
+    property <float> min-span: 500;
+    out property <float> span-ms: root.duration-ms / max(1, root.zoom);
+    pure function px(ms: float) -> length { return 10px + root.lane-w * (root.duration-ms > 0 ? (ms - root.view-start-ms) / root.span-ms : 0); }
+    pure function ms-at(x: length) -> float { return max(0, min(root.duration-ms, root.view-start-ms + (x - 10px) / root.lane-w * root.span-ms)); }
+    pure function clamp-start(v: float, z: float) -> float { return max(0, min(root.duration-ms - root.duration-ms / max(1, z), v)); }
+    // Zoom keeping the time under `anchor-ms` at the same screen position.
+    public function zoom-by(factor: float, anchor-ms: float) {
+        let z = max(1, min(64, root.zoom * factor));
+        let rel = root.span-ms > 0 ? (anchor-ms - root.view-start-ms) / root.span-ms : 0.5;
+        root.zoom = z;
+        root.view-start-ms = root.clamp-start(anchor-ms - rel * root.duration-ms / z, z);
+    }
+    public function fit() { root.zoom = 1; root.view-start-ms = 0; }
+    // Keep the playhead visible while playing (not while dragging).
+    changed playhead-ms => {
+        if (root.zoom > 1 && root.drag == 0 && (root.playhead-ms < root.view-start-ms || root.playhead-ms > root.view-start-ms + root.span-ms)) {
+            root.view-start-ms = root.clamp-start(root.playhead-ms - root.span-ms * 0.1, root.zoom);
+        }
+    }
+    clip: true;
+    height: 78px;
+    property <length> strip-y: root.height < 60px ? 8px : 14px;
+    property <length> strip-h: root.height - root.strip-y - 16px;
+    background: Theme.control;
+    border-radius: 10px;
+    border-width: 1px;
+    border-color: Theme.border-control;
+
+    // thumbnail strip: TILES with the picture's own aspect ratio (never stretched), only the visible ones are instantiated.
+    // Each tile shows the zoom-aware detail picture for its time when one exists, otherwise the nearest overview picture.
+    property <image> blank;
+    property <float> aspect: root.thumbs.length > 0 && root.thumbs[0].height > 0 ? root.thumbs[0].width / root.thumbs[0].height : 1.7778;
+    property <length> tile-w: max(24px, root.strip-h * root.aspect);
+    property <length> content-w: root.lane-w * root.zoom;
+    property <length> view-px: root.duration-ms > 0 ? root.view-start-ms / root.duration-ms * root.content-w : 0px;
+    property <int> first-tile: Math.floor(root.view-px / root.tile-w);
+    property <int> tile-count: Math.ceil(root.lane-w / root.tile-w) + 2;
+    pure function tile-ms(g: int) -> float { return (g * root.tile-w + root.tile-w / 2) / max(1px, root.content-w) * root.duration-ms; }
+    pure function tile-source(g: int) -> image {
+        let c = root.tile-ms(g);
+        let di = root.detail-span > 0 ? Math.floor((c - root.detail-from) / root.detail-span * root.detail-thumbs.length) : -1;
+        if (root.zoom > 1.01 && di >= 0 && di < root.detail-thumbs.length && root.detail-thumbs[di].width > 0) { return root.detail-thumbs[di]; }
+        if (root.thumbs.length == 0 || c < 0) { return root.blank; }
+        return root.thumbs[max(0, min(root.thumbs.length - 1, Math.floor(c / max(1, root.duration-ms) * root.thumbs.length)))];
+    }
+    Rectangle {
+        x: 10px; y: root.strip-y; width: root.lane-w; height: root.strip-h; clip: true; border-radius: 6px; background: #0b0d0f;
+        for k in root.tile-count : Image {
+            property <int> g: root.first-tile + k;
+            x: g * root.tile-w - root.view-px;
+            width: min(root.tile-w, max(0px, root.content-w - g * root.tile-w));
+            height: root.strip-h;
+            image-fit: cover;
+            source: root.tile-source(g);
+        }
+    }
+    // shade outside the selection
+    Rectangle { x: 10px; y: root.strip-y; height: root.strip-h; width: max(0px, min(root.lane-w, root.px(root.start-ms) - 10px)); background: #000000a0; }
+    Rectangle { x: max(10px, min(10px + root.lane-w, root.px(root.end-ms))); y: root.strip-y; height: root.strip-h; width: 10px + root.lane-w - max(10px, min(10px + root.lane-w, root.px(root.end-ms))); background: #000000a0; }
+    // selection border
+    Rectangle { x: root.px(root.start-ms); y: root.strip-y; width: root.px(root.end-ms) - root.px(root.start-ms); height: root.strip-h; border-width: 2px; border-color: Theme.accent; }
+    // markers: diamond on top of the lane + a hairline through it
+    for m[i] in root.markers : Rectangle {
+        x: root.px(m.ms) - 0.5px; y: root.strip-y - 6px; width: 1px; height: root.strip-h + 6px;
+        background: (m.auto ? Theme.text-secondary : Theme.marker).with-alpha(i == root.selected-marker ? 1.0 : 0.6);
+        // Diamond drawn as a path (an 11 px rounded square turned 45 deg, 1.2x selected / 0.8x otherwise): the software
+        // renderer (Windows) ignores transform-rotation and transform-scale (Slint #6068).
+        Path {
+            property <length> half: 11px * 0.7071 * (i == root.selected-marker ? 1.2 : 0.8);
+            x: 0.5px - self.half; y: 4.5px - self.half; width: self.half * 2; height: self.half * 2;
+            viewbox-x: 0; viewbox-y: 0; viewbox-width: 2; viewbox-height: 2;
+            commands: "M 1 0 L 2 1 L 1 2 L 0 1 Z";
+            fill: m.auto ? Theme.text-secondary : Theme.marker;
+            stroke: self.fill; stroke-width: 1.2px; stroke-line-join: round;
+        }
+    }
+    // start / end thumbs
+    for h in [root.start-ms, root.end-ms] : Rectangle {
+        x: root.px(h) - 7px; y: root.strip-y - 5px; width: 14px; height: root.strip-h + 10px; border-radius: 5px; background: Theme.accent;
+        Rectangle { width: 2px; height: min(22px, parent.height * 0.4); background: Theme.on-accent; border-radius: 1px; }
+    }
+    if root.playhead-ms >= root.view-start-ms && root.playhead-ms <= root.view-start-ms + root.span-ms : Rectangle {
+        x: root.px(root.playhead-ms) - 0.5px; y: 2px; width: 1px; height: root.strip-y + root.strip-h - 2px;
+        background: Theme.text;
+        Rectangle { x: -3px; y: 0; width: 7px; height: 5px; border-radius: 2px; background: Theme.text; }
+    }
+    // Adaptive ruler: constant screen spacing across zoom levels.
+    pure function nice-step(target: float) -> float {
+        return target <= 1000 ? 1000 : target <= 2000 ? 2000 : target <= 5000 ? 5000
+            : target <= 10000 ? 10000 : target <= 15000 ? 15000 : target <= 30000 ? 30000 : target <= 60000 ? 60000 : target <= 120000 ? 120000
+            : target <= 300000 ? 300000 : target <= 600000 ? 600000 : target <= 900000 ? 900000 : target <= 1800000 ? 1800000 : 3600000;
+    }
+    property <float> tick-step: root.nice-step(root.span-ms / max(1, root.lane-w / 1px) * 90);
+    property <int> first-tick: Math.ceil(root.view-start-ms / root.tick-step);
+    property <int> tick-count: min(60, Math.floor(root.span-ms / root.tick-step) + 1);
+    for n in root.tick-count : Rectangle {
+        property <float> t: (root.first-tick + n) * root.tick-step;
+        x: root.px(t) - 0.5px; y: root.strip-y + root.strip-h; width: 1px; height: 4px;
+        visible: t <= root.duration-ms;
+        background: Theme.text-muted;
+        Text {
+            x: -self.width / 2; y: 4px; text: root.format-tick(parent.t);
+            color: Theme.text-secondary; font-size: 11px;
+            visible: root.px(parent.t) - self.width / 2 >= 2px && root.px(parent.t) + self.width / 2 <= root.width - 2px;
+        }
+    }
+
+    pure function format-tick(ms: float) -> string {
+        let total = Math.floor(ms / 1000);
+        let s = Math.mod(total, 60);
+        let m = Math.mod(Math.floor(total / 60), 60);
+        let h = Math.floor(total / 3600);
+        return (root.duration-ms >= 3600000 ? h + ":" + (m < 10 ? "0" : "") + m : "" + (h * 60 + m)) + ":" + (s < 10 ? "0" : "") + s;
+    }
+
+    TouchArea {
+        enabled: root.enabled && root.duration-ms > 0;
+        mouse-cursor: root.drag == 0 ? MouseCursor.pointer : MouseCursor.ew-resize;
+        pointer-event(e) => {
+            if (e.button != PointerEventButton.left) { return; }
+            if (e.kind == PointerEventKind.down) {
+                let x = self.mouse-x;
+                let near-start = abs(x - root.px(root.start-ms)) <= 12px;
+                let near-end = abs(x - root.px(root.end-ms)) <= 12px;
+                if (near-start && (!near-end || x <= root.px(root.start-ms))) {
+                    root.drag = 1;
+                    root.pause-for-trim();
+                    root.playhead-ms = root.start-ms;
+                    root.seek(root.start-ms);
+                } else if (near-end) {
+                    root.drag = 2;
+                    root.pause-for-trim();
+                    root.playhead-ms = root.end-ms;
+                    root.seek(root.end-ms);
+                } else {
+                    root.drag = 3;
+                    root.playhead-ms = root.ms-at(x);
+                    root.seek(root.playhead-ms);
+                }
+            } else if (e.kind == PointerEventKind.up || e.kind == PointerEventKind.cancel) {
+                if (root.drag == 1) { root.range-changed(); root.seek-exact(root.start-ms); }
+                else if (root.drag == 2) { root.range-changed(); root.seek-exact(root.end-ms); }
+                root.drag = 0;
+            }
+        }
+        scroll-event(e) => {
+            // Ctrl + wheel zooms around the pointer; wheel / horizontal scroll pans when zoomed.
+            if (e.modifiers.control) { root.zoom-by(e.delta-y > 0px ? 1.25 : 0.8, root.ms-at(self.mouse-x)); return accept; }
+            if (root.zoom > 1) { root.view-start-ms = root.clamp-start(root.view-start-ms - (e.delta-y + e.delta-x) / 120px * root.span-ms * 0.1, root.zoom); return accept; }
+            reject
+        }
+        moved => {
+            let ms = root.ms-at(self.mouse-x);
+            if (root.drag == 1) {
+                root.start-ms = max(0, min(ms, root.end-ms - root.min-span));
+                root.playhead-ms = root.start-ms;
+                root.seek(root.start-ms);
+            } else if (root.drag == 2) {
+                root.end-ms = min(root.duration-ms, max(ms, root.start-ms + root.min-span));
+                root.playhead-ms = root.end-ms;
+                root.seek(root.end-ms);
+            } else if (root.drag == 3) {
+                root.playhead-ms = ms;
+                root.seek(ms);
+            }
+        }
+    }
+    // marker hit areas on top of the drag area: click = jump to the marker
+    for m[i] in root.markers : TouchArea {
+        x: root.px(m.ms) - 7px; y: 0px; width: 14px; height: 20px;
+        mouse-cursor: MouseCursor.pointer;
+        clicked => { root.marker-clicked(i); root.playhead-ms = m.ms; root.seek(m.ms); }
+    }
+}

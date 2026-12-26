@@ -1,0 +1,10 @@
+# page: dashboard
+# N6: fixed audio groups: no "new group" input or add button; the five groups are listed.
+@H@ waitreg
+key -M alt -k z -m alt
+wait 3
+vin move 1779 40 sleep 200 click 1779 40
+wait 2
+vin move 503 387 sleep 200 click 503 387
+wait 2
+sh grim -c @SH@/N6-audio-groups.png

@@ -1,0 +1,8 @@
+component: leancrypto
+version: 1.9.1-1.1
+licence: GPL-2.0-or-later  LicenseRef-BSDvariant  LicenseRef-leancrypto
+upstream: https://leancrypto.org
+source: Arch Linux package leancrypto-1.9.1-1.1 (PKGBUILD/sources via the Arch package archive)
+notice-files: package
+libraries:
+  libleancrypto.so.1.9

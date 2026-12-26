@@ -1,0 +1,130 @@
+From a54af929476c1667886ecc9578cf04cebfbed77f Mon Sep 17 00:00:00 2001
+From: Shadowless <engine@shadowless.invalid>
+Date: Thu, 10 Dec 2026 14:47:57 -0500
+Subject: [PATCH] Bound managed microphone buffering and wait for PCM
+
+Give the record ring eight fragments of capacity without changing the requested fragment size. Wait for PulseAudio only when the ready stream runs out of data, with a one-frame deadline so the capture clock and shutdown keep progressing. Continue draining queued chunks during pause.
+---
+ src/recorder/audio_capture.c |  4 +++-
+ src/recorder/audio_input.c   | 46 ++++++++++++++++++++++++++----------
+ 2 files changed, 37 insertions(+), 13 deletions(-)
+
+diff --git a/src/recorder/audio_capture.c b/src/recorder/audio_capture.c
+index a2c364f..33de672 100644
+--- a/src/recorder/audio_capture.c
++++ b/src/recorder/audio_capture.c
+@@ -377,7 +377,9 @@ static void* audio_device_thread(void *userdata) {
+         }
+         if(managed_clock && (before.paused || after.paused || before.generation != after.generation)) {
+             gsr_microphone_capture_discard(microphone);
+-            audio_device_sleep_until_next_frame(time_before_read_seconds, frame_duration_seconds);
++            /* Keep draining queued microphone PCM while paused. */
++            if(!microphone || !got_audio_data)
++                audio_device_sleep_until_next_frame(time_before_read_seconds, frame_duration_seconds);
+             continue;
+         }
+ 
+diff --git a/src/recorder/audio_input.c b/src/recorder/audio_input.c
+index 443a825..24eb2b2 100644
+--- a/src/recorder/audio_input.c
++++ b/src/recorder/audio_input.c
+@@ -4,6 +4,7 @@
+ #include "../../include/log.h"
+ #include "../../include/json.h"
+ 
++#include <limits.h>
+ #include <string.h>
+ #include <strings.h>
+ #include <stdlib.h>
+@@ -399,6 +400,7 @@ int gsr_audio_input_tracks_validate_app_audio(const gsr_audio_input_tracks *self
+     return GSR_ERROR_OK;
+ }
+ 
++#define MIC_BUFFER_CHUNKS 8
+ #define MIC_RETRY_SECONDS 0.5
+ #define MIC_OPEN_TIMEOUT_SECONDS 1.0
+ #define MIC_DEFAULT_REFRESH_SECONDS 2.0
+@@ -582,7 +584,8 @@ static bool microphone_connect_stream(gsr_microphone_capture *mic, const char *t
+     if(!mic->stream)
+         return false;
+ 
+-    const pa_buffer_attr attrs = {.maxlength = mic->chunk_size, .fragsize = mic->chunk_size,
++    /* Keep the delivery cadence while allowing several fragments of scheduler jitter. */
++    const pa_buffer_attr attrs = {.maxlength = MIC_BUFFER_CHUNKS * mic->chunk_size, .fragsize = mic->chunk_size,
+         .tlength = (uint32_t)-1, .prebuf = (uint32_t)-1, .minreq = (uint32_t)-1};
+     return pa_stream_connect_record(mic->stream, target, &attrs,
+         PA_STREAM_INTERPOLATE_TIMING | PA_STREAM_ADJUST_LATENCY | PA_STREAM_AUTO_TIMING_UPDATE | PA_STREAM_DONT_MOVE) == 0;
+@@ -699,7 +702,10 @@ gsr_microphone_capture *gsr_microphone_capture_create(const char *source, gsr_mi
+         [GSR_AUDIO_FORMAT_F32] = PA_SAMPLE_FLOAT32LE,
+     };
+     const pa_sample_spec samples = {.format = pa_formats[format], .rate = 48000, .channels = channels};
+-    const size_t chunk_size = frame_size * pa_frame_size(&samples);
++    const size_t sample_frame_bytes = pa_frame_size(&samples);
++    if(!sample_frame_bytes || !frame_size || frame_size > (UINT32_MAX - 1) / MIC_BUFFER_CHUNKS / sample_frame_bytes)
++        goto failed;
++    const size_t chunk_size = frame_size * sample_frame_bytes;
+     gsr_microphone_capture *mic = calloc(1, sizeof(*mic) + chunk_size);
+     if(!mic)
+         goto failed;
+@@ -757,23 +763,31 @@ bool gsr_microphone_capture_read(gsr_microphone_capture *mic, const void **chunk
+             return false;
+         }
+     }
+-    if(pa_mainloop_iterate(mic->loop, 0, NULL) < 0) {
+-        microphone_lost(mic, now);
+-        microphone_close_context(mic);
+-        pa_mainloop_free(mic->loop);
+-        mic->loop = NULL;
+-        return false;
+-    }
++    if(pa_mainloop_iterate(mic->loop, 0, NULL) < 0)
++        goto failed_loop;
+     if(!microphone_prepare_stream(mic, now))
+         return false;
+     *connected = true;
+ 
++    const double deadline = now + pa_bytes_to_usec(mic->chunk_size, &mic->samples) / 1000000.0;
+     while(mic->chunk_offset < mic->chunk_size) {
+         if(mic->fragment_size == 0) {
+             if(pa_stream_peek(mic->stream, &mic->fragment, &mic->fragment_size) < 0)
+                 goto failed;
+-            if(mic->fragment_size == 0)
+-                return false;
++            if(mic->fragment_size == 0) {
++                /* Wake on PCM or a stream event, with one frame's budget for the whole read. */
++                const double remaining_us = (deadline - clock_get_monotonic_seconds()) * 1000000.0;
++                if(remaining_us <= 0.0)
++                    return false;
++                const int timeout_us = remaining_us >= INT_MAX ? INT_MAX : (int)remaining_us + 1;
++                if(pa_mainloop_prepare(mic->loop, timeout_us) < 0 || pa_mainloop_poll(mic->loop) < 0 ||
++                        pa_mainloop_dispatch(mic->loop) < 0)
++                    goto failed_loop;
++                *connected = microphone_prepare_stream(mic, clock_get_monotonic_seconds());
++                if(!*connected)
++                    return false;
++                continue;
++            }
+         }
+ 
+         size_t bytes = mic->chunk_size - mic->chunk_offset;
+@@ -807,8 +821,16 @@ bool gsr_microphone_capture_read(gsr_microphone_capture *mic, const void **chunk
+     mic->chunk_has_pcm = false;
+     return true;
+ 
++failed_loop:
++    microphone_lost(mic, clock_get_monotonic_seconds());
++    microphone_close_context(mic);
++    pa_mainloop_free(mic->loop);
++    mic->loop = NULL;
++    *connected = false;
++    return false;
++
+ failed:
+     *connected = false;
+-    microphone_lost(mic, now);
++    microphone_lost(mic, clock_get_monotonic_seconds());
+     return false;
+ }
+-- 
+2.56.1
+

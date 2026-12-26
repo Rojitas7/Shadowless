@@ -1,0 +1,65 @@
+import { LineEdit } from "std-widgets.slint";
+import { Theme } from "../../theme.slint";
+import { SettingsGroup, SubtleButton } from "../../controls.slint";
+import { Icon, Icons } from "../../icons.slint";
+import { SectionHeader, SettingRow, StackedRow, ToggleRow } from "../../settings-controls.slint";
+
+// STORAGE section (SettingsWindow.xaml 1431-1535). The folder is a launch option on Linux for now (no Core setting).
+export component StorageSection inherits VerticalLayout {
+    in property <bool> enabled: true;
+    in property <string> folder;
+    in property <string> disk-text;
+    in property <string> error;
+    in property <bool> game-folders;
+    in property <[string]> prefs;
+    callback stage(string, string);
+    callback browse-folder();
+    callback open-folder();
+    spacing: 8px;
+    SectionHeader { text: @tr("STORAGE"); }
+    SettingsGroup {
+        VerticalLayout {
+            StackedRow {
+                divider: false;
+                label: @tr("Replay folder");
+                help-body: @tr("Absolute path of the folder for new clips. Core checks it before it is used; clips already saved stay where they are.");
+                enabled: root.enabled;
+                HorizontalLayout {
+                    spacing: 8px;
+                    LineEdit {
+                        horizontal-stretch: 1;
+                        placeholder-text: root.folder != "" ? root.folder : @tr("Folder path");
+                        text: root.prefs[5];
+                        accepted(v) => { root.stage("output_root", v); }
+                        edited(v) => { root.stage("output_root", v); }
+                    }
+                    Rectangle {
+                        horizontal-stretch: 0; width: 96px; height: 34px; border-radius: 9px; background: bta.has-hover ? Theme.chip : Theme.control; border-width: 1px; border-color: Theme.border-control;
+                        accessible-role: button; accessible-label: @tr("Browse…"); accessible-action-default => { root.browse-folder(); }
+                        Icon { x: 10px; y: 9px; d: Icons.folder; size: 15px; tint: Theme.text-secondary; }
+                        Text { x: 32px; width: parent.width - 36px; height: parent.height; text: @tr("Browse…"); font-size: 12px; font-weight: 600; color: Theme.text; vertical-alignment: center; }
+                        bta := TouchArea { enabled: root.enabled; clicked => { root.browse-folder(); } }
+                    }
+                    Rectangle {
+                        horizontal-stretch: 0; width: 34px; height: 34px; border-radius: 9px; background: ota.has-hover ? Theme.chip : Theme.control; border-width: 1px; border-color: Theme.border-control;
+                        accessible-role: button; accessible-label: @tr("Open folder"); accessible-action-default => { root.open-folder(); }
+                        Icon { d: Icons.open-in-new; size: 15px; tint: Theme.text-secondary; }
+                        ota := TouchArea { clicked => { root.open-folder(); } }
+                    }
+                }
+            }
+            if root.error != "" : Text {
+                text: root.error; color: Theme.danger; font-size: 12px; wrap: word-wrap;
+                accessible-role: text; accessible-label: root.error;
+            }
+            if root.disk-text != "" : SettingRow { label: root.disk-text; }
+            ToggleRow {
+                label: @tr("Organize games into folders");
+                hint: @tr("New clips go into a folder named after the game detected in the active window when saving; otherwise they stay in the main folder. Existing clips are never moved.");
+                enabled: root.enabled;
+                checked: root.game-folders;
+                toggled(v) => { root.stage("game_folders", v ? "on" : "off"); }
+            }
+        }
+    }
+}

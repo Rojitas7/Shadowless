@@ -1,0 +1,26 @@
+# page: dashboard
+# N5: Storage: an unusable folder is rejected next to the field, stays editable and pending, the page stays, the old destination stays;
+# correcting the path and pressing Done applies it.
+@H@ waitreg
+key -M alt -k z -m alt
+wait 3
+vin move 1779 40 sleep 200 click 1779 40
+wait 2
+vin move 509 429 sleep 200 click 509 429
+wait 1
+vin move 980 275 sleep 200 click 980 275
+wait 1
+key /nonexistent/Vídeos_Shadowless
+wait 1
+vin move 1429 895 sleep 200 click 1429 895
+wait 2
+sh grim -c @SH@/N5b-rejected-with-reason.png
+vin move 980 326 sleep 200 click 980 326
+key -k End -k BackSpace -k BackSpace -k BackSpace -k BackSpace -k BackSpace -k BackSpace -k BackSpace -k BackSpace -k BackSpace -k BackSpace -k BackSpace -k BackSpace -k BackSpace -k BackSpace -k BackSpace -k BackSpace -k BackSpace -k BackSpace -k BackSpace -k BackSpace -k BackSpace -k BackSpace -k BackSpace -k BackSpace -k BackSpace -k BackSpace -k BackSpace -k BackSpace -k BackSpace -k BackSpace -k BackSpace -k BackSpace -k BackSpace -k BackSpace -k BackSpace -k BackSpace -k BackSpace -k BackSpace -k BackSpace -k BackSpace -k BackSpace -k BackSpace -k BackSpace -k BackSpace -k BackSpace -k BackSpace -k BackSpace -k BackSpace -k BackSpace -k BackSpace -k BackSpace -k BackSpace -k BackSpace -k BackSpace -k BackSpace -k BackSpace -k BackSpace -k BackSpace -k BackSpace -k BackSpace
+key @W@/clips
+wait 1
+sh grim -c @SH@/N5c-corrected.png
+vin move 1429 895 sleep 200 click 1429 895
+wait 2
+sh grim -c @SH@/N5d-after-done.png
+sh cat @W@/settings-ui > @S@/settings-after.txt

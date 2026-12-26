@@ -1,0 +1,600 @@
+// Shadowless overlay process UI: three independent surfaces (passive indicator, passive toasts, interactive menu).
+// Indicator: port of the Shadowless Linux 0.3.x Qt StatusIndicator (status_indicator.cpp).
+// Toasts: timings from the Windows OverlayNotificationWindow. Menu: fullscreen centered panel.
+
+export struct ToastData { id: int, kind: string, title: string, detail: string, out: bool }
+export struct GalleryItem { name: string, info: string }
+
+global C {
+    out property <color> bg: #141719;
+    out property <color> tx: #e7ecea;
+    out property <color> tx2: #8b969d;
+    out property <color> tx3: #5d6870;
+    out property <color> accent: #b69af7;
+    out property <color> accent2: #c8b2fa;
+    out property <color> on-accent: #160f2b;
+    out property <color> warn: #e0b363;
+    out property <color> err: #e08263;
+    out property <color> rec: #ff6666;
+}
+
+// ---------------------------------------------------------------- indicator (30 x 30)
+// Port of the Windows WPF 0.3.1 ReplayStatusIndicatorWindow (tag v0.3.1, commit 4497192), owner-selected default:
+//   disc 22 (fill #11171A, 1 px #344047) | track ring 18 (1.5 px #4A506067) | state ring r 7.95, 2.1 px, dash 7 3 (x stroke), round caps
+//   centre dot 4 | fade-in 140 ms cubic-out | ring turn 2200 ms | saving ring dash 2 2.4, 1050 ms, ring opacity 0.38..1 / 420 ms
+//   saved glyph pops 0.78 -> 1 in 230 ms back-out.
+// Extension (docs/design/INDICATOR_STATES.md): OUTER RING = Instant Replay, CENTRE = Recording.
+//   replay only      : turning accent ring + accent dot (original look)
+//   recording only   : static track ring + red dot
+//   replay+recording : turning accent ring + red dot
+//   recording paused : centre becomes amber pause bars (ring keeps showing replay)
+//   feedback (saved / error / marker): saved = only a check, error = only an X (no ring at all), marker = diamond pop in the centre.
+export component IndicatorView inherits Window {
+    in property <bool> replay: true;
+    in property <bool> recording: false;
+    in property <bool> paused: false;
+    in property <bool> mic-muted: false;
+    // "" | saving | saved | error | marker | unknown
+    in property <string> feedback: "";
+    in property <color> accent: C.accent;
+    width: 30px;
+    height: 30px;
+    background: transparent;
+    property <bool> glyph-only: root.feedback == "saved" || root.feedback == "error";
+    property <bool> ring: !root.glyph-only && root.feedback != "unknown" && (root.replay || root.feedback == "saving");
+    property <bool> saving: root.feedback == "saving";
+    property <duration> period: root.saving ? 1050ms : 2200ms;
+    property <color> ring-ink: root.saving ? #f2c242 : root.accent;
+    property <color> dot-ink: root.recording ? C.rec : root.ring-ink;
+    property <bool> show-dot: !root.glyph-only && root.feedback != "unknown" && root.feedback != "marker" && !(root.recording && root.paused) && (root.replay || root.recording || root.saving);
+    property <bool> shown: false;
+    property <float> pop: (root.feedback == "saved" || root.feedback == "marker") ? 1 : 0;
+    animate pop { duration: 230ms; easing: ease-out-back; }
+    // pop is read in every state: a binding first evaluated in the saved state would start at its end value and never animate.
+    property <float> sc: (root.feedback == "saved" || root.feedback == "marker") ? 0.78 + 0.22 * root.pop : 1 + 0 * root.pop;
+    property <float> pulse: 0.69 + 0.31 * cos(animation-tick() / 840ms * 360deg);
+    property <angle> turn: mod(animation-tick() / root.period * 360deg, 360deg);
+    // Point on the ring (centre 15,15, r 7.95) at angle a, turned by the current spin.
+    pure function rx(a: angle) -> float { return 15 + 7.95 * cos(a + root.turn); }
+    pure function ry(a: angle) -> float { return 15 + 7.95 * sin(a + root.turn); }
+    // Saved/marker pop (0.78 -> 1, 230 ms, legacy PulseAnimation). Applied to the geometry around the centre because
+    // Slint's software renderer ignores transform-scale like transform-rotation (#6068).
+    pure function at(p: length) -> length { return 15px + (p - 15px) * root.sc; }
+    property <float> vb-origin: 15 - 15 / root.sc;
+    Timer { interval: 16ms; running: !root.shown; triggered => { root.shown = true; } }
+
+    Rectangle {
+        width: 30px;
+        height: 30px;
+        opacity: root.shown ? 1 : 0;
+        animate opacity { duration: 140ms; easing: cubic-bezier(0.215, 0.61, 0.355, 1); }
+        Rectangle { x: root.at(4px); y: root.at(4px); width: 22px * root.sc; height: 22px * root.sc; border-radius: 11px * root.sc; background: #11171a; border-width: 1px; border-color: #344047; }
+        if !root.glyph-only : Rectangle { x: root.at(6px); y: root.at(6px); width: 18px * root.sc; height: 18px * root.sc; border-radius: 9px * root.sc; border-width: 1.5px; border-color: #5060674a; }
+
+        // Instant Replay ring: three dashes (7 3 x 2.1 px) on r = 7.95, turning clockwise.
+        // The software renderer ignores transform-rotation (Slint #6068), so the turn is applied to the arc end points.
+        if root.ring && !root.saving : Path {
+            width: 30px; height: 30px; viewbox-x: root.vb-origin; viewbox-y: root.vb-origin; viewbox-width: 30 / root.sc; viewbox-height: 30 / root.sc;
+            stroke: root.ring-ink; stroke-width: 2.1px; stroke-line-cap: round; fill: transparent;
+            MoveTo { x: root.rx(0deg); y: root.ry(0deg); }
+            ArcTo { x: root.rx(105.9deg); y: root.ry(105.9deg); radius-x: 7.95; radius-y: 7.95; sweep: true; }
+            MoveTo { x: root.rx(151.4deg); y: root.ry(151.4deg); }
+            ArcTo { x: root.rx(257.3deg); y: root.ry(257.3deg); radius-x: 7.95; radius-y: 7.95; sweep: true; }
+            MoveTo { x: root.rx(302.7deg); y: root.ry(302.7deg); }
+            ArcTo { x: root.rx(360deg); y: root.ry(360deg); radius-x: 7.95; radius-y: 7.95; sweep: true; }
+        }
+        // saving: dash 2 2.4 (short dashes), faster, ring opacity 0.38..1 every 420 ms
+        if root.ring && root.saving : Path {
+            width: 30px; height: 30px; viewbox-x: root.vb-origin; viewbox-y: root.vb-origin; viewbox-width: 30 / root.sc; viewbox-height: 30 / root.sc;
+            stroke: root.ring-ink.with-alpha(root.pulse); stroke-width: 2.1px; stroke-line-cap: round; fill: transparent;
+            MoveTo { x: root.rx(0deg); y: root.ry(0deg); }
+            ArcTo { x: root.rx(30.3deg); y: root.ry(30.3deg); radius-x: 7.95; radius-y: 7.95; sweep: true; }
+            MoveTo { x: root.rx(66.6deg); y: root.ry(66.6deg); }
+            ArcTo { x: root.rx(96.9deg); y: root.ry(96.9deg); radius-x: 7.95; radius-y: 7.95; sweep: true; }
+            MoveTo { x: root.rx(133.2deg); y: root.ry(133.2deg); }
+            ArcTo { x: root.rx(163.5deg); y: root.ry(163.5deg); radius-x: 7.95; radius-y: 7.95; sweep: true; }
+            MoveTo { x: root.rx(199.8deg); y: root.ry(199.8deg); }
+            ArcTo { x: root.rx(230deg); y: root.ry(230deg); radius-x: 7.95; radius-y: 7.95; sweep: true; }
+            MoveTo { x: root.rx(266.4deg); y: root.ry(266.4deg); }
+            ArcTo { x: root.rx(296.6deg); y: root.ry(296.6deg); radius-x: 7.95; radius-y: 7.95; sweep: true; }
+            MoveTo { x: root.rx(333deg); y: root.ry(333deg); }
+            ArcTo { x: root.rx(360deg); y: root.ry(360deg); radius-x: 7.95; radius-y: 7.95; sweep: true; }
+        }
+        if root.show-dot : Rectangle { x: 13px; y: 13px; width: 4px; height: 4px; border-radius: 2px; background: root.dot-ink; }
+        // recording paused: amber bars in the centre (ring keeps meaning "replay")
+        if root.recording && root.paused && !root.glyph-only && root.feedback != "marker" : Rectangle { x: 12.4px; y: 12px; width: 2px; height: 6px; border-radius: 1px; background: #f2c242; }
+        if root.recording && root.paused && !root.glyph-only && root.feedback != "marker" : Rectangle { x: 15.6px; y: 12px; width: 2px; height: 6px; border-radius: 1px; background: #f2c242; }
+        if root.feedback == "unknown" : Rectangle { x: 14px; y: 10px; width: 2px; height: 6px; border-radius: 1px; background: #f2c242; }
+        if root.feedback == "unknown" : Rectangle { x: 14px; y: 18px; width: 2px; height: 2px; border-radius: 1px; background: #f2c242; }
+        // marker: diamond in the centre, tinted with the user's accent color
+        if root.feedback == "marker" : Path {
+            width: 30px; height: 30px; viewbox-x: root.vb-origin; viewbox-y: root.vb-origin; viewbox-width: 30 / root.sc; viewbox-height: 30 / root.sc;
+            commands: "M 15 10.6 L 19.4 15 L 15 19.4 L 10.6 15 Z";
+            fill: root.accent; stroke: root.accent; stroke-width: 1px; stroke-line-join: round;
+        }
+        // mic muted badge: high-contrast amber dot on the bottom-right rim (distinct from red recording dot and accent ring)
+        if root.mic-muted && !root.glyph-only : Rectangle {
+            x: 20px; y: 20px; width: 8px; height: 8px; border-radius: 4px;
+            background: #f59e0b; border-width: 1.5px; border-color: #11171a;
+        }
+        // saved: only the check, no ring
+        if root.feedback == "saved" : Path {
+            width: 30px; height: 30px; viewbox-x: root.vb-origin; viewbox-y: root.vb-origin; viewbox-width: 30 / root.sc; viewbox-height: 30 / root.sc;
+            commands: "M 9.2 14.8 L 12.7 18.1 L 20.8 10.4";
+            stroke: root.accent; stroke-width: 2.1px; stroke-line-cap: round; stroke-line-join: round; fill: transparent;
+        }
+        // error: only the X, no ring
+        if root.feedback == "error" : Path {
+            width: 30px; height: 30px; viewbox-x: root.vb-origin; viewbox-y: root.vb-origin; viewbox-width: 30 / root.sc; viewbox-height: 30 / root.sc;
+            commands: "M 11 11 L 19 19 M 19 11 L 11 19";
+            stroke: #ff5f63; stroke-width: 2px; stroke-line-cap: round; fill: transparent;
+        }
+    }
+}
+
+// ---------------------------------------------------------------- glyphs (24 x 24 line icons)
+component Glyph inherits Rectangle {
+    in property <string> kind;
+    in property <color> tint: C.accent;
+    // Size through geometry, not transform-scale (ignored by the software renderer, Slint #6068).
+    in property <float> scale: 1;
+    width: 24px * scale;
+    height: 24px * scale;
+    property <string> d: kind == "saved" ? "M 5 12 L 9.5 16.5 L 19 7"
+        : kind == "export" ? "M 12 4 L 12 15 M 7 11 L 12 16 L 17 11 M 5 20 L 19 20"
+        : kind == "replay-on" ? "M 4 12 A 8 8 0 1 0 7 5.8 M 4 4 L 4 9 L 9 9"
+        : kind == "replay-off" ? "M 4 12 A 8 8 0 1 0 7 5.8 M 4 4 L 4 9 L 9 9 M 4 4 L 20 20"
+        : kind == "pause" ? "M 9 6 L 9 18 M 15 6 L 15 18"
+        : kind == "resume" ? "M 8 5 L 19 12 L 8 19 Z"
+        : kind == "device" ? "M 4 14 L 4 12 A 8 8 0 0 1 20 12 L 20 14 M 4 4 L 20 20"
+        : kind == "error" ? "M 12 6 L 12 13 M 12 17.5 L 12 17.6" : "";
+    if d != "" : Path { width: root.width; height: root.height; viewbox-width: 24; viewbox-height: 24; commands: root.d; stroke: root.tint; stroke-width: 2px * root.scale; stroke-line-cap: round; stroke-line-join: round; fill: kind == "resume" ? root.tint : transparent; }
+    if kind == "rec-on" : Rectangle { x: 6px * root.scale; y: self.x; width: 12px * root.scale; height: self.width; border-radius: self.width / 2; background: root.tint; }
+    if kind == "rec-off" : Rectangle { x: 7px * root.scale; y: self.x; width: 10px * root.scale; height: self.width; border-radius: 2px * root.scale; background: root.tint; }
+}
+
+// ---------------------------------------------------------------- toasts
+component ToastCard inherits Rectangle {
+    in property <ToastData> data;
+    in property <string> style: "tile";   // tile (B, default) | ring (A) | rail (C) | glass (D)
+    in property <bool> large: false;
+    in property <bool> from-left: false;
+    in property <duration> life: 3200ms;
+    property <bool> entered: false;
+    property <color> tone: data.kind == "error" ? C.err : (data.kind == "pause" || data.kind == "device" || data.kind == "replay-off") ? C.warn : data.kind == "rec-on" ? C.rec : C.accent;
+    width: large ? 400px : 320px;
+    height: large ? 88px : 56px;
+    property <float> side: from-left ? -1 : 1;
+    card := Rectangle {
+    width: parent.width;
+    height: parent.height;
+    border-radius: large ? 16px : 14px;
+    background: style == "glass" ? #0e1113c7 : #161b1ef2;
+    border-width: 1px;
+    border-color: #283136;
+    clip: true;
+    // enter: 26 px slide in 230 ms cubic-out + 170 ms fade; leave: 18 px in 180 ms cubic-in + 160 ms fade
+    opacity: data.out ? 0 : (entered ? 1 : 0);
+    animate opacity { duration: data.out ? 160ms : 170ms; easing: ease-out; }
+    x: data.out ? 18px * side : (entered ? 0px : 26px * side);
+    animate x { duration: data.out ? 180ms : 230ms; easing: data.out ? cubic-bezier(0.55, 0.055, 0.675, 0.19) : cubic-bezier(0.215, 0.61, 0.355, 1); }
+    Timer { interval: 16ms; running: !root.entered; triggered => { root.entered = true; } }
+
+    if style == "rail" : Rectangle { x: 0px; y: 0px; width: 3px; height: parent.height; background: root.tone; }
+    Rectangle {
+        x: large ? 16px : 11px;
+        y: (parent.height - self.height) / 2;
+        width: large ? 50px : 36px;
+        height: self.width;
+        border-radius: style == "ring" ? self.width / 2 : 11px;
+        background: (style == "tile" || style == "glass") ? root.tone.with-alpha(0.16) : transparent;
+        border-width: style == "ring" ? 2px : 0px;
+        border-color: root.tone;
+        Glyph { x: (parent.width - self.width) / 2; y: (parent.height - self.height) / 2; kind: data.kind; tint: root.tone; scale: large ? 1.35 : 1; }
+    }
+    Text {
+        x: large ? 82px : 56px;
+        y: large ? 22px : (data.detail == "" ? (parent.height - self.height) / 2 : 10px);
+        width: parent.width - self.x - 14px;
+        text: data.title;
+        color: #f1f5f4;
+        font-size: large ? 15px : 13px;
+        font-weight: 700;
+        overflow: elide;
+    }
+    if data.detail != "" : Text {
+        x: large ? 82px : 56px;
+        y: large ? 46px : 30px;
+        width: parent.width - self.x - 14px;
+        text: data.detail;
+        color: #8f9ba2;
+        font-size: large ? 12.5px : 11.5px;
+        overflow: elide;
+    }
+    // life bar: 2 px, shrinks linearly over the notification lifetime
+    Rectangle { x: 0px; y: parent.height - 2px; width: parent.width; height: 2px; background: #28313622;
+        Rectangle { x: 0px; width: root.entered ? 0px : parent.width; height: parent.height; background: root.tone;
+            animate width { duration: root.life; easing: linear; } } }
+    }
+}
+
+export component ToastView inherits Window {
+    in property <[ToastData]> toasts;
+    in property <string> style: "tile";
+    in property <bool> large: false;
+    in property <bool> from-bottom: false;
+    in property <bool> from-left: false;
+    in property <duration> life: 3200ms;
+    background: transparent;
+    VerticalLayout {
+        padding: 10px;
+        spacing: 10px;
+        alignment: root.from-bottom ? end : start;
+        for t in root.toasts : HorizontalLayout {
+            alignment: root.from-left ? start : end;
+            ToastCard { data: t; style: root.style; large: root.large; from-left: root.from-left; life: root.life; }
+        }
+    }
+}
+
+// ---------------------------------------------------------------- interactive menu (fullscreen, only exists while open)
+component LineIcon inherits Rectangle {
+    in property <string> kind;
+    in property <color> tint: C.tx2;
+    in property <length> size: 92px;
+    width: size;
+    height: size;
+    property <string> d64: kind == "replay" ? "M 10 32 A 22 22 0 1 0 18 15 M 10 10 L 10 24 L 24 24 M 26 22 L 42 32 L 26 42 Z"
+        : kind == "record" ? "M 32 10 A 22 22 0 1 1 31.9 10"
+        : kind == "gallery" ? "M 14 12 L 50 12 A 6 6 0 0 1 56 18 L 56 46 A 6 6 0 0 1 50 52 L 14 52 A 6 6 0 0 1 8 46 L 8 18 A 6 6 0 0 1 14 12 Z M 8 44 L 22 31 L 34 42 L 42 35 L 56 47 M 28 26 A 5 5 0 1 1 27.9 26"
+        : kind == "layers" ? "M 32 8 L 56 21 L 32 34 L 8 21 Z M 8 32 L 32 45 L 56 32 M 8 43 L 32 56 L 56 43"
+        : kind == "save" ? "M 14 8 L 44 8 L 54 18 L 54 56 L 14 56 Z M 22 8 L 22 22 L 42 22 L 42 8 M 22 56 L 22 38 L 46 38 L 46 56" : "";
+    property <string> d24: kind == "audio" ? "M 4 9 L 4 15 L 8 15 L 13 19 L 13 5 L 8 9 Z M 16 9 A 4 4 0 0 1 16 15 M 18.5 6.5 A 8 8 0 0 1 18.5 17.5"
+        : kind == "mic" ? "M 12 3 A 3 3 0 0 1 15 6 L 15 11 A 3 3 0 0 1 9 11 L 9 6 A 3 3 0 0 1 12 3 Z M 6 11 A 6 6 0 0 0 18 11 M 12 17 L 12 21"
+        : kind == "folder" ? "M 3 6 L 9 6 L 11 8 L 21 8 L 21 19 L 3 19 Z"
+        : kind == "settings" ? "M 12 9 A 3 3 0 1 1 11.9 9 M 12 2 L 12 5 M 12 19 L 12 22 M 2 12 L 5 12 M 19 12 L 22 12 M 5 5 L 7 7 M 17 17 L 19 19 M 19 5 L 17 7 M 7 17 L 5 19" : "";
+    if d64 != "" : Path { width: root.size; height: root.size; viewbox-width: 64; viewbox-height: 64; commands: root.d64; stroke: root.tint; stroke-width: root.size > 40px ? 1.6px : 2px; stroke-line-cap: round; stroke-line-join: round; fill: transparent; }
+    if d24 != "" : Path { width: root.size; height: root.size; viewbox-width: 24; viewbox-height: 24; commands: root.d24; stroke: root.tint; stroke-width: 1.7px; stroke-line-cap: round; stroke-line-join: round; fill: transparent; }
+    if kind == "record" : Rectangle { x: root.size * 0.343; y: root.size * 0.343; width: root.size * 0.314; height: self.width; border-radius: self.width / 2; background: root.tint; }
+}
+
+component BigEntry inherits Rectangle {
+    in property <string> icon;
+    in property <string> title;
+    in property <string> subtitle;
+    in property <bool> focused;
+    in property <bool> live;
+    in property <color> live-color: C.accent;
+    callback activated();
+    callback hovered();
+    background: (focused || ta.has-hover) ? #ffffff0a : transparent;
+    border-radius: 18px;
+    animate background { duration: 140ms; }
+    VerticalLayout {
+        alignment: center;
+        spacing: 18px;
+        // 1.05 hover grow through the icon geometry (transform-scale is ignored by the software renderer); the slot
+        // keeps the resting size so the layout does not move.
+        HorizontalLayout { alignment: center; Rectangle { width: 92px; height: 92px;
+            LineIcon { kind: root.icon; tint: (root.focused || ta.has-hover) ? C.accent : C.tx2;
+                size: (root.focused || ta.has-hover) ? 96.6px : 92px; x: (parent.width - self.width) / 2; y: (parent.height - self.height) / 2;
+                animate size { duration: 200ms; easing: cubic-bezier(0.215, 0.61, 0.355, 1); } } } }
+        Text { text: root.title; color: C.tx; font-size: 19px; font-weight: 600; horizontal-alignment: center; }
+        HorizontalLayout {
+            alignment: center; spacing: 7px;
+            if root.live : Rectangle { width: 9px; height: 9px; border-radius: 4.5px; background: root.live-color; y: 4px; }
+            Text { text: root.subtitle; color: root.live ? root.live-color : C.tx3; font-size: 13px; }
+        }
+    }
+    Rectangle { x: parent.width * 0.3; width: parent.width * 0.4; y: parent.height - 16px; height: 2px; border-radius: 1px; background: C.accent; opacity: (root.focused || ta.has-hover) ? 1 : 0; animate opacity { duration: 140ms; } }
+    ta := TouchArea { clicked => { root.activated(); } moved => { root.hovered(); } }
+}
+
+component SmallButton inherits Rectangle {
+    in property <string> icon;
+    in property <string> label;
+    in property <bool> focused;
+    callback activated();
+    callback hovered();
+    width: 150px;
+    background: (focused || ta.has-hover) ? #ffffff0d : transparent;
+    border-radius: 12px;
+    animate background { duration: 120ms; }
+    HorizontalLayout {
+        alignment: center; spacing: 10px;
+        LineIcon { kind: root.icon; size: 22px; tint: (root.focused || ta.has-hover) ? C.tx : C.tx2; y: (parent.height - self.height) / 2; }
+        Text { text: root.label; color: (root.focused || ta.has-hover) ? C.tx : C.tx2; font-size: 14px; vertical-alignment: center; }
+    }
+    ta := TouchArea { clicked => { root.activated(); } moved => { root.hovered(); } }
+}
+
+component Choice inherits Rectangle {
+    in property <string> label;
+    in property <bool> on;
+    in property <bool> focused;
+    callback activated();
+    callback hovered();
+    height: 32px;
+    width: t.preferred-width + 26px;
+    border-radius: 9px;
+    background: on ? #b69af726 : (focused || ta.has-hover) ? #ffffff14 : #ffffff0a;
+    border-width: focused ? 1px : 0px;
+    border-color: C.accent2;
+    animate background { duration: 120ms; }
+    t := Text { text: root.label; color: on ? C.accent2 : C.tx2; font-size: 13px; x: 13px; y: (parent.height - self.height) / 2; }
+    ta := TouchArea { clicked => { root.activated(); } moved => { root.hovered(); } }
+}
+
+component Switch inherits Rectangle {
+    in property <bool> on;
+    in property <bool> focused;
+    callback activated();
+    callback hovered();
+    width: 42px;
+    height: 24px;
+    border-radius: 12px;
+    background: on ? C.accent : #2a3136;
+    border-width: focused ? 2px : 0px;
+    border-color: C.accent2;
+    animate background { duration: 150ms; }
+    Rectangle { x: root.on ? 22px : 4px; y: 4px; width: 16px; height: 16px; border-radius: 8px; background: #eef4f1; animate x { duration: 150ms; easing: cubic-bezier(0.215, 0.61, 0.355, 1); } }
+    ta := TouchArea { clicked => { root.activated(); } moved => { root.hovered(); } }
+}
+
+component PanelButton inherits Rectangle {
+    in property <string> label;
+    in property <string> sub;
+    in property <string> icon;
+    in property <bool> primary: false;
+    in property <bool> enabled: true;
+    in property <color> fill: C.accent;
+    in property <bool> focused;
+    callback activated();
+    callback hovered();
+    border-radius: 20px;
+    opacity: enabled ? 1 : 0.45;
+    background: primary ? (focused || ta.has-hover ? fill.brighter(0.12) : fill) : (focused || ta.has-hover ? #ffffff1a : #ffffff0d);
+    animate background { duration: 120ms; }
+    border-width: (focused && !primary) ? 2px : 0px;
+    border-color: C.accent2;
+    VerticalLayout {
+        alignment: center; spacing: 8px; padding: 14px;
+        if root.icon != "" : HorizontalLayout { alignment: center; LineIcon { kind: root.icon; size: 56px; tint: root.primary ? C.on-accent : C.tx; } }
+        Text { text: root.label; color: root.primary ? C.on-accent : C.tx; font-size: 18px; font-weight: 700; horizontal-alignment: center; }
+        if root.sub != "" : Text { text: root.sub; color: root.primary ? #160f2bbf : C.tx2; font-size: 13px; horizontal-alignment: center; }
+    }
+    ta := TouchArea { enabled: root.enabled; clicked => { root.activated(); } moved => { root.hovered(); } }
+}
+
+export component MenuView inherits Window {
+    in property <bool> replay;
+    in property <bool> recording;
+    in property <bool> paused;
+    in property <int> buffer: 30;
+    in property <bool> sound: true;
+    in property <bool> indicator: true;
+    in property <[GalleryItem]> gallery;
+    in property <int> gallery-total;
+    in-out property <string> view: "main";
+    in-out property <int> fi: 0;
+    callback action(string);
+    callback closed();
+    background: transparent;
+    property <bool> entered: false;
+    // design size 1100-1240 x 600; on a smaller logical screen the host shrinks the whole menu through the window
+    // scale factor (`menu_fit` in main.rs), so the panel always fits here.
+    property <length> pw: min(1240px, max(1100px, root.width * 0.68));
+    Timer { interval: 16ms; running: !root.entered; triggered => { root.entered = true; } }
+
+    function count() -> int {
+        if (root.view == "main") { return 8; }
+        if (root.view == "replay") { return 12; }
+        if (root.view == "rec") { return 2; }
+        return 1;
+    }
+    function go(v: string) { root.view = v; root.fi = 0; }
+    function back() { if (root.view == "main") { root.closed(); } else { root.go("main"); } }
+    function activate() {
+        if (root.view == "main") {
+            if (root.fi == 0) { root.go("replay"); } else if (root.fi == 1) { root.go("rec"); } else if (root.fi == 2) { root.go("gallery"); root.action("gallery-request"); }
+            else if (root.fi == 3) { root.go("overlays"); } else if (root.fi == 4) { root.go("audio"); } else if (root.fi == 5) { root.go("mic"); }
+            else if (root.fi == 6) { root.action("open-folder"); } else { root.go("settings"); }
+        } else if (root.view == "replay") {
+            if (root.fi == 0) { root.action("save-30"); } else if (root.fi == 1) { root.action("replay-toggle"); }
+            else if (root.fi == 2) { root.action("buffer-15"); } else if (root.fi == 3) { root.action("buffer-30"); } else if (root.fi == 4) { root.action("buffer-60"); }
+            else if (root.fi == 5) { root.action("buffer-120"); } else if (root.fi == 6) { root.action("buffer-300"); } else if (root.fi == 7) { root.action("buffer-600"); }
+            else if (root.fi == 8) { root.action("buffer-900"); } else if (root.fi == 9) { root.action("sound-toggle"); } else if (root.fi == 10) { root.action("indicator-toggle"); }
+            else { root.go("gallery"); root.action("gallery-request"); }
+        } else if (root.view == "rec") {
+            if (root.fi == 0) { root.action("record-toggle"); } else { root.action("pause-toggle"); }
+        } else if (root.view == "gallery") { root.action("open-gallery"); }
+        else { root.action("open-settings"); }
+    }
+
+    Rectangle { background: #0608099e; opacity: root.entered ? 1 : 0; animate opacity { duration: 180ms; easing: cubic-bezier(0.215, 0.61, 0.355, 1); } TouchArea { clicked => { root.closed(); } } }
+
+    FocusScope {
+        key-pressed(e) => {
+            if (e.text == Key.Escape) { root.back(); return accept; }
+            if (e.text == Key.Return || e.text == " ") { root.activate(); return accept; }
+            if (root.view == "main") {
+                if (e.text == Key.LeftArrow) { root.fi = max(0, root.fi - 1); }
+                else if (e.text == Key.RightArrow) { root.fi = min(7, root.fi + 1); }
+                else if (e.text == Key.UpArrow || e.text == Key.DownArrow) { root.fi = root.fi < 4 ? min(7, root.fi + 4) : root.fi - 4; }
+                else { return reject; }
+                return accept;
+            }
+            if (e.text == Key.LeftArrow || e.text == Key.UpArrow) { root.fi = max(0, root.fi - 1); return accept; }
+            if (e.text == Key.RightArrow || e.text == Key.DownArrow || e.text == Key.Tab) { root.fi = min(root.count() - 1, root.fi + 1); return accept; }
+            reject
+        }
+        init => { self.focus(); }
+
+        Rectangle {
+            width: root.pw;
+            height: 600px;
+            x: (root.width - self.width) / 2;
+            y: (root.height - self.height) / 2 + (root.entered ? 0px : 10px);
+            background: C.bg;
+            border-radius: 22px;
+            clip: true;
+            opacity: root.entered ? 1 : 0;
+            animate opacity { duration: 180ms; easing: cubic-bezier(0.215, 0.61, 0.355, 1); }
+            animate y { duration: 220ms; easing: cubic-bezier(0.215, 0.61, 0.355, 1); }
+            TouchArea { }
+
+            Rectangle {
+                x: 32px; y: 22px; height: 36px; width: parent.width - 64px;
+                HorizontalLayout {
+                    spacing: 12px;
+                    Rectangle { width: 22px; height: 22px; y: 7px; border-radius: 11px; border-width: 2.6px; border-color: C.accent; background: transparent;
+                        Rectangle { x: 8px; y: 8px; width: 6px; height: 6px; border-radius: 3px; background: C.accent; }
+                    }
+                    Text { text: "Shadowless"; color: C.tx; font-size: 18px; font-weight: 800; vertical-alignment: center; }
+                    if root.view != "main" : Text { text: "›"; color: C.tx3; font-size: 18px; vertical-alignment: center; }
+                    if root.view != "main" : Text { text: root.view == "replay" ? "Instant Replay" : root.view == "rec" ? "Recording" : root.view == "gallery" ? "Gallery" : root.view == "overlays" ? "Capture Overlays" : root.view == "audio" ? "Audio" : root.view == "mic" ? "Microphone" : "Settings"; color: C.tx; font-size: 18px; font-weight: 700; vertical-alignment: center; }
+                    Rectangle { horizontal-stretch: 1; }
+                    Text { text: root.recording ? (root.paused ? "Recording paused" : "Recording") : root.replay ? "Replay active" : "Capture off"; color: C.tx2; font-size: 13px; vertical-alignment: center; }
+                    Rectangle { width: 10px; height: 10px; y: 13px; border-radius: 5px; background: root.recording ? (root.paused ? #f2c242 : C.rec) : root.replay ? C.accent : #4a545b; }
+                }
+            }
+
+            // main
+            Rectangle {
+                y: root.view == "main" ? 0px : 8px; animate y { duration: 220ms; easing: cubic-bezier(0.215, 0.61, 0.355, 1); }
+                opacity: root.view == "main" ? 1 : 0; animate opacity { duration: 180ms; }
+                visible: self.opacity > 0.01;
+                VerticalLayout {
+                    padding-left: 32px; padding-right: 32px; padding-top: 86px; padding-bottom: 46px; spacing: 20px;
+                    HorizontalLayout {
+                        vertical-stretch: 1;
+                        BigEntry { icon: "replay"; title: "Instant Replay"; subtitle: root.replay ? "On · " + root.buffer + " s" : "Off"; live: root.replay; focused: root.view == "main" && root.fi == 0; activated => { root.fi = 0; root.activate(); } hovered => { root.fi = 0; } }
+                        BigEntry { icon: "record"; title: "Recording"; subtitle: root.recording ? (root.paused ? "Paused" : "Recording") : "Stopped"; live: root.recording; live-color: root.paused ? #f2c242 : C.rec; focused: root.view == "main" && root.fi == 1; activated => { root.fi = 1; root.activate(); } hovered => { root.fi = 1; } }
+                        BigEntry { icon: "gallery"; title: "Gallery"; subtitle: "Recent clips"; focused: root.view == "main" && root.fi == 2; activated => { root.fi = 2; root.activate(); } hovered => { root.fi = 2; } }
+                        BigEntry { icon: "layers"; title: "Capture Overlays"; subtitle: "Layers in the video"; focused: root.view == "main" && root.fi == 3; activated => { root.fi = 3; root.activate(); } hovered => { root.fi = 3; } }
+                    }
+                    Rectangle { height: 1px; background: #ffffff10; }
+                    HorizontalLayout {
+                        height: 44px; alignment: center; spacing: 6px;
+                        SmallButton { icon: "audio"; label: "Audio"; focused: root.view == "main" && root.fi == 4; activated => { root.fi = 4; root.activate(); } hovered => { root.fi = 4; } }
+                        SmallButton { icon: "mic"; label: "Microphone"; focused: root.view == "main" && root.fi == 5; activated => { root.fi = 5; root.activate(); } hovered => { root.fi = 5; } }
+                        SmallButton { icon: "folder"; label: "Folder"; focused: root.view == "main" && root.fi == 6; activated => { root.fi = 6; root.activate(); } hovered => { root.fi = 6; } }
+                        SmallButton { icon: "settings"; label: "Settings"; focused: root.view == "main" && root.fi == 7; activated => { root.fi = 7; root.activate(); } hovered => { root.fi = 7; } }
+                    }
+                }
+            }
+
+            // Instant Replay
+            Rectangle {
+                y: root.view == "replay" ? 0px : 8px; animate y { duration: 220ms; easing: cubic-bezier(0.215, 0.61, 0.355, 1); }
+                opacity: root.view == "replay" ? 1 : 0; animate opacity { duration: 180ms; }
+                visible: self.opacity > 0.01;
+                HorizontalLayout {
+                    padding-left: 32px; padding-right: 32px; padding-top: 90px; padding-bottom: 50px; spacing: 40px;
+                    VerticalLayout {
+                        width: 330px; spacing: 12px;
+                        PanelButton { primary: true; icon: "save"; label: "Save clip"; sub: "Last " + root.buffer + " s"; enabled: root.replay; focused: root.view == "replay" && root.fi == 0; vertical-stretch: 1; activated => { root.fi = 0; root.activate(); } hovered => { root.fi = 0; } }
+                        PanelButton { label: root.replay ? "Turn off" : "Turn on"; focused: root.view == "replay" && root.fi == 1; height: 58px; activated => { root.fi = 1; root.activate(); } hovered => { root.fi = 1; } }
+                    }
+                    VerticalLayout {
+                        spacing: 16px; alignment: start;
+                        Text { text: "Buffer length"; color: C.tx2; font-size: 13px; }
+                        HorizontalLayout {
+                            spacing: 6px; alignment: start;
+                            Choice { label: "15 s"; on: root.buffer == 15; focused: root.view == "replay" && root.fi == 2; activated => { root.fi = 2; root.activate(); } hovered => { root.fi = 2; } }
+                            Choice { label: "30 s"; on: root.buffer == 30; focused: root.view == "replay" && root.fi == 3; activated => { root.fi = 3; root.activate(); } hovered => { root.fi = 3; } }
+                            Choice { label: "1 min"; on: root.buffer == 60; focused: root.view == "replay" && root.fi == 4; activated => { root.fi = 4; root.activate(); } hovered => { root.fi = 4; } }
+                            Choice { label: "2 min"; on: root.buffer == 120; focused: root.view == "replay" && root.fi == 5; activated => { root.fi = 5; root.activate(); } hovered => { root.fi = 5; } }
+                            Choice { label: "5 min"; on: root.buffer == 300; focused: root.view == "replay" && root.fi == 6; activated => { root.fi = 6; root.activate(); } hovered => { root.fi = 6; } }
+                            Choice { label: "10 min"; on: root.buffer == 600; focused: root.view == "replay" && root.fi == 7; activated => { root.fi = 7; root.activate(); } hovered => { root.fi = 7; } }
+                            Choice { label: "15 min"; on: root.buffer == 900; focused: root.view == "replay" && root.fi == 8; activated => { root.fi = 8; root.activate(); } hovered => { root.fi = 8; } }
+                        }
+                        Text { text: "A new length applies the next time the replay starts."; color: C.tx3; font-size: 12px; }
+                        HorizontalLayout { spacing: 14px; Switch { on: root.sound; focused: root.view == "replay" && root.fi == 9; activated => { root.fi = 9; root.activate(); } hovered => { root.fi = 9; } } Text { text: "Play a sound when a clip is saved"; color: C.tx; font-size: 14px; vertical-alignment: center; } }
+                        HorizontalLayout { spacing: 14px; Switch { on: root.indicator; focused: root.view == "replay" && root.fi == 10; activated => { root.fi = 10; root.activate(); } hovered => { root.fi = 10; } } Text { text: "Show the status indicator"; color: C.tx; font-size: 14px; vertical-alignment: center; } }
+                        HorizontalLayout { alignment: start; PanelButton { label: "Show clips"; focused: root.view == "replay" && root.fi == 11; height: 44px; width: 200px; activated => { root.fi = 11; root.activate(); } hovered => { root.fi = 11; } } }
+                    }
+                }
+            }
+
+            // Recording
+            Rectangle {
+                y: root.view == "rec" ? 0px : 8px; animate y { duration: 220ms; easing: cubic-bezier(0.215, 0.61, 0.355, 1); }
+                opacity: root.view == "rec" ? 1 : 0; animate opacity { duration: 180ms; }
+                visible: self.opacity > 0.01;
+                HorizontalLayout {
+                    padding-left: 32px; padding-right: 32px; padding-top: 90px; padding-bottom: 50px; spacing: 40px;
+                    VerticalLayout {
+                        width: 330px; spacing: 12px;
+                        PanelButton { primary: true; fill: C.rec; icon: "record"; label: root.recording ? "Stop recording" : "Start recording"; sub: "Continuous recording to disk"; focused: root.view == "rec" && root.fi == 0; vertical-stretch: 1; activated => { root.fi = 0; root.activate(); } hovered => { root.fi = 0; } }
+                        PanelButton { label: root.paused ? "Resume" : "Pause"; enabled: root.recording; focused: root.view == "rec" && root.fi == 1; height: 58px; activated => { root.fi = 1; root.activate(); } hovered => { root.fi = 1; } }
+                    }
+                    VerticalLayout {
+                        spacing: 10px; alignment: start;
+                        Text { text: root.recording ? (root.paused ? "Recording is paused." : "Recording to the clips folder.") : "Recording is stopped."; color: C.tx; font-size: 15px; }
+                        Text { text: "Codec, frame rate and quality are applied when the recorder starts and are changed in Settings."; color: C.tx3; font-size: 12px; wrap: word-wrap; }
+                        Text { text: "Pause works while recording without Instant Replay."; color: C.tx3; font-size: 12px; wrap: word-wrap; }
+                    }
+                }
+            }
+
+            // Gallery
+            Rectangle {
+                y: root.view == "gallery" ? 0px : 8px; animate y { duration: 220ms; easing: cubic-bezier(0.215, 0.61, 0.355, 1); }
+                opacity: root.view == "gallery" ? 1 : 0; animate opacity { duration: 180ms; }
+                visible: self.opacity > 0.01;
+                VerticalLayout {
+                    padding-left: 32px; padding-right: 32px; padding-top: 90px; padding-bottom: 50px; spacing: 6px;
+                    Text { text: root.gallery-total == 0 ? "No clips yet. Saved clips appear here." : root.gallery-total + " clips · newest first"; color: C.tx2; font-size: 13px; }
+                    for item in root.gallery : Rectangle {
+                        height: 34px; border-radius: 9px; background: tl.has-hover ? #ffffff0d : transparent;
+                        HorizontalLayout { padding-left: 12px; padding-right: 12px; spacing: 12px;
+                            Text { text: item.name; color: C.tx; font-size: 14px; vertical-alignment: center; overflow: elide; horizontal-stretch: 1; }
+                            Text { text: item.info; color: C.tx3; font-size: 12px; vertical-alignment: center; } }
+                        tl := TouchArea { clicked => { root.action("open-gallery"); } }
+                    }
+                    Rectangle { vertical-stretch: 1; }
+                    HorizontalLayout { alignment: start; PanelButton { label: "Open the gallery in Shadowless"; height: 44px; width: 320px; focused: root.view == "gallery"; activated => { root.activate(); } } }
+                }
+            }
+
+            // views handled by the main app
+            Rectangle {
+                y: (root.view == "overlays" || root.view == "audio" || root.view == "mic" || root.view == "settings") ? 0px : 8px; animate y { duration: 220ms; easing: cubic-bezier(0.215, 0.61, 0.355, 1); }
+                opacity: (root.view == "overlays" || root.view == "audio" || root.view == "mic" || root.view == "settings") ? 1 : 0; animate opacity { duration: 180ms; }
+                visible: self.opacity > 0.01;
+                VerticalLayout {
+                    padding: 90px; spacing: 18px; alignment: center;
+                    Text { text: root.view == "overlays" ? "Capture Overlays are configured in Shadowless." : root.view == "audio" ? "Per-track volume and devices are configured in Shadowless." : root.view == "mic" ? "Microphone device and track are configured in Shadowless." : "Settings open in Shadowless."; color: C.tx; font-size: 16px; horizontal-alignment: center; wrap: word-wrap; }
+                    HorizontalLayout { alignment: center; PanelButton { label: "Open Shadowless"; width: 260px; height: 52px; focused: true; activated => { root.activate(); } } }
+                }
+            }
+        }
+    }
+}
+
+// Live peripheral input HUD (passive, click-through). Geometry comes from Core in layout units; `unit` maps one unit to
+// pixels (scale applied by the process). Decoration elements (mouse/pad body) have no id and never light up.
+export struct HudKey { label: string, shape: string, x: float, y: float, w: float, h: float, decoration: bool, down: bool }
+export component InputHudView inherits Window {
+    in property <[HudKey]> keys;
+    in property <length> unit: 28px;
+    in property <float> alpha: 0.85;
+    background: transparent;
+    Rectangle {
+        opacity: root.alpha;
+        for k in root.keys : Rectangle {
+            x: k.x * root.unit + 1px; y: k.y * root.unit + 1px;
+            width: max(1px, k.w * root.unit - 2px); height: max(1px, k.h * root.unit - 2px);
+            border-radius: k.shape == "circle" ? self.width / 2 : (k.shape == "mouseBody" || k.shape == "padBody") ? 0.9 * root.unit : 0.18 * root.unit;
+            background: k.decoration ? #14181bcc : k.down ? C.accent : #1d2327e6;
+            border-width: 1px;
+            border-color: k.down ? C.accent2 : #3a444a;
+            if !k.decoration && k.label != "" : Text {
+                text: k.label; color: k.down ? C.on-accent : C.tx;
+                font-size: max(8px, min(parent.height * 0.42, 0.42 * root.unit)); font-weight: 700;
+                horizontal-alignment: center; vertical-alignment: center; width: parent.width; height: parent.height; overflow: elide;
+            }
+        }
+    }
+}

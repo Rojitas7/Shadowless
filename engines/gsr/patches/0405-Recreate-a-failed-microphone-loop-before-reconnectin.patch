@@ -1,0 +1,124 @@
+From 36e7240d278f6185d11e02b1385d3516d3182785 Mon Sep 17 00:00:00 2001
+From: Shadowless <engine@shadowless.invalid>
+Date: Thu, 10 Dec 2026 07:02:39 -0500
+Subject: [PATCH 405/405] Recreate a failed microphone loop before reconnecting
+
+---
+ src/recorder/audio_input.c | 37 +++++++++++++++++++++++++++++++------
+ 1 file changed, 31 insertions(+), 6 deletions(-)
+
+diff --git a/src/recorder/audio_input.c b/src/recorder/audio_input.c
+index 653924f..443a825 100644
+--- a/src/recorder/audio_input.c
++++ b/src/recorder/audio_input.c
+@@ -442,6 +442,7 @@ struct gsr_microphone_capture {
+     size_t fragment_offset;
+     size_t chunk_size;
+     size_t chunk_offset;
++    bool chunk_has_pcm;
+     uint8_t chunk[];
+ };
+ 
+@@ -492,6 +493,7 @@ static void microphone_close_stream(gsr_microphone_capture *mic) {
+     /* Never carry a borrowed fragment or partial PCM chunk across streams. */
+     mic->fragment = NULL;
+     mic->fragment_size = mic->fragment_offset = mic->chunk_offset = 0;
++    mic->chunk_has_pcm = false;
+     mic->source_index = PA_INVALID_INDEX;
+     mic->opening_source[0] = '\0';
+ }
+@@ -700,11 +702,11 @@ gsr_microphone_capture *gsr_microphone_capture_create(const char *source, gsr_mi
+     const size_t chunk_size = frame_size * pa_frame_size(&samples);
+     gsr_microphone_capture *mic = calloc(1, sizeof(*mic) + chunk_size);
+     if(!mic)
+-        return NULL;
++        goto failed;
+     mic->loop = pa_mainloop_new();
+     if(!mic->loop) {
+         free(mic);
+-        return NULL;
++        goto failed;
+     }
+     mic->selected_source = source;
+     mic->follow_default = mode == GSR_MICROPHONE_DEFAULT;
+@@ -712,6 +714,12 @@ gsr_microphone_capture *gsr_microphone_capture_create(const char *source, gsr_mi
+     mic->chunk_size = chunk_size;
+     mic->source_index = PA_INVALID_INDEX;
+     return mic;
++
++failed: {
++    gsr_microphone_capture unavailable = {.selected_source = source};
++    microphone_report(&unavailable, MIC_LOST);
++    return NULL;
++}
+ }
+ 
+ void gsr_microphone_capture_discard(gsr_microphone_capture *mic) {
+@@ -723,6 +731,7 @@ void gsr_microphone_capture_discard(gsr_microphone_capture *mic) {
+     }
+     mic->fragment = NULL;
+     mic->fragment_size = mic->fragment_offset = mic->chunk_offset = 0;
++    mic->chunk_has_pcm = false;
+ }
+ 
+ void gsr_microphone_capture_destroy(gsr_microphone_capture *mic) {
+@@ -730,7 +739,8 @@ void gsr_microphone_capture_destroy(gsr_microphone_capture *mic) {
+         return;
+     microphone_close_stream(mic);
+     microphone_close_context(mic);
+-    pa_mainloop_free(mic->loop);
++    if(mic->loop)
++        pa_mainloop_free(mic->loop);
+     free(mic);
+ }
+ 
+@@ -738,9 +748,20 @@ bool gsr_microphone_capture_read(gsr_microphone_capture *mic, const void **chunk
+     const double now = clock_get_monotonic_seconds();
+     *connected = false;
+     *latency = 0.0;
++    if(!mic->loop) {
++        if(now < mic->retry_at)
++            return false;
++        mic->loop = pa_mainloop_new();
++        if(!mic->loop) {
++            microphone_lost(mic, now);
++            return false;
++        }
++    }
+     if(pa_mainloop_iterate(mic->loop, 0, NULL) < 0) {
+         microphone_lost(mic, now);
+         microphone_close_context(mic);
++        pa_mainloop_free(mic->loop);
++        mic->loop = NULL;
+         return false;
+     }
+     if(!microphone_prepare_stream(mic, now))
+@@ -759,10 +780,12 @@ bool gsr_microphone_capture_read(gsr_microphone_capture *mic, const void **chunk
+         const size_t fragment_remaining = mic->fragment_size - mic->fragment_offset;
+         if(bytes > fragment_remaining)
+             bytes = fragment_remaining;
+-        if(mic->fragment)
++        if(mic->fragment) {
+             memcpy(mic->chunk + mic->chunk_offset, (const uint8_t*)mic->fragment + mic->fragment_offset, bytes);
+-        else
++            mic->chunk_has_pcm = true;
++        } else {
+             memset(mic->chunk + mic->chunk_offset, 0, bytes); /* A hole represents elapsed source time. */
++        }
+         mic->chunk_offset += bytes;
+         mic->fragment_offset += bytes;
+         if(mic->fragment_offset == mic->fragment_size) {
+@@ -779,7 +802,9 @@ bool gsr_microphone_capture_read(gsr_microphone_capture *mic, const void **chunk
+         *latency = latency_us / 1000000.0;
+     mic->chunk_offset = 0;
+     *chunk = mic->chunk;
+-    microphone_report(mic, MIC_RESTORED);
++    if(mic->chunk_has_pcm)
++        microphone_report(mic, MIC_RESTORED);
++    mic->chunk_has_pcm = false;
+     return true;
+ 
+ failed:
+-- 
+2.56.1
+

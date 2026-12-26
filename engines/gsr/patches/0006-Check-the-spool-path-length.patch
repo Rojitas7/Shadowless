@@ -1,0 +1,23 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Shadowless Dev <dev@localhost.invalid>
+Date: Wed, 9 Dec 2026 22:06:34 -0500
+Subject: [PATCH] Check the spool path length
+
+
+diff --git a/src/recorder/recorder.c b/src/recorder/recorder.c
+index ee3c457..d46b785 100644
+--- a/src/recorder/recorder.c
++++ b/src/recorder/recorder.c
+@@ -413,7 +413,8 @@ static bool recorder_start_audio_spool(gsr_recorder *self, gsr_audio_track *trac
+     if(!track->dynamic_source || !self->spooling) return true;
+     if(self->num_spools >= GSR_MAX_DYNAMIC_AUDIO_TRACKS) return false;
+     const size_t n = self->num_spools;
+-    snprintf(self->spools[n].path, sizeof(self->spools[n].path), "%s/%zu.mkv", self->spool_directory, n);
++    const int path_len = snprintf(self->spools[n].path, sizeof(self->spools[n].path), "%s/%zu.mkv", self->spool_directory, n);
++    if(path_len < 0 || (size_t)path_len >= sizeof(self->spools[n].path)) return false;
+     AVFormatContext *format = NULL;
+     avformat_alloc_output_context2(&format, NULL, "matroska", self->spools[n].path);
+     if(!format) return false;
+-- 
+2.56.1
+

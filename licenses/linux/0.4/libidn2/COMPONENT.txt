@@ -1,0 +1,8 @@
+component: libidn2
+version: 2.3.8-1.1
+licence: GPL2  LGPL3
+upstream: https://www.gnu.org/software/libidn/#libidn2
+source: Arch Linux package libidn2-2.3.8-1.1 (PKGBUILD/sources via the Arch package archive)
+notice-files: spdx-fallback
+libraries:
+  libidn2.so.0

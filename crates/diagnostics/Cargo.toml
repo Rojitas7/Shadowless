@@ -1,0 +1,9 @@
+[package]
+name = "shadowless-diagnostics"
+version = "0.0.1"
+edition = "2021"
+publish = false
+description = "User diagnostic export: privacy sanitizer, bounded in-memory log, stored-ZIP writer (std only)"
+
+[dev-dependencies]
+tempfile = "3"

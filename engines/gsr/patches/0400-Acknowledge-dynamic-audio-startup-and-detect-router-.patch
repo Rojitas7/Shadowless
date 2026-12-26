@@ -1,0 +1,118 @@
+From 6856b182f3c389cf337134a607331c4cfa90392d Mon Sep 17 00:00:00 2001
+From: Shadowless <engine@shadowless.invalid>
+Date: Thu, 10 Dec 2026 00:09:58 -0500
+Subject: [PATCH 400/405] Acknowledge dynamic audio startup and detect router
+ loss
+
+---
+ include/pipewire_audio.h |  1 +
+ src/cli/commands.c       |  1 +
+ src/pipewire_audio.c     |  7 +++++++
+ src/recorder/recorder.c  | 35 ++++++++++++++++++++++++++++++++++-
+ 4 files changed, 43 insertions(+), 1 deletion(-)
+
+diff --git a/include/pipewire_audio.h b/include/pipewire_audio.h
+index f4dbe91..e9abd8d 100644
+--- a/include/pipewire_audio.h
++++ b/include/pipewire_audio.h
+@@ -183,6 +183,7 @@ bool gsr_pipewire_audio_add_link_from_sources_to_sink(gsr_pipewire_audio *self,
+ /* A private dynamic stream is staged until the recorder can commit its track. */
+ bool gsr_pipewire_audio_stage_route(gsr_pipewire_audio *self, gsr_dynamic_audio_route route, const char *app, const char *input);
+ uint64_t gsr_pipewire_audio_route_failures(gsr_pipewire_audio *self, bool check_pending);
++bool gsr_pipewire_audio_router_alive(gsr_pipewire_audio *self);
+ void gsr_pipewire_audio_activate_route(gsr_pipewire_audio *self, const char *input);
+ void gsr_pipewire_audio_remove_route(gsr_pipewire_audio *self, const char *input);
+ 
+diff --git a/src/cli/commands.c b/src/cli/commands.c
+index 6370b73..a7d82aa 100644
+--- a/src/cli/commands.c
++++ b/src/cli/commands.c
+@@ -51,6 +51,7 @@ static void list_system_info(bool wayland) {
+     printf("shadowless_audio_manifest|1\n");
+     printf("shadowless_audio_spool_commit|1\n");
+     printf("shadowless_audio_overflow|1\n");
++    printf("shadowless_audio_ready|1\n");
+ #endif
+ }
+ 
+diff --git a/src/pipewire_audio.c b/src/pipewire_audio.c
+index 65bd876..af51408 100644
+--- a/src/pipewire_audio.c
++++ b/src/pipewire_audio.c
+@@ -425,6 +425,13 @@ static void reconcile_dynamic_links(gsr_pipewire_audio *self) {
+     }
+ }
+ 
++bool gsr_pipewire_audio_router_alive(gsr_pipewire_audio *self) {
++    pw_thread_loop_lock(self->thread_loop);
++    const bool alive = !self->core_failed;
++    pw_thread_loop_unlock(self->thread_loop);
++    return alive;
++}
++
+ uint64_t gsr_pipewire_audio_route_failures(gsr_pipewire_audio *self, bool check_pending) {
+     pw_thread_loop_lock(self->thread_loop);
+     reconcile_dynamic_links(self);
+diff --git a/src/recorder/recorder.c b/src/recorder/recorder.c
+index f8412e2..256b0d5 100644
+--- a/src/recorder/recorder.c
++++ b/src/recorder/recorder.c
+@@ -1868,6 +1868,32 @@ static void recorder_sleep_until_next_frame(gsr_recorder *self) {
+     }
+ }
+ 
++static bool recorder_report_audio_ready(gsr_recorder *self) {
++    if(!self->dynamic_audio)
++        return true;
++#ifdef GSR_APP_AUDIO
++    if(!gsr_pipewire_audio_router_alive(self->pipewire_audio))
++        return false;
++#endif
++    const char *mode = "recording";
++    const char *spool_path = self->spool_directory;
++    if(self->settings.is_replaying) {
++        mode = self->settings.replay_recording_directory ? "both" : "replay";
++        spool_path = getenv("SHADOWLESS_AUDIO_SPOOL_DIR");
++        if(!spool_path)
++            spool_path = "/tmp";
++        struct stat info;
++        if(spool_path[0] != '/' || stat(spool_path, &info) != 0 || !S_ISDIR(info.st_mode))
++            return false;
++    } else if(!self->spooling || self->spool_failed || !self->manifest_base[0]) {
++        return false;
++    }
++    char escaped[PATH_MAX * 6 + 1];
++    gsr_json_escape_string(escaped, sizeof(escaped), spool_path);
++    gsr_log(GSR_LOG_LEVEL_INFO, "shadowless-audio-ready: {\"mode\":\"%s\",\"spool\":\"%s\"}", mode, escaped);
++    return true;
++}
++
+ int gsr_recorder_run(gsr_recorder *self) {
+     self->fps_start_time = clock_get_monotonic_seconds();
+     //double frame_timer_start = self->fps_start_time;
+@@ -1893,6 +1919,12 @@ int gsr_recorder_run(gsr_recorder *self) {
+     }
+ 
+     self->audio_started = true;
++    if(atomic_load(&self->running) && !recorder_report_audio_ready(self)) {
++        gsr_log(GSR_LOG_LEVEL_ERROR, "dynamic audio failed to initialize its router or spool");
++        self->should_stop_error = true;
++        gsr_recorder_stop_recording(self);
++        return GSR_ERROR_CAPTURE_FAILED;
++    }
+ 
+     // Set update_fps to 24 to test if duplicate/delayed frames cause video/audio desync or too fast/slow video.
+     //const double update_fps = fps + 190;
+@@ -1937,7 +1969,8 @@ int gsr_recorder_run(gsr_recorder *self) {
+             self->next_audio_discovery = clock_get_monotonic_seconds() + 0.10;
+             recorder_sample_audio_discovery_clock(self);
+             gsr_pipewire_audio_route_failures(self->pipewire_audio, false);
+-            recorder_discover_audio(self);
++            if(gsr_pipewire_audio_router_alive(self->pipewire_audio))
++                recorder_discover_audio(self);
+         }
+ #endif
+         recorder_tick_video(self);
+-- 
+2.56.1
+

@@ -1,0 +1,8 @@
+# page: player:Replay_a.mp4
+# V2: player with its overlay controls shown (pointer activity).
+@H@ waitreg
+key -M alt -k z -m alt
+wait 4
+vin move 900 600 sleep 300 move 920 620
+wait 1
+sh grim -c @SH@/V2-controls.png

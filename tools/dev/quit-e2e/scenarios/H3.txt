@@ -1,0 +1,25 @@
+# page: editor:Replay_desktop.mp4
+# H3: Alt+Z keeps the edit session; Escape asks; "Keep editing" keeps it; the explicit Discard leaves the original untouched.
+@H@ gate_open
+wait 2
+key -M alt -k z -m alt
+wait 4
+vin drag 370 928 532 928
+wait 1
+key -M alt -k z -m alt
+wait 2
+sh grim -c @SH@/H3a-hidden.png
+key -M alt -k z -m alt
+wait 3
+sh grim -c @SH@/H3b-restored-same-trim.png
+key -k Escape
+wait 1
+vin move 1040 605 sleep 200 click 1040 605
+wait 1
+sh grim -c @SH@/H3c-keep-editing-kept-session.png
+key -k Escape
+wait 1
+vin move 912 598 sleep 200 click 912 598
+wait 2
+sh grim -c @SH@/H3d-after-explicit-discard.png
+@H@ verify H3

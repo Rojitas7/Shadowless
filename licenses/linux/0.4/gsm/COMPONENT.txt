@@ -1,0 +1,8 @@
+component: gsm
+version: 1.0.24-1.1
+licence: custom
+upstream: https://www.quut.com/gsm/
+source: Arch Linux package gsm-1.0.24-1.1 (PKGBUILD/sources via the Arch package archive)
+notice-files: package
+libraries:
+  libgsm.so.1

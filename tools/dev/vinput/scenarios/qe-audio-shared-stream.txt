@@ -1,0 +1,18 @@
+key -M alt -k z -m alt
+wait 2
+vin move 917 121 sleep 300 click 917 121
+wait 2
+vin move 966 225 sleep 300 click 966 225
+wait 4
+vin move 806 69 sleep 300 click 806 69
+wait 1
+vin move 838 236 sleep 300 click 838 236
+wait 1
+vin move 701 295 sleep 300 click 701 295
+wait 1
+vin move 1065 326 sleep 300 click 1065 326
+wait 1
+shot f-shared-gain
+vin move 721 326 sleep 300 click 721 326
+wait 1
+shot f-shared-muted

@@ -1,0 +1,8 @@
+component: xz
+version: 5.8.5-2
+licence: GPL  LGPL  custom
+upstream: https://tukaani.org/xz/
+source: Arch Linux package xz-5.8.5-2 (PKGBUILD/sources via the Arch package archive)
+notice-files: package
+libraries:
+  liblzma.so.5

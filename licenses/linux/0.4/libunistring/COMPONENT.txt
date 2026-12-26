@@ -1,0 +1,8 @@
+component: libunistring
+version: 1.5-1.1
+licence: GPL-2.0-or-later  LGPL-3.0-or-later
+upstream: https://www.gnu.org/software/libunistring/
+source: Arch Linux package libunistring-1.5-1.1 (PKGBUILD/sources via the Arch package archive)
+notice-files: spdx-fallback
+libraries:
+  libunistring.so.5

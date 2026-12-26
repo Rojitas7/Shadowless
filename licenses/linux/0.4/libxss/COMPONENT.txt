@@ -1,0 +1,8 @@
+component: libxss
+version: 1.2.5-1.1
+licence: X11
+upstream: https://gitlab.freedesktop.org/xorg/lib/libxscrnsaver
+source: Arch Linux package libxss-1.2.5-1.1 (PKGBUILD/sources via the Arch package archive)
+notice-files: package
+libraries:
+  libXss.so.1

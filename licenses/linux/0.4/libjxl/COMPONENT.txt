@@ -1,0 +1,10 @@
+component: libjxl
+version: 0.13.0-1.1
+licence: BSD-3-Clause
+upstream: https://jpeg.org/jpegxl/
+source: Arch Linux package libjxl-0.13.0-1.1 (PKGBUILD/sources via the Arch package archive)
+notice-files: package
+libraries:
+  libjxl.so.0.13
+  libjxl_cms.so.0.13
+  libjxl_threads.so.0.13

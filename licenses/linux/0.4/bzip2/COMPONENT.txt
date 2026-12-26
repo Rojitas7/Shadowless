@@ -1,0 +1,8 @@
+component: bzip2
+version: 1.0.8-6.1
+licence: BSD
+upstream: https://sourceware.org/bzip2/
+source: Arch Linux package bzip2-1.0.8-6.1 (PKGBUILD/sources via the Arch package archive)
+notice-files: package
+libraries:
+  libbz2.so.1.0

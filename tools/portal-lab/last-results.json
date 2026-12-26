@@ -1,0 +1,110 @@
+[
+ {
+  "scenario": "S1 first authorisation",
+  "evidence": "REAL-PORTAL",
+  "pass": true,
+  "detail": "picker calls +1, token returned, persisted in xdg-permission-store: True"
+ },
+ {
+  "scenario": "S2 token reuse without prompt",
+  "evidence": "REAL-PORTAL",
+  "pass": true,
+  "detail": "picker +0; second and third use with the SAME token both succeed"
+ },
+ {
+  "scenario": "S2b token rotation (single-use?)",
+  "evidence": "REAL-PORTAL",
+  "pass": true,
+  "detail": "returned token == sent token: True (this stack does NOT rotate/consume; do not assume spec's single-use)"
+ },
+ {
+  "scenario": "S2c 12 pairs of simultaneous consumers of one token (FINDING)",
+  "evidence": "REAL-PORTAL",
+  "pass": true,
+  "detail": "1 unexpected prompts in 12 pairs (non-zero => race in portal/backend; Core MUST serialise: one portal session per token at a time)"
+ },
+ {
+  "scenario": "S3 recorder restart with saved token (GSR)",
+  "evidence": "REAL-GSR",
+  "pass": true,
+  "detail": "picker +0; GSR loaded token and re-saved it; file mode 0o600 kept because we pre-created it 0600 (GSR fopen 'wb' truncates in place: non-atomic)"
+ },
+ {
+  "scenario": "S4 xdg-desktop-portal (frontend) restart",
+  "evidence": "REAL-PORTAL",
+  "pass": true,
+  "detail": "picker +0, response 0"
+ },
+ {
+  "scenario": "S5 portal backend (xdph) kill -9 + restart",
+  "evidence": "REAL-PORTAL",
+  "pass": true,
+  "detail": "picker +0, response 0"
+ },
+ {
+  "scenario": "S6 permission store kill -9 + restart",
+  "evidence": "REAL-PORTAL",
+  "pass": true,
+  "detail": "picker +0, response 0, tokens in store 2"
+ },
+ {
+  "scenario": "S7 compositor restart (sway kill -9, new output HEADLESS-1)",
+  "evidence": "REAL-PORTAL",
+  "pass": true,
+  "detail": "picker +0, response 0, streams [[33, {'pipewire-serial': '100', 'source_type': '1', 'mapping_id': 'HEADLESS-1', 'size': '(1280, 720)', 'position': '(0, 0)'}]]"
+ },
+ {
+  "scenario": "S8 full stack restart (all processes, data dir kept)",
+  "evidence": "REAL-PORTAL",
+  "pass": true,
+  "detail": "picker +0, response 0; store file persisted: True"
+ },
+ {
+  "scenario": "S9 client kill -9 while session is live",
+  "evidence": "REAL-PORTAL",
+  "pass": true,
+  "detail": "picker +0, response 0"
+ },
+ {
+  "scenario": "S10 invalid token falls back to prompt",
+  "evidence": "REAL-PORTAL",
+  "pass": true,
+  "detail": "picker +1, new token issued: True"
+ },
+ {
+  "scenario": "S11 revocation (permission-store entry deleted) -> prompt again",
+  "evidence": "REAL-PORTAL",
+  "pass": true,
+  "detail": "store 3->1 entries; picker +1; old token invalid; revocation is detectable only by 'prompt happened'"
+ },
+ {
+  "scenario": "S12 user cancels picker",
+  "evidence": "REAL-PORTAL+MOCK-USER",
+  "pass": true,
+  "detail": "Start -> dbus-error GDBus.Error:org.freedesktop.DBus.Error.AccessDenied: Invalid session; no token issued. GSR sees a failed start: Core must map it to 'user declined', not retry-loop"
+ },
+ {
+  "scenario": "S13 GSR-created token file permissions",
+  "evidence": "REAL-GSR",
+  "pass": true,
+  "detail": "mode 0o644; (0600 would pass) -> Shadowless must own dir 0700 + adopt token into its own 0600 store"
+ },
+ {
+  "scenario": "S14 atomic save, crash between tmp and rename keeps last good token, 0600/0700",
+  "evidence": "MODEL",
+  "pass": true,
+  "detail": "load()=B after simulated kill -9 before rename; tmp file 0600"
+ },
+ {
+  "scenario": "S15 truncated/empty token file recovers from .bak",
+  "evidence": "MODEL",
+  "pass": true,
+  "detail": "load()='BBBBBBBBBBBBBBBBBBBBBB'"
+ },
+ {
+  "scenario": "S16 malformed token rejected",
+  "evidence": "MODEL",
+  "pass": true,
+  "detail": "regex ^[A-Za-z0-9_-]{8,256}$"
+ }
+]

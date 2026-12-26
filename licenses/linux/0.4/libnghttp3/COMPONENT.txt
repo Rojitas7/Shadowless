@@ -1,0 +1,8 @@
+component: libnghttp3
+version: 1.19.0-1.1
+licence: MIT
+upstream: https://github.com/ngtcp2/nghttp3
+source: Arch Linux package libnghttp3-1.19.0-1.1 (PKGBUILD/sources via the Arch package archive)
+notice-files: package
+libraries:
+  libnghttp3.so.9

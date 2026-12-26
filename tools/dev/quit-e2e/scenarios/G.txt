@@ -1,0 +1,26 @@
+# page: editor:Replay_desktop.mp4
+# G (R5): another client's export is running when this editor submits its own. Core refuses ours (busy); the competitor's
+# successful completion must NOT mark this editor's edits as saved: Escape still asks "Discard changes?".
+@H@ gate_open
+wait 2
+key -M alt -k z -m alt
+wait 4
+vin drag 358 940 520 940
+wait 1
+@H@ gate_close
+@H@ competitor
+@H@ waitstarted
+vin move 1659 139 sleep 200 click 1659 139
+wait 1
+vin move 1075 625 sleep 200 click 1075 625
+wait 2
+sh grim -c @SH@/G1-own-export-refused-while-competitor-runs.png
+@H@ gate_open
+@H@ waitcomp
+wait 2
+key -k Escape
+wait 1
+sh grim -c @SH@/G2-still-dirty-after-competitors-success.png
+vin move 912 598 sleep 200 click 912 598
+wait 1
+@H@ verify G

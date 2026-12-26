@@ -1,0 +1,15 @@
+[package]
+name = "shadowless-input"
+version = "0.0.1"
+edition = "2021"
+publish = false
+description = "Peripheral input overlay data model: layouts, held-input state, sidecar recorder and timeline (platform independent)"
+
+[dependencies]
+serde_json = "1"
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[dev-dependencies]
+tempfile = "3"

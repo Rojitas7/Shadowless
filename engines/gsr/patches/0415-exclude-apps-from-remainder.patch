@@ -1,0 +1,351 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Shadowless <engine@shadowless.invalid>
+Date: Sun, 13 Dec 2026 03:45:00 +0000
+Subject: [PATCH] Keep excluded applications out of the dynamic remainder
+
+Use the recorder's live choices snapshot when routing overflow. The
+diagnostic for an excluded overflow app uses its own tag outside the
+shadowless-audio- contract namespace, which the adapter treats as
+fail-closed for unknown kinds. Remove
+existing remainder links on exclusion and end any open route outage at
+the transition so intentional silence does not count as a routing failure.
+---
+ include/pipewire_audio.h         |  7 ++++
+ include/recorder/dynamic_audio.h |  2 +
+ src/pipewire_audio.c             | 88 +++++++++++++++++++++++++++++++---------
+ src/recorder/recorder.c          | 61 ++++++++++++++++++++++++----
+ 4 files changed, 130 insertions(+), 28 deletions(-)
+diff --git a/include/pipewire_audio.h b/include/pipewire_audio.h
+index 5d1d196..e561f35 100644
+--- a/include/pipewire_audio.h
++++ b/include/pipewire_audio.h
+@@ -125,6 +125,10 @@ typedef struct {
+ 
+     char **overflow_apps;
+     size_t num_overflow_apps, overflow_apps_capacity;
++    char **excluded_overflow_apps;
++    size_t num_excluded_overflow_apps, excluded_overflow_apps_capacity;
++    char *app_choices;
++    bool (*app_excluded)(char *choices, const char *name);
+     size_t num_active_stems;
+     uint64_t route_failures;
+     char route_failure_names[GSR_ROUTE_FAILURE_HISTORY][256];
+@@ -199,6 +203,9 @@ bool gsr_pipewire_audio_add_link_from_sources_to_sink(gsr_pipewire_audio *self,
+ /* A NULL router prepares a private stem input. The recorder stages its route
+    on the capture thread before the input is published. */
+ bool gsr_pipewire_audio_stage_route(gsr_pipewire_audio *self, gsr_dynamic_audio_route route, const char *app, const char *input);
++/* Borrow an immutable choices snapshot until replaced or cleared. */
++void gsr_pipewire_audio_set_app_choices(gsr_pipewire_audio *self, char *choices,
++    bool (*app_excluded)(char *choices, const char *name));
+ uint64_t gsr_pipewire_audio_route_failures(gsr_pipewire_audio *self, bool check_pending);
+ typedef void (*gsr_pipewire_audio_route_failure_cb)(const char *name, const char *reason, void *userdata);
+ uint64_t gsr_pipewire_audio_describe_route_failures(gsr_pipewire_audio *self, uint64_t since,
+diff --git a/include/recorder/dynamic_audio.h b/include/recorder/dynamic_audio.h
+index d3bf3ca..6c94f3a 100644
+--- a/include/recorder/dynamic_audio.h
++++ b/include/recorder/dynamic_audio.h
+@@ -6,7 +6,9 @@
+ #include <string.h>
+ #include <libavutil/mathematics.h>
+ /* Reserve PC remainder and microphone in addition to application identities. */
++#ifndef GSR_MAX_DYNAMIC_AUDIO_APPS
+ #define GSR_MAX_DYNAMIC_AUDIO_APPS 64
++#endif
+ #define GSR_MAX_DYNAMIC_AUDIO_TRACKS (GSR_MAX_DYNAMIC_AUDIO_APPS + 2)
+ typedef enum {
+     GSR_DYNAMIC_AUDIO_ROUTE_NONE,
+diff --git a/src/pipewire_audio.c b/src/pipewire_audio.c
+index b614a7e..3be3fdd 100644
+--- a/src/pipewire_audio.c
++++ b/src/pipewire_audio.c
+@@ -354,6 +354,21 @@ static bool gsr_pipewire_audio_establish_owned_link(gsr_pipewire_audio *self, co
+     return false;
+ }
+ 
++static bool has_active_stem(const gsr_pipewire_audio *self, const gsr_pipewire_audio_node *node) {
++    for(size_t i = 0; i < self->num_requested_links; ++i) {
++        const gsr_pipewire_audio_requested_link *stem = &self->requested_links[i];
++        if(stem->active && stem->route == GSR_DYNAMIC_AUDIO_ROUTE_STEM &&
++                strcasecmp(stem->outputs[0].name, node->name) == 0)
++            return true;
++    }
++    return false;
++}
++
++static bool remainder_excluded(const gsr_pipewire_audio *self, const gsr_pipewire_audio_node *node) {
++    return self->app_choices && gsr_pipewire_audio_node_is_application(node) && node->name[0] &&
++        self->app_excluded(self->app_choices, node->name);
++}
++
+ static bool gsr_pipewire_audio_should_link(const gsr_pipewire_audio *self,
+     const gsr_pipewire_audio_requested_link *request, const gsr_pipewire_audio_node *node) {
+     if(!request->active || node->type != request->output_type)
+@@ -365,15 +380,8 @@ static bool gsr_pipewire_audio_should_link(const gsr_pipewire_audio *self,
+             return false;
+         if(!app || !node->name[0])
+             return true;
+-        if(self->num_active_stems < GSR_MAX_DYNAMIC_AUDIO_APPS)
+-            return false;
+-        for(size_t i = 0; i < self->num_requested_links; ++i) {
+-            const gsr_pipewire_audio_requested_link *stem = &self->requested_links[i];
+-            if(stem->active && stem->route == GSR_DYNAMIC_AUDIO_ROUTE_STEM &&
+-                    strcasecmp(stem->outputs[0].name, node->name) == 0)
+-                return false;
+-        }
+-        return true;
++        return self->num_active_stems >= GSR_MAX_DYNAMIC_AUDIO_APPS &&
++            !has_active_stem(self, node) && !remainder_excluded(self, node);
+     }
+ 
+     if(request->output_type == GSR_PIPEWIRE_AUDIO_NODE_TYPE_STREAM_OUTPUT && !app)
+@@ -395,26 +403,30 @@ static const gsr_pipewire_audio_requested_link *dynamic_request_for_link(gsr_pip
+     return NULL;
+ }
+ 
+-static void gsr_pipewire_audio_report_overflow(gsr_pipewire_audio *self, const char *name) {
+-    for(size_t i = 0; i < self->num_overflow_apps; ++i) {
+-        if(strcasecmp(self->overflow_apps[i], name) == 0)
++static void gsr_pipewire_audio_report_overflow(gsr_pipewire_audio *self, const char *name, bool excluded) {
++    char ***apps = excluded ? &self->excluded_overflow_apps : &self->overflow_apps;
++    size_t *count = excluded ? &self->num_excluded_overflow_apps : &self->num_overflow_apps;
++    size_t *capacity = excluded ? &self->excluded_overflow_apps_capacity : &self->overflow_apps_capacity;
++    for(size_t i = 0; i < *count; ++i) {
++        if(strcasecmp((*apps)[i], name) == 0)
+             return;
+     }
+-    if(self->num_overflow_apps >= 256 || strlen(name) >= 256) {
++    if(!excluded && (*count >= 256 || strlen(name) >= 256)) {
+         if(!self->overflow_limit_reported) {
+             gsr_log(GSR_LOG_LEVEL_INFO, "shadowless-audio-overflow-limit: further identities mixed into the remainder");
+             self->overflow_limit_reported = true;
+         }
+         return;
+     }
+-    if(!gsr_array_ensure_capacity((void**)&self->overflow_apps, self->num_overflow_apps, &self->overflow_apps_capacity, sizeof(char*)))
++    if(!gsr_array_ensure_capacity((void**)apps, *count, capacity, sizeof(char*)))
+         return;
+     char *copy = strdup(name);
+     char *escaped = malloc(strlen(name) * 6 + 1);
+     if(copy && escaped) {
+-        self->overflow_apps[self->num_overflow_apps++] = copy;
++        (*apps)[(*count)++] = copy;
+         gsr_json_escape_string(escaped, strlen(name) * 6 + 1, name);
+-        gsr_log(GSR_LOG_LEVEL_INFO, "shadowless-audio-overflow: {\"name\":\"%s\"}", escaped);
++        gsr_log(GSR_LOG_LEVEL_INFO, "%s: {\"name\":\"%s\"}",
++            excluded ? "shadowless-excluded-overflow" : "shadowless-audio-overflow", escaped);
+     } else {
+         free(copy);
+     }
+@@ -650,6 +662,27 @@ static void note_owned_link_ready(gsr_pipewire_audio_link_state *state) {
+     reconcile_owned_route(self, output, left, right, false);
+ }
+ 
++static void remove_excluded_remainder_route(gsr_pipewire_audio *self, gsr_pipewire_audio_node *node,
++        const gsr_pipewire_audio_node *input) {
++    for(size_t i = self->num_owned_links; input && i-- > 0;) {
++        const gsr_pipewire_audio_owned_link *link = &self->owned_links[i];
++        if(link->output_node_id == node->id && link->input_node_id == input->id)
++            gsr_pipewire_audio_remove_owned_link(self, i);
++    }
++    if(has_active_stem(self, node))
++        return;
++    if(self->num_active_stems >= GSR_MAX_DYNAMIC_AUDIO_APPS)
++        gsr_pipewire_audio_report_overflow(self, node->name, true);
++    if(node->missing_route_since > 0.0)
++        remember_replay_route_failure(self, node, clock_get_monotonic_seconds());
++    node->route_loss_sync = 0;
++    node->route_setup_since = 0.0;
++    node->missing_route_since = 0.0;
++    node->route_loss_from = 0.0;
++    node->route_failure_reported = false;
++    node->ever_routed = false;
++}
++
+ static void gsr_pipewire_audio_create_link(gsr_pipewire_audio *self, const gsr_pipewire_audio_requested_link *requested_link) {
+     if(!requested_link->active)
+         return;
+@@ -667,8 +700,11 @@ static void gsr_pipewire_audio_create_link(gsr_pipewire_audio *self, const gsr_p
+     gsr_pipewire_audio_desired_link desired_links[64];
+     for(size_t i = 0; i < self->num_stream_nodes; ++i) {
+         gsr_pipewire_audio_node *output_node = &self->stream_nodes[i];
+-        if(!gsr_pipewire_audio_should_link(self, requested_link, output_node))
++        if(!gsr_pipewire_audio_should_link(self, requested_link, output_node)) {
++            if(requested_link->route == GSR_DYNAMIC_AUDIO_ROUTE_REMAINDER && remainder_excluded(self, output_node))
++                remove_excluded_remainder_route(self, output_node, stream_input_node);
+             continue;
++        }
+         if(dynamic && output_node->route_loss_sync) {
+             if(clock_get_monotonic_seconds() - output_node->missing_route_since < route_failure_debounce)
+                 continue;
+@@ -698,7 +734,7 @@ static void gsr_pipewire_audio_create_link(gsr_pipewire_audio *self, const gsr_p
+                     ready = false;
+             }
+             if(ready)
+-                gsr_pipewire_audio_report_overflow(self, node->name);
++                gsr_pipewire_audio_report_overflow(self, node->name, false);
+         }
+     }
+ }
+@@ -718,6 +754,16 @@ static void reconcile_dynamic_links(gsr_pipewire_audio *self) {
+     }
+ }
+ 
++void gsr_pipewire_audio_set_app_choices(gsr_pipewire_audio *self, char *choices,
++        bool (*app_excluded)(char *choices, const char *name)) {
++    pw_thread_loop_lock(self->thread_loop);
++    self->app_choices = choices;
++    self->app_excluded = app_excluded;
++    if(choices)
++        reconcile_dynamic_links(self);
++    pw_thread_loop_unlock(self->thread_loop);
++}
++
+ bool gsr_pipewire_audio_router_alive(gsr_pipewire_audio *self) {
+     if(!self)
+         return false;
+@@ -1183,7 +1229,8 @@ static void on_node_info_cb(void *data, const struct pw_node_info *info) {
+                 }
+             }
+             if(gsr_pipewire_audio_source_eligible(existing_node)) {
+-                if(detached && existing_node->ever_routed) {
++                if(detached && existing_node->ever_routed &&
++                        (!remainder_excluded(self, existing_node) || has_active_stem(self, existing_node))) {
+                     existing_node->route_loss_sync = 0;
+                     dynamic_route_status(self, existing_node, false);
+                 }
+@@ -1640,6 +1687,9 @@ void gsr_pipewire_audio_deinit(gsr_pipewire_audio *self) {
+     for(size_t i = 0; i < self->num_overflow_apps; ++i)
+         free(self->overflow_apps[i]);
+     free(self->overflow_apps);
++    for(size_t i = 0; i < self->num_excluded_overflow_apps; ++i)
++        free(self->excluded_overflow_apps[i]);
++    free(self->excluded_overflow_apps);
+ 
+ #if PW_CHECK_VERSION(0, 3, 49)
+     pw_deinit();
+diff --git a/src/recorder/recorder.c b/src/recorder/recorder.c
+index e9b2fc5..50a482a 100644
+--- a/src/recorder/recorder.c
++++ b/src/recorder/recorder.c
+@@ -33,6 +33,7 @@
+ #include <unistd.h>
+ #include <stdatomic.h>
+ 
++#include <libavutil/common.h>
+ #include <libavutil/time.h>
+ #include <libavutil/mastering_display_metadata.h>
+ #include <libavformat/avformat.h>
+@@ -850,6 +851,38 @@ static bool choice_string(sj_Reader *reader, sj_Value *key) {
+     return true;
+ }
+ 
++/* Compare a validated JSON key to the same raw identity used by the router. */
++static bool choice_identity_matches(const sj_Value *key, const char *name) {
++    const char *p = key->start;
++    while(p < key->end && *name) {
++        char decoded[4] = {*p++};
++        size_t length = 1;
++        if(decoded[0] == '\\') {
++            const char escape = *p++;
++            if(escape == 'u') {
++                unsigned int code = 0, low = 0;
++                sscanf(p, "%4x", &code);
++                p += 4;
++                if(code >= 0xd800 && code <= 0xdbff && key->end - p >= 6 && p[0] == '\\' && p[1] == 'u' &&
++                        sscanf(p + 2, "%4x", &low) == 1 && low >= 0xdc00 && low <= 0xdfff) {
++                    code = 0x10000 + ((code - 0xd800) << 10) + low - 0xdc00;
++                    p += 6;
++                }
++                char byte;
++                length = 0;
++                PUT_UTF8(code, byte, decoded[length++] = byte;)
++            } else {
++                const char *escapes = "\"\\/bfnrt";
++                decoded[0] = "\"\\/\b\f\n\r\t"[strchr(escapes, escape) - escapes];
++            }
++        }
++        if(!decoded[0] || strncasecmp(decoded, name, length) != 0)
++            return false;
++        name += length;
++    }
++    return p == key->end && !*name;
++}
++
+ static bool recorder_parse_app_choices(char *data, size_t length, const char *identity, bool *game, bool *included) {
+     sj_Reader reader = sj_reader(data, length);
+     sj_Value key, property;
+@@ -880,8 +913,7 @@ static bool recorder_parse_app_choices(char *data, size_t length, const char *id
+             }
+             if(!choice_take(&reader, '}'))
+                 return false;
+-            if(identity && strlen(identity) == (size_t)(key.end - key.start) &&
+-                    strncasecmp(identity, key.start, key.end - key.start) == 0) {
++            if(identity && choice_identity_matches(&key, identity)) {
+                 *game = values[true];
+                 *included = values[false];
+             }
+@@ -920,11 +952,8 @@ static bool recorder_read_app_choices(char *data, size_t capacity) {
+ static void recorder_apply_app_choice(gsr_audio_track *track, char *choices) {
+     const char *initial_game = getenv("SHADOWLESS_GAME_AUDIO_APP");
+     bool game = initial_game && strcasecmp(initial_game, track->application_name) == 0, included = true;
+-    if(choices) {
+-        char escaped[GSR_AUDIO_INPUT_NAME_MAX_SIZE * 6 + 1];
+-        gsr_json_escape_string(escaped, sizeof(escaped), track->application_name);
+-        recorder_parse_app_choices(choices, strlen(choices), escaped, &game, &included);
+-    }
++    if(choices)
++        recorder_parse_app_choices(choices, strlen(choices), track->application_name, &game, &included);
+     atomic_store(&track->game, game);
+     atomic_store(&track->included, included);
+     if(track->application_name[0])
+@@ -937,12 +966,20 @@ static void recorder_update_app_choice(gsr_audio_track *track) {
+         recorder_apply_app_choice(track, data);
+ }
+ 
++static bool recorder_app_excluded(char *choices, const char *name) {
++    bool game = false, included = true;
++    recorder_parse_app_choices(choices, strlen(choices), name, &game, &included);
++    return !included;
++}
++
+ static void recorder_refresh_app_choices(gsr_recorder *self) {
+     char data[65537];
+-    if(!recorder_read_app_choices(data, sizeof(data)))
++    if(!recorder_read_app_choices(data, sizeof(data)) || (self->app_choices && strcmp(self->app_choices, data) == 0))
+         return;
+     char *choices = strdup(data);
+     if(choices) {
++        if(self->pipewire_audio)
++            gsr_pipewire_audio_set_app_choices(self->pipewire_audio, choices, recorder_app_excluded);
+         free(self->app_choices);
+         self->app_choices = choices;
+     }
+@@ -1395,6 +1432,8 @@ gsr_recorder* gsr_recorder_create(const gsr_recorder_params *params, const gsr_r
+ #ifdef GSR_APP_AUDIO
+     self->pipewire_audio = params->pipewire_audio;
+     self->stage_discovered_route = gsr_pipewire_audio_stage_route;
++    if(self->dynamic_audio)
++        recorder_refresh_app_choices(self);
+ #endif
+ 
+     const struct {
+@@ -2254,7 +2293,6 @@ void gsr_recorder_destroy(gsr_recorder *self, bool exiting) {
+ 
+ #ifdef GSR_APP_AUDIO
+     recorder_join_audio_discovery(self);
+-    free(self->app_choices);
+     free(self->recording_pauses);
+     while(self->failed_apps) {
+         recorder_failed_app *app = self->failed_apps;
+@@ -2268,6 +2306,11 @@ void gsr_recorder_destroy(gsr_recorder *self, bool exiting) {
+     }
+     recorder_poll_audio_finalizer(self, true, false);
+     gsr_audio_capture_deinit(&self->audio_capture);
++#ifdef GSR_APP_AUDIO
++    if(self->pipewire_audio && self->app_choices)
++        gsr_pipewire_audio_set_app_choices(self->pipewire_audio, NULL, NULL);
++    free(self->app_choices);
++#endif
+     gsr_plugins_deinit(&self->plugins);
+ 
+     if(self->use_damage_tracking)

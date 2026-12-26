@@ -1,0 +1,15 @@
+# page: dashboard
+# N7: native folder dialog (stand-in command, SHADOWLESS_PICKER_CMD) with an UNAPPLIED Settings change: the overlay hides on purpose (not refused),
+# comes back on the Settings page, the staged change and the picked folder are still pending.
+@H@ waitreg
+key -M alt -k z -m alt
+wait 3
+vin move 1779 40 sleep 200 click 1779 40
+wait 2
+vin move 1137 485 sleep 200 click 1137 485
+wait 1
+vin move 509 429 sleep 200 click 509 429
+wait 1
+vin move 1360 326 sleep 200 click 1360 326
+wait 4
+sh grim -c @SH@/N7-after-picker-back-on-settings.png

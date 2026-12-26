@@ -1,0 +1,9 @@
+component: libavc1394
+version: 0.5.4-7.1
+licence: GPL-2.0-or-later AND LGPL-2.1-or-later
+upstream: https://sourceforge.net/projects/libavc1394/
+source: Arch Linux package libavc1394-0.5.4-7.1 (PKGBUILD/sources via the Arch package archive)
+notice-files: spdx-fallback
+libraries:
+  libavc1394.so.0
+  librom1394.so.0

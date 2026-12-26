@@ -1,0 +1,11 @@
+component: krb5
+version: 1.22.2-2.1
+licence: custom
+upstream: https://web.mit.edu/kerberos/
+source: Arch Linux package krb5-1.22.2-2.1 (PKGBUILD/sources via the Arch package archive)
+notice-files: package
+libraries:
+  libgssapi_krb5.so.2
+  libk5crypto.so.3
+  libkrb5.so.3
+  libkrb5support.so.0

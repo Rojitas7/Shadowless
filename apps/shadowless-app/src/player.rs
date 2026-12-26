@@ -1,0 +1,1763 @@
+//! libmpv playback (feature `mpv`). The UI thread never makes a SYNCHRONOUS libmpv call after initialisation: mpv's core thread can be
+//! waiting for this very thread to render (hwdec fallback / VO reconfiguration on a clip switch), so a blocking get/set would deadlock
+//! the whole app. Setters are asynchronous, state is read from observed properties drained with `pump()` (`mpv_wait_event(0)`). Ported from the validated Slint prototype: GL state isolation
+//! around every mpv render, resolver refresh per rendering notification, and the mpv render
+//! context freed on leaving the player. GL playback is verified on Linux/NVIDIA only.
+use crate::MainWindow;
+use libmpv2_sys::*;
+use slint::{ComponentHandle, Model as _, ModelRc, VecModel};
+use crate::mixer::{MpvMixRoute, SharedMixer, SharedMixerPrefs, TrackDescriptor};
+use crate::playback_mix::{Action, MixPrefs, Mixer, Route, Track};
+use crate::{ImportedAudioRow, PlayerMixRow, SharedMixerRow};
+use shadowless_client::{AudioLayout, ClipInfo};
+use shadowless_media::composition::{
+    build_export_plan, build_full_mix_preview_wav_plan, composition_preview_hash,
+    AudioComposition, CompositionExportRequest, FfmpegExportPlan, ImportedAudioItem,
+};
+use std::cell::{Cell, RefCell};
+use std::collections::HashMap;
+use std::ffi::{c_char, c_int, c_void, CStr, CString};
+use std::path::{Path, PathBuf};
+use std::rc::Rc;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, SystemTime};
+
+
+thread_local! {
+    /// Editor position at the previous player tick (ms), to detect playback crossing the trim's out point.
+    static EDITOR_LAST_MS: std::cell::Cell<f64> = const { std::cell::Cell::new(f64::INFINITY) };
+    // Trim selection seen by the last editor tick: a change re-checks the playhead (legacy setPlaybackRange).
+    static EDITOR_RANGE: std::cell::Cell<(f64, f64)> = const { std::cell::Cell::new((0.0, 0.0)) };
+}
+thread_local! { static GPA: std::cell::Cell<Option<*const dyn Fn(&CStr) -> *const c_void>> = const { std::cell::Cell::new(None) }; }
+unsafe extern "C" fn get_proc(_: *mut c_void, name: *const c_char) -> *mut c_void {
+    GPA.with(|g| g.get().map(|f| (*f)(CStr::from_ptr(name)) as *mut c_void).unwrap_or(std::ptr::null_mut()))
+}
+unsafe extern "C" fn on_update(ctx: *mut c_void) {   // called by mpv from any thread
+    let weak = &*(ctx as *const slint::Weak<crate::MainWindow>);
+    let _ = weak.upgrade_in_event_loop(|w| w.window().request_redraw());
+}
+
+// Minimal GL entry points to put the context in "standard defaults" for mpv (render_gl.h contract) and back for femtovg.
+struct Gl { get_i: unsafe extern "system" fn(u32, *mut i32), disable: unsafe extern "system" fn(u32), bind_fb: unsafe extern "system" fn(u32, u32), bind_vao: unsafe extern "system" fn(u32),
+    bind_buf: unsafe extern "system" fn(u32, u32), use_prog: unsafe extern "system" fn(u32), active_tex: unsafe extern "system" fn(u32), bind_tex: unsafe extern "system" fn(u32, u32),
+    pix: unsafe extern "system" fn(u32, i32), viewport: unsafe extern "system" fn(i32, i32, i32, i32), scissor: unsafe extern "system" fn(i32, i32, i32, i32),
+    dis_attr: unsafe extern "system" fn(u32), get_err: unsafe extern "system" fn() -> u32 }
+impl Gl {
+    unsafe fn load() -> Self { let g = |n: &str| { let p = get_proc(std::ptr::null_mut(), cstr(n).as_ptr()); assert!(!p.is_null(), "GL fn {n}"); p };
+        Gl { get_i: std::mem::transmute(g("glGetIntegerv")), disable: std::mem::transmute(g("glDisable")), bind_fb: std::mem::transmute(g("glBindFramebuffer")), bind_vao: std::mem::transmute(g("glBindVertexArray")),
+            bind_buf: std::mem::transmute(g("glBindBuffer")), use_prog: std::mem::transmute(g("glUseProgram")), active_tex: std::mem::transmute(g("glActiveTexture")), bind_tex: std::mem::transmute(g("glBindTexture")),
+            pix: std::mem::transmute(g("glPixelStorei")), viewport: std::mem::transmute(g("glViewport")), scissor: std::mem::transmute(g("glScissor")), dis_attr: std::mem::transmute(g("glDisableVertexAttribArray")), get_err: std::mem::transmute(g("glGetError")) } }
+    unsafe fn i(&self, p: u32) -> i32 { let mut v = 0; (self.get_i)(p, &mut v); v }
+    unsafe fn iv4(&self, p: u32) -> [i32; 4] { let mut v = [0; 4]; (self.get_i)(p, v.as_mut_ptr()); v }
+    /// Render one mpv frame into the currently bound framebuffer, isolated from femtovg's GL state.
+    unsafe fn with_mpv_state(&self, f: impl FnOnce(i32, [i32; 4])) {
+        let (fb, vp, sc) = (self.i(0x8CA6 /*FRAMEBUFFER_BINDING*/), self.iv4(0x0BA2 /*VIEWPORT*/), self.iv4(0x0C10 /*SCISSOR_BOX*/));
+        for cap in [0x0BE2u32 /*BLEND*/, 0x0C11 /*SCISSOR_TEST*/, 0x0B71 /*DEPTH*/, 0x0B90 /*STENCIL*/, 0x0B44 /*CULL*/] { (self.disable)(cap); }
+        (self.use_prog)(0); (self.bind_vao)(0); (self.bind_buf)(0x8892, 0); (self.bind_buf)(0x8893, 0);
+        for a in 0..8 { (self.dis_attr)(a); }
+        (self.active_tex)(0x84C0); (self.bind_tex)(0x0DE1, 0);
+        (self.pix)(0x0CF5 /*UNPACK_ALIGNMENT*/, 4); (self.pix)(0x0CF2 /*UNPACK_ROW_LENGTH*/, 0);
+        f(fb, vp);
+        let err = (self.get_err)(); if err != 0 { eprintln!("GL error after mpv render: 0x{err:x}"); }
+        (self.bind_fb)(0x8D40, fb as u32); (self.viewport)(vp[0], vp[1], vp[2], vp[3]); (self.scissor)(sc[0], sc[1], sc[2], sc[3]);
+        (self.active_tex)(0x84C0); (self.bind_tex)(0x0DE1, 0); (self.use_prog)(0); (self.bind_vao)(0); (self.bind_buf)(0x8892, 0);
+    }
+}
+thread_local! {
+    /// Set while the layer-shell overlay has no surface: nothing will render, so the player must release its GL objects
+    /// right away (the GL context is current on the host's pbuffer) instead of at the next frame.
+    pub(crate) static OVERLAY_HIDDEN: Cell<bool> = const { Cell::new(false) };
+    /// One-shot: the next load starts paused at this position (seconds). Used to restore an editing session after the overlay was hidden.
+    pub(crate) static RESUME_AT: Cell<Option<f64>> = const { Cell::new(None) };
+    /// The restored position the player has not reached yet; the editor playhead ignores the player until then.
+    pub(crate) static RESUME_PENDING: Cell<Option<f64>> = const { Cell::new(None) };
+}
+
+#[derive(Default)]
+struct ProbeAudio {
+    titles: HashMap<u32, String>,
+    layout: Option<AudioLayout>,
+    validated: bool,
+}
+
+impl From<ClipInfo> for ProbeAudio {
+    fn from(info: ClipInfo) -> Self {
+        Self {
+            titles: info.streams.iter().filter(|s| s.kind == shadowless_client::StreamKind::Audio)
+                .filter_map(|s| s.title().map(|t| (s.index, t.to_owned()))).collect(),
+            layout: info.audio_layout,
+            validated: true,
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct ClipRevision {
+    size: u64,
+    modified: SystemTime,
+}
+
+impl ClipRevision {
+    fn read(path: &str) -> Option<Self> {
+        let metadata = std::fs::metadata(path).ok()?;
+        Some(Self { size: metadata.len(), modified: metadata.modified().ok()? })
+    }
+}
+
+struct Mpv {
+    init: c_int,
+    h: *mut mpv_handle,
+    ctx: *mut mpv_render_context,
+    pending: Option<String>,
+    release: bool,
+    file: String,
+    props: RefCell<Props>,
+    awaiting_start: Cell<bool>,
+    retried_sw: Cell<bool>,
+    opened: std::time::Instant,
+    player_page: bool,
+    opening_pause: Option<bool>,
+    probe: Arc<Mutex<Option<ProbeAudio>>>,
+    used_probe: bool,
+    mixer: Option<Mixer>,
+    shared_mixer: Option<SharedMixer>,
+    shared_track_ids: Vec<i64>,
+    shared_prefs: HashMap<String, (Option<ClipRevision>, SharedMixerPrefs)>,
+    composition: AudioComposition,
+    preview_wav: Option<PathBuf>,
+    preview_gen: u64,
+    clip_revision: Option<ClipRevision>,
+    mixes: HashMap<String, (Option<ClipRevision>, MixPrefs)>,
+    mix_dirty: bool,
+    shared_route_dirty: bool,
+    mix_filter_failed: Cell<bool>,
+    route: Route,
+}
+
+thread_local! {
+    /// Active Compose session snapshot for `main.rs` export dispatch (`build_export_plan`).
+    static ACTIVE_COMPOSITION: RefCell<(AudioComposition, Vec<(usize, f32)>)> =
+        RefCell::new((AudioComposition::new(), Vec::new()));
+    /// UI-thread hook invoked when `dialogs::pick_audio` returns a chosen file path.
+    static IMPORT_AUDIO_HOOK: RefCell<Option<Box<dyn Fn(&MainWindow, String)>>> =
+        RefCell::new(None);
+    /// UI-thread hook invoked when a background full-mix preview WAV finishes rendering.
+    static PREVIEW_WAV_HOOK: RefCell<Option<Box<dyn Fn(&MainWindow, u64, Result<PathBuf, String>)>>> =
+        RefCell::new(None);
+}
+
+/// Build an FFmpeg export plan via `crates/media::composition::build_export_plan` when
+/// the Quick Editor has imported audio items in Compose mode.
+#[allow(dead_code)]
+pub(crate) fn active_composition_export_plan(
+    source_video: &Path,
+    output_path: &Path,
+    clip_start_ms: u64,
+    clip_end_ms: Option<u64>,
+    allow_video_stream_copy: bool,
+) -> Option<Result<FfmpegExportPlan, String>> {
+    ACTIVE_COMPOSITION.with(|cell| {
+        let guard = cell.borrow();
+        let (comp, gains) = &*guard;
+        if comp.is_empty() {
+            return None;
+        }
+        let req = CompositionExportRequest {
+            source_video: source_video.to_path_buf(),
+            output_path: output_path.to_path_buf(),
+            clip_start_ms,
+            clip_end_ms,
+            recorded_streams: gains.clone(),
+            allow_video_stream_copy,
+        };
+        Some(build_export_plan(&comp, &req).map_err(|e| format!("{e:?}")))
+    })
+}
+/// Diagnostics must not carry personal paths: clip name only, and $HOME hidden in mpv's own messages.
+fn base(p: &str) -> String { std::path::Path::new(p).file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default() }
+fn redact(s: &str) -> String { match std::env::var("HOME") { Ok(h) if h.len() > 1 => s.replace(&h, "~"), _ => s.to_owned() } }
+/// Outcome of resolving a library clip name to the file mpv must open.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum ClipPath { Ok(PathBuf), Missing(PathBuf), Invalid }
+/// `root` is the EFFECTIVE library folder (Core's, after any Settings change), never the launch option and never a display path.
+/// `name` is the library name: `clip.mp4` or `Game/clip.mp4` (one game-folder level; no hidden, empty or parent components).
+pub(crate) fn resolve_clip(root: &Path, name: &str) -> ClipPath {
+    if name.contains('\\') || name.split('/').count() > 2 || name.split('/').any(|c| c.is_empty() || c.starts_with('.')) { return ClipPath::Invalid; }
+    // a display abbreviation ("~/Videos") is not a filesystem path: libmpv would look for a folder literally named "~"
+    if root.starts_with("~") { return ClipPath::Invalid; }
+    let file = root.join(name);
+    if file.is_file() { ClipPath::Ok(file) } else { ClipPath::Missing(file) }
+}
+fn cstr(s: &str) -> CString { CString::new(s).unwrap() }
+
+/// One entry of mpv's `track-list`, copied out of the observed node.
+#[derive(Clone, Default, Debug)]
+struct TrackInfo { id: i64, audio: bool, video: bool, ff: Option<u32>, title: String }
+/// Playback volume as shown (0-100 %, linear amplitude) to mpv's `volume`, which is cubic:
+/// 50 % = -6 dB, 10 % = -20 dB. Capped at unity: the monitor level never boosts or clips.
+fn mpv_volume(percent: f32) -> f64 { 100.0 * (percent.clamp(0.0, 100.0) as f64 / 100.0).cbrt() }
+/// Last values mpv reported for the observed properties (the only source the UI thread reads).
+#[derive(Clone, Default, Debug)]
+struct Props {
+    time_pos: f64,
+    duration: f64,
+    paused: bool,
+    eof: bool,
+    seek_from_eof: bool,
+    aspect: f64,
+    video_w: i64,
+    ao: String,
+    rate: String,
+    tracks: Vec<TrackInfo>,
+    layout: Option<AudioLayout>,
+    loaded: bool,
+    failed: bool,
+    restarted: bool,
+    fail_reason: String,
+}
+const TAG_LOAD: u64 = 77;
+const TAG_MIX_FILTER: u64 = 78;
+const OBS_TIME: u64 = 1; const OBS_DUR: u64 = 2; const OBS_PAUSE: u64 = 3; const OBS_EOF: u64 = 4; const OBS_ASPECT: u64 = 5; const OBS_AO: u64 = 6; const OBS_RATE: u64 = 7; const OBS_TRACKS: u64 = 8; const OBS_VW: u64 = 9;
+const OBS_METADATA: u64 = 10;
+
+/// What the picture area should show: the clip, or an opaque cover (never the desktop behind a transparent surface).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum Preview { Ready, Loading, Failed }
+/// Pure decision (unit-tested): no decoded video yet -> covered; a load error or a load that takes too long -> Failed.
+/// `playing`: mpv reported PLAYBACK_RESTART for a clip that has a video track (first frame produced) even if `video-params` is not (yet) reported.
+pub(crate) fn preview_state(has_file: bool, video_w: i64, playing: bool, failed: bool, waited: Duration) -> Preview {
+    if has_file && (video_w > 0 || playing) && !failed { Preview::Ready }
+    else if failed || (has_file && waited > Duration::from_secs(12)) { Preview::Failed }
+    else { Preview::Loading }
+}
+
+unsafe fn node_str(n: &mpv_node) -> String { if n.format == mpv_format_MPV_FORMAT_STRING && !n.u.string.is_null() { CStr::from_ptr(n.u.string).to_string_lossy().into_owned() } else { String::new() } }
+unsafe fn node_i64(n: &mpv_node) -> Option<i64> { (n.format == mpv_format_MPV_FORMAT_INT64).then_some(n.u.int64) }
+unsafe fn parse_tracks(n: &mpv_node) -> Vec<TrackInfo> {
+    let mut out = Vec::new();
+    if n.format != mpv_format_MPV_FORMAT_NODE_ARRAY || n.u.list.is_null() { return out; }
+    let list = &*n.u.list;
+    for i in 0..list.num.max(0) as usize {
+        let e = &*list.values.add(i);
+        if e.format != mpv_format_MPV_FORMAT_NODE_MAP || e.u.list.is_null() { continue; }
+        let m = &*e.u.list; let mut t = TrackInfo::default();
+        for j in 0..m.num.max(0) as usize {
+            let key = CStr::from_ptr(*m.keys.add(j)).to_string_lossy(); let v = &*m.values.add(j);
+            match key.as_ref() {
+                "type" => { let ty = node_str(v); t.audio = ty == "audio"; t.video = ty == "video"; }
+                "id" => t.id = node_i64(v).unwrap_or(-1),
+                "ff-index" => t.ff = node_i64(v).and_then(|x| u32::try_from(x).ok()),
+                "title" => t.title = node_str(v),
+                _ => {}
+            }
+        }
+        out.push(t);
+    }
+    out
+}
+
+unsafe fn parse_audio_layout(node: &mpv_node) -> Option<AudioLayout> {
+    if node.format != mpv_format_MPV_FORMAT_NODE_MAP || node.u.list.is_null() { return None; }
+    let map = &*node.u.list;
+    for i in 0..map.num.max(0) as usize {
+        if CStr::from_ptr(*map.keys.add(i)).to_bytes().eq_ignore_ascii_case(b"shadowless_audio_layout") {
+            return AudioLayout::from_tag(&node_str(&*map.values.add(i)));
+        }
+    }
+    None
+}
+
+/// Pure gating decision for running the shared mixer & standalone duration sync in the editor tick.
+pub(crate) fn should_run_editor_mixer_tick(
+    page: &str,
+    pending_none: bool,
+    has_file: bool,
+    loaded: bool,
+) -> bool {
+    page == "editor" && pending_none && has_file && loaded
+}
+
+/// Pure gating decision: when `SharedMixer` is active in the Quick Editor, the legacy
+/// `editor-tracks` monitoring loop must NOT overwrite `aid`/`lavfi-complex` with `Route::Silent`.
+pub(crate) fn should_use_legacy_editor_tracks_route(
+    has_shared_mixer: bool,
+    editor_tracks_len: usize,
+) -> bool {
+    !has_shared_mixer && editor_tracks_len > 0
+}
+
+/// Pure helper (unit-tested): map `MpvMixRoute` from `SharedMixer` onto `Route` so
+/// `apply_shared_route` goes through `Mpv::apply_audio` (handling mpv reloads for `lavfi-complex`).
+pub(crate) fn route_from_shared_mix(route: MpvMixRoute, track_ids: &[i64]) -> Route {
+    match route {
+        MpvMixRoute::Silent => Route::Silent,
+        MpvMixRoute::DirectTrack(aid) => Route::Direct(aid),
+        MpvMixRoute::LavfiComplex(graph) => Route::Graph {
+            graph,
+            fallback: track_ids.first().copied().unwrap_or(1),
+        },
+    }
+}
+
+/// Pure gating decision for `Mpv::update_mixer`:
+/// Build the mixer immediately once mpv reports `loaded` + audio tracks (no 3 s stall in standalone
+/// mode), do not rebuild on every tick while still waiting for an optional Core/ffprobe result, and
+/// upgrade once if a validated probe arrives later.
+pub(crate) fn should_update_mixer(
+    loaded: bool,
+    has_tracks: bool,
+    has_mixer: bool,
+    has_probe: bool,
+    used_probe: bool,
+) -> bool {
+    if !loaded || !has_tracks || used_probe {
+        return false;
+    }
+    !has_mixer || has_probe
+}
+
+impl Mpv {
+    unsafe fn new(configure: impl FnOnce(&dyn Fn(&str, &str))) -> Self {
+        let h = mpv_create();
+        let set = |k: &str, v: &str| { mpv_set_option_string(h, cstr(k).as_ptr(), cstr(v).as_ptr()); };
+        set("keep-open", "yes"); set("terminal", "no"); set("audio-display", "no"); set("background", "color"); set("background-color", "#00000000");
+        set("volume-max", "200");
+        configure(&set);
+        let init = mpv_initialize(h);
+        if init >= 0 { mpv_request_log_messages(h, c"warn".as_ptr());
+            for (id, name, fmt) in [(OBS_TIME, "time-pos", mpv_format_MPV_FORMAT_DOUBLE), (OBS_DUR, "duration", mpv_format_MPV_FORMAT_DOUBLE), (OBS_PAUSE, "pause", mpv_format_MPV_FORMAT_FLAG),
+                (OBS_EOF, "eof-reached", mpv_format_MPV_FORMAT_FLAG), (OBS_ASPECT, "video-params/aspect", mpv_format_MPV_FORMAT_DOUBLE), (OBS_AO, "current-ao", mpv_format_MPV_FORMAT_STRING),
+                (OBS_RATE, "audio-params/samplerate", mpv_format_MPV_FORMAT_STRING), (OBS_TRACKS, "track-list", mpv_format_MPV_FORMAT_NODE), (OBS_VW, "video-params/w", mpv_format_MPV_FORMAT_INT64),
+                (OBS_METADATA, "metadata", mpv_format_MPV_FORMAT_NODE)] {
+                mpv_observe_property(h, id, cstr(name).as_ptr(), fmt);
+            }
+        }
+        Mpv {
+            init, h, ctx: std::ptr::null_mut(), pending: None, release: false,
+            file: String::new(), props: RefCell::new(Props::default()),
+            awaiting_start: Cell::new(false), retried_sw: Cell::new(false),
+            opened: std::time::Instant::now(), player_page: false, opening_pause: None,
+            probe: Default::default(), used_probe: false, mixer: None,
+            shared_mixer: None, shared_track_ids: Vec::new(), shared_prefs: HashMap::new(),
+            composition: AudioComposition::new(),
+            preview_wav: None,
+            preview_gen: 0,
+            clip_revision: None, mixes: HashMap::new(),
+            mix_dirty: false, shared_route_dirty: false, mix_filter_failed: Cell::new(false), route: Route::Silent,
+        }
+    }
+    /// GL context must be current (called from the rendering notifier).
+    unsafe fn create_ctx(&mut self, weak_ptr: *mut c_void) -> bool {
+        if !self.ctx.is_null() { return true; }
+        if self.init < 0 { return false; }
+        let mut gl = mpv_opengl_init_params { get_proc_address: Some(get_proc), get_proc_address_ctx: std::ptr::null_mut() };
+        let mut adv: c_int = 1;
+        let mut p = [mpv_render_param { type_: mpv_render_param_type_MPV_RENDER_PARAM_API_TYPE, data: c"opengl".as_ptr() as *mut c_void },
+            mpv_render_param { type_: mpv_render_param_type_MPV_RENDER_PARAM_OPENGL_INIT_PARAMS, data: &mut gl as *mut _ as *mut c_void },
+            mpv_render_param { type_: mpv_render_param_type_MPV_RENDER_PARAM_ADVANCED_CONTROL, data: &mut adv as *mut _ as *mut c_void },
+            mpv_render_param { type_: mpv_render_param_type_MPV_RENDER_PARAM_INVALID, data: std::ptr::null_mut() }];
+        let rc = mpv_render_context_create(&mut self.ctx, self.h, p.as_mut_ptr());
+        if rc < 0 { self.ctx = std::ptr::null_mut(); return false; }
+        if !self.ctx.is_null() { mpv_render_context_set_update_callback(self.ctx, Some(on_update), weak_ptr); }
+        !self.ctx.is_null()
+    }
+    /// Frees every GL object mpv created (textures, FBOs, hwdec surfaces). GL context must be current.
+    unsafe fn free_ctx(&mut self) {
+        if self.ctx.is_null() { return; }
+        mpv_render_context_set_update_callback(self.ctx, None, std::ptr::null_mut());
+        mpv_render_context_free(self.ctx); self.ctx = std::ptr::null_mut(); self.release = false;
+        #[cfg(target_os = "linux")] libc::malloc_trim(0);   // hand freed decoder/GL staging memory back to the OS (measured in soak test). Windows: no glibc arena; HeapSetInformation/low-fragmentation heap is the CRT default.
+    }
+    unsafe fn cmd(&self, args: &[&str]) { let c: Vec<CString> = args.iter().map(|a| cstr(a)).collect(); let mut p: Vec<*const c_char> = c.iter().map(|x| x.as_ptr()).collect(); p.push(std::ptr::null()); mpv_command_async(self.h, 0, p.as_mut_ptr()); }
+    /// Asynchronous: never blocks on mpv's core thread (see the module note).
+    unsafe fn set_str(&self, k: &str, v: &str) { self.set_str_tagged(k, v, 0); }
+    unsafe fn set_str_tagged(&self, k: &str, v: &str, tag: u64) -> c_int {
+        let (k, v) = (cstr(k), cstr(v));
+        let mut p = v.as_ptr() as *mut c_char;
+        mpv_set_property_async(self.h, tag, k.as_ptr(), mpv_format_MPV_FORMAT_STRING, &mut p as *mut *mut c_char as *mut c_void)
+    }
+    /// Loads `file`, honouring a one-shot resume position (paused there); otherwise starts at the beginning, playing.
+    unsafe fn start_load(&mut self, file: &str) {
+        let resume = RESUME_AT.with(|r| r.take());
+        RESUME_PENDING.with(|r| r.set(resume));
+        self.set_str("lavfi-complex", "");
+        self.set_str("audio-files", "");
+        // Hold the picture at the start until the clip's inclusion defaults are known.
+        self.set_str("aid", "no");
+        self.set_str("start", &resume.map_or_else(|| "none".to_owned(), |t| format!("{t}")));
+        self.file = file.to_owned();
+        self.route = Route::Silent;
+        self.mix_dirty = self.mixer.is_some();
+        self.shared_route_dirty = self.shared_mixer.is_some();
+        self.mix_filter_failed.set(false);
+        { let mut c = self.props.borrow_mut(); let paused = c.paused; *c = Props { paused, ..Props::default() }; }   // nothing of the previous clip may be shown or read
+        self.opened = std::time::Instant::now(); self.awaiting_start.set(true);   // property events of the previous clip still in the queue are ignored until START_FILE
+        // a clip that needed the software retry must not make every later clip software-decoded
+        self.retried_sw.set(false); self.set_str("hwdec", &std::env::var("SHADOWLESS_HWDEC").unwrap_or("auto-safe".into()));
+        eprintln!("player: load {}", base(file));
+        self.opening_pause = self.player_page.then_some(resume.is_some());
+        self.pause(self.player_page || resume.is_some());
+        self.load_cmd(file);
+    }
+    /// `loadfile` with a reply tag so that a refused command is noticed (COMMAND_REPLY) instead of leaving the preview waiting forever.
+    unsafe fn load_cmd(&self, file: &str) { let c = [cstr("loadfile"), cstr(file)]; let mut p: Vec<*const c_char> = c.iter().map(|x| x.as_ptr()).collect(); p.push(std::ptr::null()); mpv_command_async(self.h, TAG_LOAD, p.as_mut_ptr()); }
+    unsafe fn pause(&self, p: bool) {
+        let mut v: c_int = p as c_int; mpv_set_property_async(self.h, 0, c"pause".as_ptr(), mpv_format_MPV_FORMAT_FLAG, &mut v as *mut c_int as *mut c_void);
+        self.props.borrow_mut().paused = p;   // optimistic: the observed value confirms it
+    }
+    unsafe fn toggle_player_pause(&mut self) -> bool {
+        let paused = !self.is_paused();
+        if self.opening_pause.is_some() {
+            self.opening_pause = Some(paused);
+        } else {
+            let rewind = {
+                let mut props = self.props.borrow_mut();
+                !paused && props.eof && !std::mem::take(&mut props.seek_from_eof)
+            };
+            // keep-open can re-pause at EOF before mpv publishes the unpause.
+            if rewind {
+                self.seek_player(0.0);
+            }
+            self.pause(paused);
+        }
+        paused
+    }
+    unsafe fn seek_player(&self, seconds: f64) {
+        self.seek_to(seconds, "absolute");
+    }
+    unsafe fn seek_to(&self, seconds: f64, mode: &str) {
+        let mut props = self.props.borrow_mut();
+        let cur = props.time_pos;
+        props.seek_from_eof = props.eof && seconds < props.duration;
+        eprintln!("player: seek target={seconds:.3}s mode={mode} cur_time_pos={cur:.3}s");
+        self.cmd(&["seek", &seconds.to_string(), mode]);
+    }
+    /// Drains mpv's event queue without blocking and updates the cached properties.
+    unsafe fn pump(&self) {
+        if self.init < 0 { return; }
+        // START_FILE of the current load never came (the load was refused or lost): stop ignoring property events.
+        if self.awaiting_start.get() && self.opened.elapsed() > Duration::from_millis(1500) { eprintln!("player: no START_FILE 1.5 s after the load; reading properties anyway"); self.awaiting_start.set(false); }
+        loop {
+            let ev = &*mpv_wait_event(self.h, 0.0);
+            match ev.event_id {
+                id if id == mpv_event_id_MPV_EVENT_NONE => break,
+                id if id == mpv_event_id_MPV_EVENT_SHUTDOWN => break,
+                id if id == mpv_event_id_MPV_EVENT_START_FILE => { eprintln!("player: START_FILE"); self.awaiting_start.set(false); let mut c = self.props.borrow_mut(); let paused = c.paused; *c = Props { paused, ..Props::default() }; }
+                id if id == mpv_event_id_MPV_EVENT_END_FILE => {
+                    let e = &*(ev.data as *const mpv_event_end_file);
+                    let why = if e.error < 0 { CStr::from_ptr(mpv_error_string(e.error)).to_string_lossy().into_owned() } else { String::new() };
+                    eprintln!("player: END_FILE reason={} error={:?}", e.reason, why);
+                    if e.reason == mpv_end_file_reason_MPV_END_FILE_REASON_ERROR {
+                        if !self.retried_sw.get() && !self.file.is_empty() && Path::new(&self.file).is_file() {
+                            // first failure of this clip: retry once with software decoding (a hardware-decoder failure must not end the preview)
+                            self.retried_sw.set(true); eprintln!("player: retrying with hwdec=no");
+                            self.set_str("hwdec", "no"); self.awaiting_start.set(true); self.load_cmd(&self.file);
+                        } else { let mut c = self.props.borrow_mut(); c.failed = true; c.fail_reason = if Path::new(&self.file).is_file() { format!("end-file error: {why}") } else { "file not found in the library folder".into() }; }
+                    }
+                }
+                id if id == mpv_event_id_MPV_EVENT_FILE_LOADED => {
+                    eprintln!("player: FILE_LOADED");
+                    if !self.awaiting_start.get() { self.props.borrow_mut().loaded = true; }
+                }
+                id if id == mpv_event_id_MPV_EVENT_SET_PROPERTY_REPLY && ev.reply_userdata == TAG_MIX_FILTER => {
+                    self.mix_filter_failed.set(ev.error < 0);
+                }
+                id if id == mpv_event_id_MPV_EVENT_PLAYBACK_RESTART => { eprintln!("player: PLAYBACK_RESTART"); if !self.awaiting_start.get() { self.props.borrow_mut().restarted = true; } }
+                id if id == mpv_event_id_MPV_EVENT_COMMAND_REPLY => {
+                    if ev.error < 0 && ev.reply_userdata == TAG_LOAD {
+                        let why = CStr::from_ptr(mpv_error_string(ev.error)).to_string_lossy().into_owned();
+                        eprintln!("player: loadfile refused: {why}");
+                        let mut c = self.props.borrow_mut(); c.failed = true; c.fail_reason = format!("loadfile refused: {why}");
+                    }
+                }
+                id if id == mpv_event_id_MPV_EVENT_LOG_MESSAGE => {
+                    static LOGGED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+                    if LOGGED.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 200 {
+                        let m = &*(ev.data as *const mpv_event_log_message);
+                        eprintln!("mpv[{}] {}", CStr::from_ptr(m.prefix).to_string_lossy(), redact(CStr::from_ptr(m.text).to_string_lossy().trim_end()));
+                    }
+                }
+                id if id == mpv_event_id_MPV_EVENT_PROPERTY_CHANGE && !self.awaiting_start.get() => {
+                    let pr = &*(ev.data as *const mpv_event_property);
+                    let none = pr.format == mpv_format_MPV_FORMAT_NONE || pr.data.is_null();
+                    let mut c = self.props.borrow_mut();
+                    match ev.reply_userdata {
+                        OBS_TIME => c.time_pos = if none { 0.0 } else { *(pr.data as *const f64) },
+                        OBS_DUR => c.duration = if none { 0.0 } else { *(pr.data as *const f64) },
+                        OBS_PAUSE => if !none { c.paused = *(pr.data as *const c_int) != 0 },
+                        OBS_EOF => {
+                            c.eof = !none && *(pr.data as *const c_int) != 0;
+                            c.seek_from_eof = false;
+                        }
+                        OBS_ASPECT => c.aspect = if none { 0.0 } else { *(pr.data as *const f64) },
+                        OBS_VW => c.video_w = if none { 0 } else { *(pr.data as *const i64) },
+                        OBS_AO => c.ao = if none { String::new() } else { let p = *(pr.data as *const *const c_char); if p.is_null() { String::new() } else { CStr::from_ptr(p).to_string_lossy().into_owned() } },
+                        OBS_RATE => c.rate = if none { String::new() } else { let p = *(pr.data as *const *const c_char); if p.is_null() { String::new() } else { CStr::from_ptr(p).to_string_lossy().into_owned() } },
+                        OBS_TRACKS => c.tracks = if none { Vec::new() } else { parse_tracks(&*(pr.data as *const mpv_node)) },
+                        OBS_METADATA => c.layout = if none { None } else { parse_audio_layout(&*(pr.data as *const mpv_node)) },
+                        _ => {}
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    fn time_pos(&self) -> f64 { self.props.borrow().time_pos }
+    fn duration(&self) -> f64 { self.props.borrow().duration }
+    fn preview(&self) -> Preview { let c = self.props.borrow(); preview_state(!self.file.is_empty(), c.video_w, c.restarted && c.tracks.iter().any(|t| t.video), c.failed, self.opened.elapsed()) }
+    fn update_mixer(&mut self, ui: &MainWindow) {
+        // A fresh slot per clip prevents a late probe from modifying a later clip.
+        // Try-lock keeps even the metadata handoff non-blocking on the UI thread.
+        let Ok(probe) = self.probe.try_lock() else { return };
+        let props = self.props.borrow();
+        if !should_update_mixer(
+            props.loaded,
+            !props.tracks.is_empty(),
+            self.mixer.is_some(),
+            probe.is_some(),
+            self.used_probe,
+        ) {
+            return;
+        }
+        let mut tracks = props.tracks.iter().filter(|t| t.audio && t.id > 0).collect::<Vec<_>>();
+        if tracks.iter().all(|t| t.ff.is_some()) {
+            tracks.sort_by_key(|t| t.ff);
+        }
+        // Core validates the map against actual stream titles. The observed clip tag covers standalone playback.
+        let layout = match probe.as_ref() {
+            Some(p) if p.validated => p.layout.as_ref(),
+            _ => props.layout.as_ref(),
+        };
+        let tracks: Vec<Track> = tracks.into_iter().map(|t| {
+            let title = t.ff.and_then(|ff| probe.as_ref()?.titles.get(&ff))
+                .cloned().unwrap_or_else(|| t.title.clone());
+            Track { id: t.id, title }
+        }).collect();
+        let descriptors: Vec<TrackDescriptor> = tracks
+            .iter()
+            .enumerate()
+            .map(|(ordinal, t)| TrackDescriptor { ordinal, title: t.title.clone() })
+            .collect();
+        self.shared_track_ids = tracks.iter().map(|t| t.id).collect();
+        let mut shared = SharedMixer::from_tracks(
+            &descriptors,
+            layout.map(|l| l as &dyn crate::mixer::AudioLayoutSource),
+        );
+        if let Some((_, saved)) = self
+            .shared_prefs
+            .get(&self.file)
+            .filter(|(rev, _)| *rev == self.clip_revision)
+        {
+            shared.apply_prefs(saved);
+        }
+        sync_shared_mixer_ui(ui, &shared);
+        sync_imported_audio_ui(ui, &self.composition, Some(&shared), self.shared_track_ids.len());
+        self.shared_mixer = Some(shared);
+        // A replacement export can reassign physical track ordinals under the same filename.
+        let prefs = self.mixes.get(&self.file).filter(|(revision, _)| *revision == self.clip_revision)
+            .map(|(_, prefs)| prefs.clone()).unwrap_or_default();
+        let mixer = Mixer::new(tracks, layout, prefs);
+        show_mixer(ui, &mixer);
+        self.mixer = Some(mixer);
+        self.used_probe = probe.is_some();
+        self.mix_dirty = true;
+        self.shared_route_dirty = true;
+    }
+
+    /// A change to the complex graph needs a reload to keep the picture visible.
+    /// Native single-track selections can be switched in place.
+    unsafe fn apply_audio(&mut self, next: Route) {
+        if self.file.is_empty() { return; }
+        let opening_pause = self.opening_pause.take();
+        if next == self.route {
+            if let Some(paused) = opening_pause { self.pause(paused); }
+            return;
+        }
+        let needs_reload = matches!(next, Route::Graph { .. }) || matches!(self.route, Route::Graph { .. });
+        let aid = match next { Route::Direct(id) => id.to_string(), _ => "no".into() };
+        // keep-open leaves a finished clip paused at its end: a track change then replays it.
+        let ended = self.props.borrow().eof;
+        self.mix_filter_failed.set(false);
+        if needs_reload {
+            let pos = if ended { 0.0 } else { self.time_pos().max(0.0) };
+            let paused = opening_pause.unwrap_or_else(|| !ended && self.is_paused());
+            self.props.borrow_mut().loaded = false;
+            self.cmd(&["stop"]);
+            match &next {
+                Route::Graph { graph, .. } => {
+                    let rc = self.set_str_tagged("lavfi-complex", graph, TAG_MIX_FILTER);
+                    self.mix_filter_failed.set(rc < 0);
+                }
+                _ => self.set_str("lavfi-complex", ""),
+            }
+            self.set_str("aid", &aid);
+            // A route reload is a fresh load: restart the preview timeout, or a reload made >12 s
+            // after opening reports "preview failed" until FILE_LOADED arrives.
+            self.opened = std::time::Instant::now();
+            self.cmd(&["loadfile", &self.file, "replace", "-1", &format!("start={pos:.3},pause={}", if paused { "yes" } else { "no" })]);
+        } else {
+            self.set_str("aid", &aid);
+            if let Some(paused) = opening_pause {
+                self.pause(paused);
+            } else if ended {
+                self.cmd(&["seek", "0", "absolute"]);
+                self.pause(false);
+            }
+        }
+        self.route = next;
+    }
+    fn is_paused(&self) -> bool { self.opening_pause.unwrap_or_else(|| self.props.borrow().paused) }
+}
+
+fn show_mixer(ui: &MainWindow, mixer: &Mixer) {
+    let rows = mixer.rows().into_iter().map(|r| PlayerMixRow {
+        label: r.label.into(),
+        ordinal: r.ordinal.map_or(0, |n| (n + 1) as i32),
+        group: r.ordinal.is_none(),
+        grouped: r.ordinal.is_none() || mixer.grouped(),
+        enabled: r.enabled,
+        open: r.level.open,
+        muted: r.level.mute,
+        solo: r.level.solo,
+        gain: r.level.gain,
+    }).collect::<Vec<_>>();
+    ui.set_player_mix_rows(ModelRc::new(VecModel::from(rows)));
+    ui.set_player_overlap(mixer.overlapping());
+}
+
+fn sync_shared_mixer_ui(ui: &MainWindow, mixer: &SharedMixer) {
+    let rows = mixer
+        .visible_rows()
+        .into_iter()
+        .map(|r| SharedMixerRow {
+            id: r.id.into(),
+            label: r.label.into(),
+            detail: r.detail.into(),
+            is_group: r.is_group,
+            indented: r.indented,
+            expandable: r.expandable,
+            expanded: r.expanded,
+            volume: r.volume,
+            muted: r.muted,
+            effectively_muted: r.effectively_muted,
+            stream_ordinal: r.stream_ordinal,
+        })
+        .collect::<Vec<_>>();
+    ui.set_shared_mixer_rows(ModelRc::new(VecModel::from(rows)));
+    ui.set_shared_mixer_master_volume(mixer.master_volume);
+    ui.set_shared_mixer_master_muted(mixer.master_muted);
+    ui.set_shared_mixer_limiter_active(mixer.needs_limiter());
+}
+
+fn sync_imported_audio_ui(ui: &MainWindow, comp: &AudioComposition, mixer: Option<&SharedMixer>, track_count: usize) {
+    let rows = comp
+        .items()
+        .iter()
+        .map(|item| {
+            let label = item
+                .source_path
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_else(|| "Audio".to_string());
+            let dur = item.trimmed_duration_ms().unwrap_or(2_000) as f32;
+            ImportedAudioRow {
+                id: item.id as i32,
+                label: label.into(),
+                start_ms: item.timeline_start_ms as f32,
+                duration_ms: dur,
+                in_trim_ms: item.in_trim_ms as f32,
+                out_trim_ms: item.out_trim_ms.unwrap_or(0) as f32,
+                volume: item.volume,
+                muted: item.muted,
+                fade_in_ms: item.fade_in_ms as f32,
+                fade_out_ms: item.fade_out_ms as f32,
+            }
+        })
+        .collect::<Vec<_>>();
+    ui.set_imported_audio(ModelRc::new(VecModel::from(rows)));
+
+    // Keep ACTIVE_COMPOSITION snapshot updated for export (`build_export_plan`).
+    let gains: Vec<(usize, f32)> = (0..track_count)
+        .map(|ord| {
+            let g = mixer.map_or(1.0, |m| m.effective_stream_gain(ord));
+            (ord, g)
+        })
+        .collect();
+    ACTIVE_COMPOSITION.with(|cell| {
+        *cell.borrow_mut() = (comp.clone(), gains);
+    });
+}
+
+/// Probe an imported audio file's duration in milliseconds via `ffprobe` (best-effort).
+fn probe_audio_duration_ms(path: &str) -> Option<u64> {
+    let out = std::process::Command::new("ffprobe")
+        .args([
+            "-v", "error", "-show_entries", "format=duration",
+            "-of", "default=noprint_wrappers=1:nokey=1", path,
+        ])
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let secs: f64 = String::from_utf8_lossy(&out.stdout).trim().parse().ok()?;
+    if secs.is_finite() && secs > 0.0 {
+        Some((secs * 1000.0).round() as u64)
+    } else {
+        None
+    }
+}
+
+/// Pure helper (unit-tested): choose the mpv seek mode for Quick Editor seeks.
+/// When a Compose preview WAV (`audio-files` + `lavfi-complex`) is active, use `"absolute"`
+/// (matching mpv IPC `seek <t> absolute`) so mpv flushes and re-aligns the external audio track
+/// cleanly instead of hr-seeking with stale lavfi audio buffers.
+pub(crate) fn editor_seek_mode(has_compose_preview: bool) -> &'static str {
+    if has_compose_preview {
+        "absolute"
+    } else {
+        "absolute+exact"
+    }
+}
+
+/// Pure helper (unit-tested): build an mpv `lavfi-complex` filtergraph combining recorded
+/// `SharedMixer` streams (`recorded_aids`) with a single pre-rendered timeline-aligned preview WAV
+/// (`aid` = `max(recorded_aids) + 1`). No `atrim`/`adelay` is applied on the external track because
+/// the pre-rendered WAV already has time 0 == clip time 0, so seeks stay in sync automatically.
+pub(crate) fn build_compose_lavfi(
+    mixer: &SharedMixer,
+    recorded_aids: &[i64],
+    has_preview_wav: bool,
+) -> Option<String> {
+    if !has_preview_wav {
+        return None;
+    }
+
+    let mut chains = Vec::new();
+    let mut labels = Vec::new();
+    for (ord, &aid) in recorded_aids.iter().enumerate() {
+        let g = mixer.effective_stream_gain(ord);
+        if g > 0.0001 {
+            let lbl = format!("[rec{ord}]");
+            chains.push(format!("[aid{aid}]volume={g:.4}{lbl}"));
+            labels.push(lbl);
+        }
+    }
+    let preview_aid = recorded_aids.iter().copied().max().unwrap_or(0) + 1;
+    chains.push(format!("[aid{preview_aid}]anull[imp0]"));
+    labels.push("[imp0]".to_string());
+
+    if labels.len() == 1 {
+        chains.push(format!("{}alimiter=limit=0.95:attack=5:release=50[ao]", labels[0]));
+    } else {
+        chains.push(format!(
+            "{}amix=inputs={}:duration=longest:dropout_transition=0:normalize=0,alimiter=limit=0.95:attack=5:release=50[ao]",
+            labels.concat(),
+            labels.len()
+        ));
+    }
+    Some(chains.join(";"))
+}
+
+fn preview_wav_path_for_hash(hash: u64) -> PathBuf {
+    let dir = std::env::temp_dir().join("shadowless-compose-preview");
+    let _ = std::fs::create_dir_all(&dir);
+    dir.join(format!("compose-{hash:016x}.wav"))
+}
+
+fn cleanup_stale_preview_wavs(keep: Option<&Path>) {
+    let dir = std::env::temp_dir().join("shadowless-compose-preview");
+    let Ok(entries) = std::fs::read_dir(&dir) else { return };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if keep.is_some_and(|k| k == path) {
+            continue;
+        }
+        if path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|n| n.starts_with("compose-") && n.ends_with(".wav"))
+        {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+}
+
+/// Apply `SharedMixer::mpv_route` (or, when audible Compose imported items exist, reuse or
+/// off-thread pre-render a content-hashed full-mix preview WAV and play it as `aid=<external>`
+/// with NO `lavfi-complex` so seek, pause, and speed stay natively synchronized in mpv).
+unsafe fn apply_shared_route(m: &mut Mpv, ui: Option<&MainWindow>) {
+    let Some(mixer) = &m.shared_mixer else { return };
+    let dur_ms = (m.duration().max(0.0) * 1000.0).round() as u64;
+    let recorded_gains: Vec<(usize, f32)> = (0..m.shared_track_ids.len())
+        .map(|ord| (ord, mixer.effective_stream_gain(ord)))
+        .collect();
+
+    if !m.file.is_empty() {
+        let hash = composition_preview_hash(&m.composition, Path::new(&m.file), dur_ms, &recorded_gains);
+        let next_wav = preview_wav_path_for_hash(hash);
+        if let Some(args) = build_full_mix_preview_wav_plan(
+            &m.composition,
+            Path::new(&m.file),
+            dur_ms,
+            &recorded_gains,
+            &next_wav,
+        ) {
+            m.preview_gen = m.preview_gen.wrapping_add(1);
+            let gen = m.preview_gen;
+            let weak = ui.map(|u| u.as_weak());
+            // G2 cache hit: reuse identical content-hashed WAV without re-rendering.
+            if next_wav.is_file() {
+                eprintln!("player: reusing cached compose preview wav: {}", next_wav.display());
+                cleanup_stale_preview_wavs(Some(&next_wav));
+                if let Some(weak) = weak {
+                    let _ = slint::invoke_from_event_loop(move || {
+                        if let Some(u) = weak.upgrade() {
+                            PREVIEW_WAV_HOOK.with(|hook| {
+                                if let Some(f) = hook.borrow().as_ref() {
+                                    f(&u, gen, Ok(next_wav));
+                                }
+                            });
+                        }
+                    });
+                }
+                return;
+            }
+            // Keep the previous WAV playing while the new full-mix WAV renders off the UI thread.
+            std::thread::spawn(move || {
+                let started = std::time::Instant::now();
+                let status = std::process::Command::new("ffmpeg").args(&args).status();
+                let elapsed_ms = started.elapsed().as_secs_f64() * 1000.0;
+                let result = match status {
+                    Ok(s) if s.success() => {
+                        eprintln!(
+                            "player: full-mix preview wav rendered in {elapsed_ms:.1} ms: {}",
+                            next_wav.display()
+                        );
+                        cleanup_stale_preview_wavs(Some(&next_wav));
+                        Ok(next_wav)
+                    }
+                    other => {
+                        let _ = std::fs::remove_file(&next_wav);
+                        Err(format!("ffmpeg full-mix preview failed after {elapsed_ms:.1} ms: {other:?}"))
+                    }
+                };
+                if let Some(weak) = weak {
+                    let _ = slint::invoke_from_event_loop(move || {
+                        if let Some(u) = weak.upgrade() {
+                            PREVIEW_WAV_HOOK.with(|hook| {
+                                if let Some(f) = hook.borrow().as_ref() {
+                                    f(&u, gen, result);
+                                }
+                            });
+                        }
+                    });
+                }
+            });
+            return;
+        }
+    }
+
+    m.preview_gen = m.preview_gen.wrapping_add(1);
+    m.preview_wav = None;
+    cleanup_stale_preview_wavs(None);
+    m.set_str("audio-files", "");
+    let route = route_from_shared_mix(mixer.mpv_route(&m.shared_track_ids), &m.shared_track_ids);
+    m.apply_audio(route);
+}
+
+/// Whether libmpv and everything it imports can be loaded. Windows delay-loads libmpv-2.dll (see build.rs), so this
+/// must succeed before the first libmpv call; elsewhere libmpv is a normal dependency and always present.
+pub fn available() -> Result<(), String> {
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::System::LibraryLoader::{LoadLibraryExW, LOAD_LIBRARY_SEARCH_DEFAULT_DIRS};
+        let name: Vec<u16> = "libmpv-2.dll\0".encode_utf16().collect();
+        // SAFETY: a NUL-terminated wide string; the module stays loaded for the delay-load helper to reuse.
+        let module = unsafe { LoadLibraryExW(name.as_ptr(), std::ptr::null_mut(), LOAD_LIBRARY_SEARCH_DEFAULT_DIRS) };
+        if module.is_null() {
+            return Err(format!("libmpv-2.dll could not be loaded ({})", std::io::Error::last_os_error()));
+        }
+    }
+    Ok(())
+}
+
+/// Wires the player page: open (by clip file name in `clips_dir`), pause, seek, leave.
+pub fn attach(ui: &MainWindow, clips_dir: Option<PathBuf>, core: Option<PathBuf>) -> slint::Timer {
+    unsafe { libc::setlocale(libc::LC_NUMERIC, c"C".as_ptr()) }; // libmpv refuses other numeric locales
+    let mpv = Rc::new(RefCell::new(unsafe { Mpv::new(|set| {
+        set("vo", "libmpv");
+        // Recordings exclude the player by this name (Linux); Windows excludes it by process.
+        set("audio-client-name", shadowless_client::OWN_PLAYER_AUDIO_NAME);
+        if let Ok(path) = std::env::var("SHADOWLESS_MPV_LOG") {
+            set("msg-level", "all=v");
+            set("log-file", &path);
+        }
+        set("hwdec", &std::env::var("SHADOWLESS_HWDEC").unwrap_or("auto-safe".into()));
+        set("ao", &std::env::var("SHADOWLESS_AO").unwrap_or(if cfg!(windows) { "wasapi,null" } else { "pipewire,null" }.into()));
+    }) }));
+    let weak_ptr = Box::into_raw(Box::new(ui.as_weak())) as *mut c_void;
+    {
+        let mpv = mpv.clone();
+        let last_size = Cell::new((0u32, 0u32, false));
+        // Editor video hole reported by the page (window logical px); None until the page reports it or after leaving the editor.
+        let video_rect: Rc<Cell<Option<crate::video_geometry::Rect>>> = Rc::new(Cell::new(None));
+        { let rect = video_rect.clone(); let w = ui.as_weak(); ui.on_editor_video_rect(move |x, y, ww, h| {
+            let next = Some((x, y, ww, h));
+            if rect.get() != next { rect.set(next); if let Some(u) = w.upgrade() { u.window().request_redraw(); } }
+        }); }
+        let last_rect: Cell<Option<crate::video_geometry::Rect>> = Cell::new(None);
+        let gl_holder: RefCell<Option<Gl>> = RefCell::new(None);
+        let w = ui.as_weak();
+        ui.window().set_rendering_notifier(move |state, api| {
+            // The resolver reference is only valid during this call: refresh it on every notification.
+            if let slint::GraphicsAPI::NativeOpenGL { get_proc_address } = api {
+                GPA.with(|g| g.set(Some(unsafe { std::mem::transmute::<&dyn Fn(&CStr) -> *const c_void, *const dyn Fn(&CStr) -> *const c_void>(get_proc_address) })));
+            }
+            match state {
+                slint::RenderingState::RenderingSetup => unsafe { *gl_holder.borrow_mut() = Some(Gl::load()); },
+                slint::RenderingState::BeforeRendering => unsafe {
+                    let Some(ui) = w.upgrade() else { return };
+                    let page = ui.get_page(); let on_editor = page == "editor"; let on_player = page == "player" || on_editor;
+                    {
+                        let mut m = mpv.borrow_mut();
+                        if m.ctx.is_null() {
+                            // A load requested before the user left must not start (and play) on a page that has no player.
+                            if !on_player { m.pending = None; }
+                            if let Some(f) = m.pending.take() {
+                                if m.create_ctx(weak_ptr) {
+                                    // Reset cached margin geometry so a recreated mpv context always applies margins on frame 0.
+                                    last_size.set((0, 0, false));
+                                    m.start_load(&f);
+                                    ui.set_player_error("".into());
+                                }
+                                else { ui.set_player_error("Playback is unavailable: libmpv could not start its OpenGL renderer.".into()); }
+                            }
+                        } else if m.release && !on_player { m.free_ctx(); }
+                    }
+                    let m = mpv.borrow();
+                    let glb = gl_holder.borrow();
+                    if let (Some(gl), false, true) = (glb.as_ref(), m.ctx.is_null(), on_player) {
+                        let size = ui.window().size();
+                        let scale = ui.window().scale_factor();
+                        let hole = video_rect.get();
+                        if last_size.get() != (size.width, size.height, on_editor) || last_rect.get() != hole {
+                            last_size.set((size.width, size.height, on_editor));
+                            last_rect.set(hole);
+                            let logical = (size.width as f32 / scale, size.height as f32 / scale);
+                            m.set_str("video-margin-ratio-left", "0");
+                            m.set_str("video-margin-ratio-right", "0");
+                            if on_editor || hole.is_some() {
+                                // Editor / player: the page reports its transparent video hole; until the first report keep the old strip (80 px header + 220 px).
+                                let fallback = (0.0, 124.0, logical.0, (logical.1 - 124.0 - 242.0).max(60.0));
+                                if let Some([l, r, t, b]) = crate::video_geometry::margins(hole.unwrap_or(fallback), logical) {
+                                    m.set_str("video-margin-ratio-left", &format!("{l}"));
+                                    m.set_str("video-margin-ratio-right", &format!("{r}"));
+                                    m.set_str("video-margin-ratio-top", &format!("{t}"));
+                                    m.set_str("video-margin-ratio-bottom", &format!("{b}"));
+                                }
+                            } else {
+                                // Shell geometry: 80 px header + 44 px player header on top, 190 px transport + 52 px footer below; no sidebar.
+                                m.set_str("video-margin-ratio-top", &format!("{}", (80.0 + 44.0) / size.height as f64));
+                                m.set_str("video-margin-ratio-bottom", &format!("{}", (190.0 + 52.0) / size.height as f64));
+                            }
+                        }
+                        gl.with_mpv_state(|cur_fb, _vp| {
+                            let mut fbo = mpv_opengl_fbo { fbo: cur_fb, w: size.width as c_int, h: size.height as c_int, internal_format: 0 };
+                            let mut flip: c_int = if cur_fb == 0 { 1 } else { 0 };
+                            let mut p = [mpv_render_param { type_: mpv_render_param_type_MPV_RENDER_PARAM_OPENGL_FBO, data: &mut fbo as *mut _ as *mut c_void },
+                                mpv_render_param { type_: mpv_render_param_type_MPV_RENDER_PARAM_FLIP_Y, data: &mut flip as *mut _ as *mut c_void },
+                                mpv_render_param { type_: mpv_render_param_type_MPV_RENDER_PARAM_INVALID, data: std::ptr::null_mut() }];
+                            // ADVANCED_CONTROL contract: process pending update flags before every render.
+                            let _ = mpv_render_context_update(m.ctx);
+                            mpv_render_context_render(m.ctx, p.as_mut_ptr());
+                        });
+                    }
+                },
+                slint::RenderingState::RenderingTeardown => unsafe { mpv.borrow_mut().free_ctx(); },
+                _ => {}
+            }
+        }).expect("OpenGL rendering notifier (femtovg renderer required for libmpv)");
+    }
+    {
+        let (mpv, w) = (mpv.clone(), ui.as_weak());
+        ui.on_open_clip(move |name| {
+            let Some(u) = w.upgrade() else { return };
+            // The library folder can change while the app runs (Settings > Storage): use Core's effective folder, the launch option is only the fallback.
+            let Some(dir) = crate::clips_root().or_else(|| clips_dir.clone()) else { return };
+            u.set_player_mix_rows(ModelRc::default());
+            u.set_player_mix_error(false);
+            u.set_player_overlap(false);
+            let mut m = mpv.borrow_mut();
+            m.player_page = u.get_page() == "player";
+            m.opening_pause = None;
+            m.mixer = None;
+            m.shared_mixer = None;
+            m.shared_route_dirty = false;
+            m.used_probe = false;
+            m.mix_dirty = false;
+            m.clip_revision = None;
+            m.preview_gen = m.preview_gen.wrapping_add(1);
+            m.preview_wav = None;
+            cleanup_stale_preview_wavs(None);
+            m.composition = AudioComposition::new();
+            sync_imported_audio_ui(&u, &m.composition, None, 0);
+            // Names come from the library list; never let one escape the clips folder.
+            let file = match resolve_clip(&dir, name.as_str()) {
+                ClipPath::Invalid => { crate::input_playback::open(&u, None); return }
+                ClipPath::Missing(path) => {
+                    crate::input_playback::open(&u, None);
+                    eprintln!("player: clip not found: {} (library folder {})", base(&path.to_string_lossy()), base(&dir.to_string_lossy()));
+                    unsafe {
+                        m.cmd(&["stop"]); m.pending = None; m.release = false;
+                        m.file = path.to_string_lossy().into_owned(); m.opened = std::time::Instant::now(); m.awaiting_start.set(false);
+                        *m.props.borrow_mut() = Props { failed: true, fail_reason: "file not found in the library folder".into(), ..Props::default() };
+                    }
+                    if let Some(u) = w.upgrade() { u.set_player_error(crate::localize_message(&u, crate::missing_clip_message())); u.set_paused(true); u.window().request_redraw(); }
+                    if let Some(actions) = crate::staging::current_actions() {
+                        let _ = actions.try_send(crate::worker::Command::RefreshLibrary);
+                    }
+                    return;
+                }
+                ClipPath::Ok(path) => path.to_string_lossy().into_owned(),
+            };
+            crate::input_playback::open(&u, Some(std::path::Path::new(&file)));
+            m.clip_revision = ClipRevision::read(&file);
+            u.set_player_error("".into());
+            unsafe {
+                if m.player_page {
+                    let slot = Arc::new(Mutex::new(None));
+                    m.probe = slot.clone();
+                    let (core, clip) = (core.clone(), name.to_string());
+                    std::thread::spawn(move || {
+                        let found = core.and_then(|core| shadowless_client::Client::connect(&core)
+                            .and_then(|mut c| c.probe(&clip)).ok())
+                            .or_else(|| {
+                                // mpv can omit MP4 handler names, including the legacy exclusion markers.
+                                use shadowless_media::{CancellationToken, MediaService, ToolPaths};
+                                MediaService::new(&dir, ToolPaths::default()).ok()?
+                                    .probe(Path::new(&clip), &CancellationToken::new()).ok()
+                            }).map(ProbeAudio::from).unwrap_or_default();
+                        if let Ok(mut slot) = slot.lock() { *slot = Some(found); }
+                    });
+                } else {
+                    m.probe = Default::default();
+                }
+                m.release = false;
+                if m.ctx.is_null() { m.pending = Some(file); } else { m.start_load(&file); }
+            }
+            u.set_paused(false);
+            u.window().request_redraw();
+        });
+    }
+    {
+        let (mpv, w) = (mpv.clone(), ui.as_weak());
+        ui.on_toggle_pause(move || unsafe {
+            let paused = mpv.borrow_mut().toggle_player_pause();
+            if let Some(u) = w.upgrade() { u.set_paused(paused); }
+        });
+    }
+    { let mpv = mpv.clone(); ui.on_seek(move |f| unsafe { let m = mpv.borrow(); m.seek_player(f as f64 * m.duration()); }); }
+    {
+        let (mpv, w) = (mpv.clone(), ui.as_weak());
+        ui.on_leave_player(move || unsafe {
+            let mut m = mpv.borrow_mut();
+            m.cmd(&["stop"]);
+            m.pending = None;
+            m.release = true;
+            m.file.clear();
+            m.mixer = None;
+            m.shared_mixer = None;
+            m.shared_route_dirty = false;
+            m.preview_gen = m.preview_gen.wrapping_add(1);
+            m.preview_wav = None;
+            cleanup_stale_preview_wavs(None);
+            m.composition = AudioComposition::new();
+            m.set_str("audio-files", "");
+            if OVERLAY_HIDDEN.with(|h| h.get()) { m.free_ctx(); }
+            if let Some(u) = w.upgrade() {
+                sync_imported_audio_ui(&u, &m.composition, None, 0);
+                u.window().request_redraw();
+            } else {
+                ACTIVE_COMPOSITION.with(|cell| *cell.borrow_mut() = (AudioComposition::new(), Vec::new()));
+            }
+        });
+    }
+    // Playback speed: the original editor's steps, 1x by default. The button cycles faster and wraps to the slowest.
+    {
+        const SPEEDS: [f64; 7] = [0.25, 0.5, 0.75, 1.0, 1.25, 1.5, 2.0];
+        let (mpv, w) = (mpv.clone(), ui.as_weak());
+        let index = Rc::new(Cell::new(3usize));
+        let hide = Rc::new(slint::Timer::default());
+        ui.on_change_speed(move |dir| unsafe {
+            let Some(u) = w.upgrade() else { return };
+            let next = (index.get() as i32 + dir).rem_euclid(SPEEDS.len() as i32) as usize;
+            index.set(next);
+            let text = format!("{}x", SPEEDS[next]);
+            mpv.borrow().set_str("speed", &format!("{}", SPEEDS[next]));
+            u.set_speed_text(text.into());
+            u.set_speed_shown(true);
+            let w = w.clone();
+            hide.start(slint::TimerMode::SingleShot, Duration::from_millis(1250), move || { if let Some(u) = w.upgrade() { u.set_speed_shown(false); } });
+        });
+    }
+    // Previous/next replay follow the library order shown on the dashboard.
+    {
+        let step = |w: &slint::Weak<MainWindow>, delta: i32| {
+            let Some(u) = w.upgrade() else { return };
+            let clips = u.get_clips();
+            let names: Vec<String> = clips.iter().map(|c| c.name.to_string()).collect();
+            let Some(at) = names.iter().position(|n| *n == u.get_current_name().as_str()) else { return };
+            let Some(name) = usize::try_from(at as i32 + delta).ok().and_then(|i| names.get(i)) else { return };
+            u.set_current_name(name.as_str().into());
+            u.invoke_open_clip(name.as_str().into());
+        };
+        let w = ui.as_weak();
+        ui.on_previous_replay(move || step(&w, -1));
+        let w = ui.as_weak();
+        ui.on_next_replay(move || step(&w, 1));
+    }
+    // The timer applies at most one audio change at a time, after mpv confirms the file loaded.
+    {
+        let (mpv, w) = (mpv.clone(), ui.as_weak());
+        ui.on_player_mix_action(move |i, action| {
+            let Some(u) = w.upgrade() else { return };
+            let action = match action.as_str() {
+                "open" => Action::Expand,
+                "mute" => Action::Mute,
+                "solo" => Action::Solo,
+                "gain-" => Action::Gain(-10),
+                "gain+" => Action::Gain(10),
+                _ => return,
+            };
+            let mut m = mpv.borrow_mut();
+            let Some(mixer) = m.mixer.as_mut() else { return };
+            let Some(row) = mixer.rows().into_iter().nth(i as usize).filter(|r| r.enabled) else { return };
+            mixer.edit(&row.target, action);
+            show_mixer(&u, mixer);
+            let prefs = mixer.prefs.clone();
+            let file = m.file.clone();
+            let revision = m.clip_revision;
+            m.mixes.insert(file, (revision, prefs));
+            if !matches!(action, Action::Expand) {
+                m.mix_dirty = true;
+                u.set_player_mix_error(false);
+            }
+        });
+    }
+    { let mpv = mpv.clone(); ui.on_set_player_volume(move |v| unsafe { mpv.borrow().set_str("volume", &format!("{}", mpv_volume(v))); }); }
+    { let (mpv, w) = (mpv.clone(), ui.as_weak()); ui.on_toggle_player_mute(move || unsafe { if let Some(u) = w.upgrade() { let on = !u.get_player_muted(); u.set_player_muted(on); mpv.borrow().set_str("mute", if on { "yes" } else { "no" }); } }); }
+    // 0.4.1 Shared Audio Mixer callbacks (used by both Main Player and Quick Editor)
+    {
+        {
+            let mpv = mpv.clone();
+            PREVIEW_WAV_HOOK.with(|hook| {
+                *hook.borrow_mut() = Some(Box::new(move |u: &MainWindow, gen: u64, res: Result<PathBuf, String>| {
+                    let mut m = mpv.borrow_mut();
+                    if gen != m.preview_gen {
+                        if let Ok(stale) = res {
+                            let _ = std::fs::remove_file(stale);
+                        }
+                        return;
+                    }
+                    match res {
+                        Ok(wav) => {
+                            if let Some(old) = m.preview_wav.replace(wav.clone()) {
+                                let _ = std::fs::remove_file(old);
+                            }
+                            let audio_files = wav.to_string_lossy().into_owned();
+                            let external_aid = m.shared_track_ids.iter().copied().max().unwrap_or(0) + 1;
+                            let pos = m.time_pos().max(0.0);
+                            let paused = m.is_paused();
+                            eprintln!("player: loading full-mix compose wav={audio_files:?} aid={external_aid} start={pos:.3}s paused={paused}");
+                            unsafe {
+                                m.set_str("lavfi-complex", "");
+                                if !m.file.is_empty() {
+                                    m.opened = std::time::Instant::now();
+                                    m.cmd(&[
+                                        "loadfile",
+                                        &m.file,
+                                        "replace",
+                                        "-1",
+                                        &format!(
+                                            "start={pos:.3},pause={},audio-files=%{}%{},aid={external_aid},lavfi-complex=",
+                                            if paused { "yes" } else { "no" },
+                                            audio_files.len(),
+                                            audio_files
+                                        ),
+                                    ]);
+                                }
+                            }
+                            u.set_editor_monitor_error(false);
+                        }
+                        Err(why) => {
+                            eprintln!("player: {why}");
+                            u.set_editor_monitor_error(true);
+                        }
+                    }
+                }));
+            });
+        }
+        let debounce = Rc::new(slint::Timer::default());
+        let schedule_route = {
+            let (mpv, debounce, w) = (mpv.clone(), debounce.clone(), ui.as_weak());
+            Rc::new(move || {
+                let (mpv, w) = (mpv.clone(), w.clone());
+                debounce.start(slint::TimerMode::SingleShot, Duration::from_millis(300), move || unsafe {
+                    let u = w.upgrade();
+                    apply_shared_route(&mut mpv.borrow_mut(), u.as_ref());
+                });
+            })
+        };
+        let commit_mixer = {
+            let (mpv, w, schedule_route) = (mpv.clone(), ui.as_weak(), schedule_route.clone());
+            Rc::new(move |apply: bool, edit: &dyn Fn(&mut SharedMixer)| {
+                let Some(u) = w.upgrade() else { return };
+                let mut m = mpv.borrow_mut();
+                let Some(mixer) = m.shared_mixer.as_mut() else { return };
+                edit(mixer);
+                sync_shared_mixer_ui(&u, mixer);
+                let prefs = mixer.snapshot_prefs();
+                let file = m.file.clone();
+                let rev = m.clip_revision;
+                let track_count = m.shared_track_ids.len();
+                let comp = m.composition.clone();
+                m.shared_prefs.insert(file, (rev, prefs));
+                sync_imported_audio_ui(&u, &comp, m.shared_mixer.as_ref(), track_count);
+                drop(m);
+                if apply {
+                    schedule_route();
+                }
+            })
+        };
+        { let c = commit_mixer.clone(); ui.on_shared_mixer_toggle_expand(move |i| c(false, &|m| m.toggle_row_expand(i as usize))); }
+        { let c = commit_mixer.clone(); ui.on_shared_mixer_toggle_mute(move |i| c(true, &|m| m.toggle_row_mute(i as usize))); }
+        { let c = commit_mixer.clone(); ui.on_shared_mixer_set_volume(move |i, v| c(true, &|m| m.set_row_volume(i as usize, v))); }
+        { let c = commit_mixer.clone(); ui.on_shared_mixer_toggle_master_mute(move || c(true, &|m| m.toggle_master_mute())); }
+        { let c = commit_mixer.clone(); ui.on_shared_mixer_set_master_volume(move |v| c(true, &|m| m.set_master_volume(v))); }
+
+        // 0.4.1 Quick Editor Compose callbacks (non-destructive imported audio + debounced mpv sync)
+        {
+            let (mpv, schedule_route) = (mpv.clone(), schedule_route.clone());
+            IMPORT_AUDIO_HOOK.with(|hook| {
+                *hook.borrow_mut() = Some(Box::new(move |u: &MainWindow, path: String| {
+                    let start_ms = u.get_editor_playhead_ms().max(0.0) as u64;
+                    let mut item = ImportedAudioItem::new(&path, start_ms);
+                    item.out_trim_ms = probe_audio_duration_ms(&path);
+                    let mut m = mpv.borrow_mut();
+                    if m.composition.add(item).is_ok() {
+                        let track_count = m.shared_track_ids.len();
+                        sync_imported_audio_ui(u, &m.composition, m.shared_mixer.as_ref(), track_count);
+                        drop(m);
+                        schedule_route();
+                    }
+                }));
+            });
+            let w = ui.as_weak();
+            ui.on_request_import_audio(move || {
+                let Some(u) = w.upgrade() else { return };
+                #[cfg(debug_assertions)]
+                if let Ok(dev_path) = std::env::var("SHADOWLESS_DEV_IMPORT_AUDIO") {
+                    if !dev_path.is_empty() {
+                        IMPORT_AUDIO_HOOK.with(|hook| {
+                            if let Some(f) = hook.borrow().as_ref() {
+                                f(&u, dev_path);
+                            }
+                        });
+                        return;
+                    }
+                }
+                crate::dialogs::pick_audio(&u, move |u, picked| {
+                    if let Ok(Some(path)) = picked {
+                        IMPORT_AUDIO_HOOK.with(|hook| {
+                            if let Some(f) = hook.borrow().as_ref() {
+                                f(u, path);
+                            }
+                        });
+                    }
+                });
+            });
+        }
+        let edit_comp = {
+            let (mpv, w, schedule_route) = (mpv.clone(), ui.as_weak(), schedule_route.clone());
+            Rc::new(move |edit: &dyn Fn(&mut AudioComposition)| {
+                let Some(u) = w.upgrade() else { return };
+                let mut m = mpv.borrow_mut();
+                edit(&mut m.composition);
+                let track_count = m.shared_track_ids.len();
+                sync_imported_audio_ui(&u, &m.composition, m.shared_mixer.as_ref(), track_count);
+                drop(m);
+                schedule_route();
+            })
+        };
+        // G1: move updates visual position immediately without re-rendering preview WAV;
+        // commit_imported_audio_move triggers the debounced preview render once on release.
+        {
+            let (mpv, w) = (mpv.clone(), ui.as_weak());
+            ui.on_move_imported_audio(move |id, ms| {
+                let Some(u) = w.upgrade() else { return };
+                let mut m = mpv.borrow_mut();
+                m.composition.move_item(id as u64, ms.max(0.0) as u64);
+                let track_count = m.shared_track_ids.len();
+                sync_imported_audio_ui(&u, &m.composition, m.shared_mixer.as_ref(), track_count);
+            });
+        }
+        { let e = edit_comp.clone(); ui.on_commit_imported_audio_move(move |id, ms| e(&|c| { c.move_item(id as u64, ms.max(0.0) as u64); })); }
+        { let e = edit_comp.clone(); ui.on_trim_imported_audio(move |id, a, b| e(&|c| { let _ = c.trim_item(id as u64, a.max(0.0) as u64, (b > a).then_some(b as u64)); })); }
+        { let e = edit_comp.clone(); ui.on_set_imported_audio_volume(move |id, v| e(&|c| { c.set_volume(id as u64, v); })); }
+        { let e = edit_comp.clone(); ui.on_set_imported_audio_fades(move |id, fi, fo| e(&|c| { c.set_fades(id as u64, fi.max(0.0) as u64, fo.max(0.0) as u64); })); }
+        { let e = edit_comp.clone(); ui.on_toggle_imported_audio_mute(move |id| e(&|c| {
+            if let Some(cur) = c.items().iter().find(|i| i.id == id as u64).map(|i| i.muted) {
+                c.set_muted(id as u64, !cur);
+            }
+        })); }
+        { let e = edit_comp.clone(); ui.on_remove_imported_audio(move |id| e(&|c| { c.remove(id as u64); })); }
+    }
+    // Position/duration refresh only while the player page is visible.
+    // Editor preview: the same mpv, seek by milliseconds, play/pause and 5 s steps from the editor's keyboard map.
+    {
+        let (m1, w1) = (mpv.clone(), ui.as_weak());
+        // Seek coalescing: a drag emits a seek per mouse event; mpv gets at most one per 40 ms, always the latest target.
+        let pending: Rc<Cell<Option<f64>>> = Rc::new(Cell::new(None));
+        let gate = Rc::new(slint::Timer::default());
+        let send: Rc<dyn Fn()> = {
+            let (pending, m1, wk) = (pending.clone(), m1.clone(), w1.clone());
+            Rc::new(move || { if let Some(t) = pending.take() {
+                // Clamp at dispatch: the trim may have changed while this seek waited for the 40 ms gate (review).
+                let t = wk.upgrade().map_or(t, |u| crate::editor_session::clamp_seek(t * 1000.0, u.get_editor_start_ms() as f64, u.get_editor_end_ms() as f64) / 1000.0);
+                unsafe {
+                    let m = m1.borrow();
+                    let mode = editor_seek_mode(m.preview_wav.is_some());
+                    m.seek_to(t, mode);
+                }
+            } })
+        };
+        ui.on_seek_editor(move |ms| {
+            let Some(u) = w1.upgrade() else { return };
+            // Legacy parity: a seek (bar, timeline) never leaves the trim selection.
+            let to = crate::editor_session::clamp_seek(ms as f64, u.get_editor_start_ms() as f64, u.get_editor_end_ms() as f64);
+            if to != ms as f64 { u.set_editor_playhead_ms(to as f32); }
+            pending.set(Some(to / 1000.0));
+            if gate.running() { return; } // the trailing seek is issued by the timer
+            send();
+            let again = send.clone();
+            gate.start(slint::TimerMode::SingleShot, Duration::from_millis(40), move || again());
+        });
+        // F3: trim handle drag pauses playback and does an exact seek on release.
+        {
+            let (mpv, w) = (mpv.clone(), ui.as_weak());
+            ui.on_pause_for_trim(move || unsafe {
+                mpv.borrow().pause(true);
+                if let Some(u) = w.upgrade() { u.set_paused(true); }
+            });
+        }
+        {
+            let mpv = mpv.clone();
+            ui.on_seek_editor_exact(move |ms| unsafe {
+                let m = mpv.borrow();
+                let mode = editor_seek_mode(m.preview_wav.is_some());
+                m.seek_to(ms as f64 / 1000.0, mode);
+            });
+        }
+        let (m2, w2) = (mpv.clone(), ui.as_weak());
+        ui.on_toggle_play(move || unsafe {
+            // Quick Editor: Play from outside the trim selection starts at its in point.
+            if let Some(u) = w2.upgrade().filter(|u| u.get_page() == "editor" && m2.borrow().is_paused()) {
+                let at = u.get_editor_playhead_ms() as f64;
+                if let Some(ms) = crate::editor_session::play_from(at, u.get_editor_start_ms() as f64, u.get_editor_end_ms() as f64) {
+                    u.set_editor_playhead_ms(ms as f32);
+                    let m = m2.borrow();
+                    let mode = editor_seek_mode(m.preview_wav.is_some());
+                    m.seek_to(ms / 1000.0, mode);
+                }
+            }
+            let paused = m2.borrow_mut().toggle_player_pause();
+            if let Some(u) = w2.upgrade() { u.set_paused(paused); }
+        });
+        let (mpv, w) = (mpv.clone(), ui.as_weak());
+        ui.on_step_seek(move |delta| unsafe {
+            let Some(u) = w.upgrade() else { return };
+            let end = u.get_editor_duration_ms() as f32;
+            let to = crate::editor_session::clamp_seek((u.get_editor_playhead_ms() + delta).clamp(0.0, end) as f64,
+                u.get_editor_start_ms() as f64, u.get_editor_end_ms() as f64) as f32;
+            u.set_editor_playhead_ms(to);
+            mpv.borrow().cmd(&["seek", &format!("{}", to as f64 / 1000.0), "absolute+exact"]);
+        });
+    }
+    let tick = slint::Timer::default();
+    { let (mpv, w) = (mpv, ui.as_weak()); tick.start(slint::TimerMode::Repeated, Duration::from_millis(100), move || if let Some(u) = w.upgrade() {
+        // Playback belongs to the editor/player pages: any other page (Back, Esc, header close, settings...) must not keep
+        // audio running. Done here, not in each exit path, so no navigation route can forget it.
+        unsafe { mpv.borrow().pump(); }
+        if matches!(u.get_page().as_str(), "editor" | "player") {
+            unsafe {
+                let mut m = mpv.borrow_mut();
+                // The picture area is covered (opaque) until the CURRENT clip has produced video; a failed or very slow load says so.
+                let state = match m.preview() { Preview::Ready => "ready", Preview::Loading => "loading", Preview::Failed => "failed" };
+                if u.get_preview_state() != state {
+                    u.set_preview_state(state.into());
+                    { let c = m.props.borrow(); eprintln!("player: preview {} (file={} duration={:.2} video_w={} restarted={} awaiting_start={} tracks={} waited={:?} reason={:?})", state, base(&m.file), c.duration, c.video_w, c.restarted, m.awaiting_start.get(), c.tracks.len(), m.opened.elapsed(), c.fail_reason); }
+                }
+                // Self-heal: the render context was torn down (surface recreated) while a clip is open and nothing is pending: reload it where it was, paused.
+                if m.ctx.is_null() && m.pending.is_none() && !m.file.is_empty() && !m.release && !m.props.borrow().failed && !OVERLAY_HIDDEN.with(|h| h.get()) {
+                    RESUME_AT.with(|r| r.set(Some(m.time_pos().max(0.0)))); m.pending = Some(m.file.clone()); u.window().request_redraw();
+                }
+            }
+        }
+        if !matches!(u.get_page().as_str(), "editor" | "player") {
+            unsafe { let mut m = mpv.borrow_mut(); m.pending = None; if !m.file.is_empty() { m.cmd(&["stop"]); m.release = true; m.file.clear(); m.mixer = None; m.shared_mixer = None; m.shared_route_dirty = false; u.window().request_redraw(); } }
+        }
+        if std::env::var_os("SHADOWLESS_TRACE_PLAYER").is_some() {
+            thread_local! { static N: std::cell::Cell<u32> = const { std::cell::Cell::new(0) }; }
+            let n = N.with(|c| { c.set(c.get() + 1); c.get() });
+            if n % 10 == 0 { unsafe { let m = mpv.borrow(); eprintln!("player-trace playhead={} page={} file={:?} paused={} time-pos={:.2} preview={:?}", u.get_editor_playhead_ms(), u.get_page(), m.file, m.is_paused(), m.time_pos(), m.preview()); } }
+        }
+        if u.get_page() == "editor" { unsafe {
+            let mut m = mpv.borrow_mut();
+            let t = m.time_pos();
+            let adopt = RESUME_PENDING.with(|p| { let mut pending = p.get(); let r = crate::editor_session::follow_player(!m.file.is_empty(), m.is_paused(), t, &mut pending, m.opened.elapsed().as_millis() as u64); p.set(pending); r });
+            if let Some(ms) = adopt { u.set_editor_playhead_ms(ms); }
+            // A trim handle moved past the playhead: bring it back inside the selection (pausing at the out point).
+            let range = (u.get_editor_start_ms() as f64, u.get_editor_end_ms() as f64);
+            if EDITOR_RANGE.with(|r| r.replace(range)) != range {
+                if let Some((to, pause)) = crate::editor_session::range_changed(u.get_editor_playhead_ms() as f64, range.0, range.1, !m.is_paused()) {
+                    if pause { m.pause(true); }
+                    m.seek_to(to / 1000.0, "absolute+exact");
+                    u.set_editor_playhead_ms(to as f32);
+                }
+            }
+            // ...and pauses at its out point.
+            let (now_ms, end_ms) = (t * 1000.0, u.get_editor_end_ms() as f64);
+            let prev_ms = EDITOR_LAST_MS.with(|last| last.replace(now_ms));
+            if !m.is_paused() && crate::editor_session::crossed_out_point(prev_ms, now_ms, u.get_editor_start_ms() as f64, end_ms) {
+                m.pause(true);
+                m.seek_to(end_ms / 1000.0, "absolute+exact");
+                u.set_editor_playhead_ms(end_ms as f32);
+            }
+            u.set_paused(m.is_paused());
+            // In standalone Quick Editor (no Core probe), populate timeline duration & end from mpv.
+            if u.get_editor_duration_ms() == 0 && m.duration() > 0.0 {
+                let dur_ms = (m.duration() * 1000.0).round() as i32;
+                u.set_editor_duration_ms(dur_ms);
+                u.set_editor_end_ms(dur_ms as f32);
+            }
+            if should_run_editor_mixer_tick("editor", m.pending.is_none(), !m.file.is_empty(), m.props.borrow().loaded) {
+                m.update_mixer(&u);
+                if m.shared_route_dirty && m.shared_mixer.is_some() {
+                    m.shared_route_dirty = false;
+                    apply_shared_route(&mut m, Some(&u));
+                }
+            }
+            let selection: Vec<_> = u.get_editor_tracks().iter().collect();
+            if should_use_legacy_editor_tracks_route(m.shared_mixer.is_some(), selection.len()) {
+                let next = {
+                    let props = m.props.borrow();
+                    let aspect = props.aspect as f32;
+                    if aspect.is_finite() && aspect > 0.1 && aspect < 10.0 && (u.get_video_aspect() - aspect).abs() > 0.001 {
+                        u.set_video_aspect(aspect);
+                    }
+                    props.loaded.then(|| {
+                        let audio: Vec<_> = props.tracks.iter().filter(|track| track.audio && track.id > 0).collect();
+                        let by_index = audio.iter().all(|track| track.ff.is_some());
+                        let audible: Vec<_> = audio.iter().enumerate().filter_map(|(ordinal, track)| {
+                            let row = if by_index {
+                                selection.iter().find(|row| track.ff == Some(row.index as u32))
+                            } else if audio.len() == selection.len() {
+                                selection.get(ordinal)
+                            } else { None };
+                            row.filter(|row| row.on).map(|_| (track.id, 0))
+                        }).collect();
+                        Route::from_tracks(&audible)
+                    })
+                };
+                if m.mix_filter_failed.replace(false) {
+                    u.set_editor_monitor_error(true);
+                    m.apply_audio(Route::Silent);
+                } else if !u.get_editor_monitor_error() && next.as_ref().is_some_and(|next| *next != m.route) {
+                    m.apply_audio(next.unwrap());
+                }
+            } else {
+                if m.mix_filter_failed.replace(false) {
+                    eprintln!("player: compose lavfi-complex failed in mpv");
+                    u.set_editor_monitor_error(true);
+                    if let Route::Graph { fallback, .. } = m.route {
+                        m.apply_audio(Route::Direct(fallback));
+                    }
+                }
+                let aspect = m.props.borrow().aspect as f32;
+                if aspect.is_finite() && aspect > 0.1 && aspect < 10.0 && (u.get_video_aspect() - aspect).abs() > 0.001 {
+                    u.set_video_aspect(aspect);
+                }
+            }
+        } }
+        if u.get_page() == "player" { unsafe {
+        let mut m = mpv.borrow_mut();
+        {
+            let names: Vec<String> = u.get_clips().iter().map(|c| c.name.to_string()).collect();
+            let at = names.iter().position(|n| *n == u.get_current_name().as_str());
+            u.set_has_previous(at.is_some_and(|i| i > 0));
+            u.set_has_next(at.is_some_and(|i| i + 1 < names.len()));
+        }
+        { let a = m.props.borrow().aspect as f32; let a = if a.is_finite() && a > 0.1 && a < 10.0 { a } else { 0.0 }; if (u.get_video_aspect() - a).abs() > 0.001 { u.set_video_aspect(a); } }
+        u.set_position(m.time_pos() as f32); u.set_duration(m.duration() as f32); u.set_paused(m.is_paused());
+        crate::input_playback::tick(&u, m.time_pos());
+        if m.pending.is_none() && !m.file.is_empty() && m.props.borrow().loaded {
+            m.update_mixer(&u);
+            if let Route::Graph { fallback, .. } = m.route {
+                if m.mix_filter_failed.replace(false) {
+                    u.set_player_mix_error(true);
+                    m.mix_dirty = false;
+                    m.apply_audio(Route::Direct(fallback));
+                }
+            }
+            if m.mix_dirty {
+                m.mix_dirty = false;
+                if let Some(mixer) = &m.mixer {
+                    let next = Route::from_tracks(&mixer.audible());
+                    m.apply_audio(next);
+                }
+            }
+        }
+        // What libmpv really uses: an empty/`null` output means silence by design, not by capture.
+        let (ao, rate) = { let c = m.props.borrow(); (c.ao.clone(), c.rate.clone()) };
+        let info = if m.file.is_empty() { String::new() } else if ao.is_empty() { "Audio output: none (no sound device opened)".to_owned() } else if ao == "null" { "Audio output: null (silent fallback)".to_owned() } else { format!("Audio output: {ao}{}", if rate.is_empty() { String::new() } else { format!(" · {rate} Hz") }) };
+        u.set_player_audio_info(info.into());
+    } } }); }
+    ui.set_player_available(true);
+    tick
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+
+    #[test]
+    fn playback_volume_is_linear_amplitude_capped_at_unity() {
+        let db = |p: f32| 20.0 * ((mpv_volume(p) / 100.0).powi(3)).log10();
+        assert!((db(100.0)).abs() < 1e-9);
+        assert!((db(50.0) + 6.02).abs() < 0.01);
+        assert!((db(29.0) + 10.75).abs() < 0.01, "29 % was -32 dB with the raw cubic value");
+        assert_eq!(mpv_volume(130.0), 100.0);
+        assert_eq!(mpv_volume(-5.0), 0.0);
+    }
+
+    #[test]
+    fn volume_then_play_at_eof_and_seek_resumes_the_clock() {
+        use std::io::Write;
+        use std::time::Instant;
+
+        // Two seconds of mono 8 kHz PCM. A local, seekable WAV needs no external generator.
+        let mut clip = tempfile::Builder::new().suffix(".wav").tempfile().unwrap();
+        let samples = [0u8; 32_000];
+        let length = samples.len() as u32;
+        clip.write_all(b"RIFF").unwrap();
+        clip.write_all(&(36 + length).to_le_bytes()).unwrap();
+        clip.write_all(b"WAVEfmt \x10\0\0\0\x01\0\x01\0\x40\x1f\0\0\x80\x3e\0\0\x02\0\x10\0data").unwrap();
+        clip.write_all(&length.to_le_bytes()).unwrap();
+        clip.write_all(&samples).unwrap();
+        let clip = clip.into_temp_path();
+
+        struct Terminate(*mut mpv_handle);
+        impl Drop for Terminate {
+            fn drop(&mut self) { unsafe { mpv_terminate_destroy(self.0) } }
+        }
+
+        unsafe {
+            let mut m = Mpv::new(|set| {
+                set("ao", "null");
+                set("vo", "null");
+                set("hwdec", "no");
+            });
+            let _terminate = Terminate(m.h);
+            assert!(m.init >= 0);
+            let wait = |m: &Mpv, condition: fn(&Mpv) -> bool| {
+                let deadline = Instant::now() + Duration::from_secs(4);
+                loop {
+                    m.pump();
+                    if condition(m) { return true; }
+                    if Instant::now() >= deadline { return false; }
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+            };
+            m.load_cmd(clip.to_str().unwrap());
+            assert!(wait(&m, |m| m.props.borrow().eof && m.is_paused()), "clip must reach keep-open EOF");
+
+            m.set_str("volume", "29");
+            m.toggle_player_pause();
+            assert!(wait(&m, |m| (0.05..0.5).contains(&m.time_pos()) && !m.is_paused()),
+                "Play at EOF did not restart the clock: time-pos={:.3}, paused={}", m.time_pos(), m.is_paused());
+
+            m.seek_player(0.17);
+            assert!(wait(&m, |m| (0.5..1.5).contains(&m.time_pos()) && !m.is_paused()),
+                "clock did not resume after Play and seek: time-pos={:.3}, paused={}", m.time_pos(), m.is_paused());
+
+            assert!(wait(&m, |m| m.props.borrow().eof && m.is_paused()));
+            m.seek_player(0.8);
+            m.toggle_player_pause();
+            assert!(wait(&m, |m| m.time_pos() < 1.5));
+            assert!(m.time_pos() >= 0.75, "Play replaced the user's seek with a rewind");
+            assert!(wait(&m, |m| (1.4..1.95).contains(&m.time_pos()) && !m.is_paused()));
+        }
+    }
+
+    #[test]
+    fn a_picture_is_only_ready_when_the_current_clip_has_video() {
+        assert_eq!(preview_state(true, 2560, false, false, Duration::ZERO), Preview::Ready);
+        // switching clips: nothing decoded yet -> covered, never the previous frame or the desktop behind the surface
+        assert_eq!(preview_state(true, 0, false, false, Duration::from_millis(300)), Preview::Loading);
+        assert_eq!(preview_state(false, 0, false, false, Duration::ZERO), Preview::Loading);
+        // a decode/open error or an endless load says so instead of staying blank
+        assert_eq!(preview_state(true, 0, false, true, Duration::ZERO), Preview::Failed);
+        // first frame produced but video-params not reported: still shown
+        assert_eq!(preview_state(true, 0, true, false, Duration::from_secs(1)), Preview::Ready);
+        assert_eq!(preview_state(true, 0, false, false, Duration::from_secs(13)), Preview::Failed);
+        assert_eq!(preview_state(true, 1920, true, true, Duration::ZERO), Preview::Failed);
+    }
+    /// Regression (RC5 physical test): a blocking libmpv call on the UI thread deadlocks with mpv's core thread when a clip switch
+    /// falls back from hardware to software decoding. After `Mpv::new` only asynchronous calls and the observed-property cache may be used.
+    #[test]
+    fn clip_names_resolve_against_the_effective_library_folder() {
+        let t = std::env::temp_dir().join(format!("sl-resolve-{}", std::process::id()));
+        let lib = t.join("Bibliotheca nueva ñ 日本");           // spaces and Unicode
+        std::fs::create_dir_all(lib.join("Game One")).unwrap();  // a nested game folder with a space
+        std::fs::write(lib.join("Replay a.mp4"), b"x").unwrap();
+        std::fs::write(lib.join("Game One").join("Replay b ü.mp4"), b"x").unwrap();
+        assert_eq!(resolve_clip(&lib, "Replay a.mp4"), ClipPath::Ok(lib.join("Replay a.mp4")));
+        assert_eq!(resolve_clip(&lib, "Game One/Replay b ü.mp4"), ClipPath::Ok(lib.join("Game One").join("Replay b ü.mp4")));
+        // a clip that is not in THIS folder (e.g. it stayed in the previous library) is Missing, not guessed elsewhere
+        let old = t.join("old library"); std::fs::create_dir_all(&old).unwrap(); std::fs::write(old.join("Replay c.mp4"), b"x").unwrap();
+        assert_eq!(resolve_clip(&lib, "Replay c.mp4"), ClipPath::Missing(lib.join("Replay c.mp4")));
+        assert_eq!(resolve_clip(&old, "Replay c.mp4"), ClipPath::Ok(old.join("Replay c.mp4")));
+        // never a display abbreviation, never an escape
+        assert_eq!(resolve_clip(Path::new("~/Videos"), "Replay a.mp4"), ClipPath::Invalid);
+        for bad in ["../x.mp4", "a/b/c.mp4", ".hidden.mp4", "/abs.mp4", "a\\b.mp4", ""] { assert_eq!(resolve_clip(&lib, bad), ClipPath::Invalid, "{bad}"); }
+        let _ = std::fs::remove_dir_all(&t);
+    }
+    /// Read-only compatibility probe against an existing (legacy) library: `SHADOWLESS_LEGACY_LIB=/path cargo test legacy_library -- --ignored --nocapture`.
+    #[test]
+    #[ignore]
+    fn legacy_library_names_all_resolve() {
+        let Ok(root) = std::env::var("SHADOWLESS_LEGACY_LIB") else { return };
+        let root = PathBuf::from(root); let (mut ok, mut other) = (0, Vec::new());
+        for e in std::fs::read_dir(&root).unwrap().flatten() {
+            let n = e.file_name().to_string_lossy().into_owned();
+            let mut names = Vec::new();
+            if e.path().is_dir() { if let Ok(rd) = std::fs::read_dir(e.path()) { for f in rd.flatten() { names.push(format!("{n}/{}", f.file_name().to_string_lossy())); } } } else { names.push(n); }
+            for name in names.into_iter().filter(|n| n.to_lowercase().ends_with(".mp4") || n.to_lowercase().ends_with(".mkv")) {
+                match resolve_clip(&root, &name) { ClipPath::Ok(p) => { assert!(p.is_file()); ok += 1; } r => other.push((name, r)) }
+            }
+        }
+        println!("resolved {ok}, not resolved {}: {:?}", other.len(), other);
+        assert!(other.is_empty());
+    }
+    #[test]
+    fn editor_seek_uses_absolute_mode_when_compose_preview_is_active() {
+        assert_eq!(editor_seek_mode(true), "absolute");
+        assert_eq!(editor_seek_mode(false), "absolute+exact");
+    }
+
+    #[test]
+    fn compose_lavfi_two_tracks_plus_imported_item_at_35s() {
+        let tracks = vec![
+            TrackDescriptor { ordinal: 0, title: "PC (other)".into() },
+            TrackDescriptor { ordinal: 1, title: "Microphone".into() },
+        ];
+        let mixer = SharedMixer::from_tracks(&tracks, None);
+        let fg = build_compose_lavfi(&mixer, &[1, 2], true).expect("compose lavfi graph");
+        assert!(fg.contains("[aid1]volume=1.0000[rec0]"));
+        assert!(fg.contains("[aid2]volume=1.0000[rec1]"));
+        assert!(fg.contains("[aid3]anull[imp0]"));
+        assert!(fg.contains("amix=inputs=3:duration=longest:dropout_transition=0:normalize=0,alimiter=limit=0.95"));
+    }
+
+    #[test]
+    fn editor_two_track_pc_muted_keeps_microphone_audible_and_disables_legacy_route() {
+        assert!(!should_use_legacy_editor_tracks_route(true, 0));
+        assert!(!should_use_legacy_editor_tracks_route(true, 2));
+        assert!(!should_use_legacy_editor_tracks_route(false, 0));
+        assert!(should_use_legacy_editor_tracks_route(false, 2));
+
+        let tracks = vec![
+            TrackDescriptor { ordinal: 0, title: "PC (other)".into() },
+            TrackDescriptor { ordinal: 1, title: "Microphone".into() },
+        ];
+        let mut mixer = SharedMixer::from_tracks(&tracks, None);
+        // Mute row 0 (PC); row 1 (Microphone, aid=2) must remain audible via DirectTrack(2).
+        mixer.toggle_row_mute(0);
+        assert_eq!(mixer.mpv_route(&[1, 2]), MpvMixRoute::DirectTrack(2));
+    }
+
+    #[test]
+    fn editor_mixer_tick_gate_requires_editor_page_and_loaded_file() {
+        assert!(!should_run_editor_mixer_tick("player", true, true, true));
+        assert!(!should_run_editor_mixer_tick("editor", false, true, true));
+        assert!(!should_run_editor_mixer_tick("editor", true, false, true));
+        assert!(!should_run_editor_mixer_tick("editor", true, true, false));
+        assert!(should_run_editor_mixer_tick("editor", true, true, true));
+    }
+
+    #[test]
+    fn route_from_shared_mix_maps_direct_graph_and_silent() {
+        assert_eq!(route_from_shared_mix(MpvMixRoute::Silent, &[1, 2]), Route::Silent);
+        assert_eq!(route_from_shared_mix(MpvMixRoute::DirectTrack(2), &[1, 2]), Route::Direct(2));
+        assert_eq!(
+            route_from_shared_mix(MpvMixRoute::LavfiComplex("[aid1]anull[ao]".into()), &[1, 2]),
+            Route::Graph {
+                graph: "[aid1]anull[ao]".into(),
+                fallback: 1,
+            }
+        );
+        assert_eq!(
+            route_from_shared_mix(MpvMixRoute::LavfiComplex("[aid5]anull[ao]".into()), &[]),
+            Route::Graph {
+                graph: "[aid5]anull[ao]".into(),
+                fallback: 1,
+            }
+        );
+    }
+
+    #[test]
+    fn mixer_updates_immediately_without_probe_and_upgrades_when_probe_arrives() {
+        // Before FILE_LOADED or tracks: wait.
+        assert!(!should_update_mixer(false, true, false, false, false));
+        assert!(!should_update_mixer(true, false, false, false, false));
+        // Standalone / editor (no probe): build immediately on FILE_LOADED + tracks!
+        assert!(should_update_mixer(true, true, false, false, false));
+        // Already built from mpv tracks, still no probe: do not rebuild every tick.
+        assert!(!should_update_mixer(true, true, true, false, false));
+        // Validated probe arrives later: upgrade once.
+        assert!(should_update_mixer(true, true, true, true, false));
+        // After probe applied: done.
+        assert!(!should_update_mixer(true, true, true, true, true));
+    }
+
+    #[test]
+    fn the_ui_thread_makes_no_blocking_libmpv_calls() {
+        let src = include_str!("player.rs");
+        let body = src.split("#[cfg(test)]").next().unwrap();
+        for banned in ["mpv_get_property(", "mpv_get_property_string(", "mpv_set_property(", "mpv_set_property_string(", "mpv_command(", "mpv_command_string(", "mpv_command_node(", "mpv_wait_event(self.h, 1", "mpv_wait_event(self.h, 0.1"] {
+            assert!(!body.contains(banned), "blocking libmpv call `{banned}` on the UI thread");
+        }
+        assert!(body.contains("mpv_wait_event(self.h, 0.0)"), "events must be drained without waiting");
+    }
+    #[test]
+    fn the_background_stays_transparent_only_by_design_and_the_cover_exists() {
+        // the picture hole is see-through by design; the Slint pages must therefore cover it whenever the preview is not ready
+        for page in [include_str!("../ui/pages/player.slint"), include_str!("../ui/pages/editor.slint")] {
+            assert!(page.contains("root.preview-state != \"ready\""), "page lacks the opaque preview cover");
+        }
+    }
+
+    #[test]
+    fn player_back_header_stays_above_focus_scope_and_wakes_on_top_hover() {
+        let page = include_str!("../ui/pages/player.slint");
+        assert!(page.contains("if !root.fullscreen : Rectangle {"), "player header must be omitted in fullscreen");
+        assert!(page.contains("z: 5;"), "player header must sit above drawers and overlays");
+        assert!(
+            page.contains("root.mixer-open = false; root.fullscreen = false; root.leave-player(); root.page = root.prev-page == \"library\" ? \"library\" : \"dashboard\";"),
+            "Back button must clear transient player state and exit deterministically on one click"
+        );
+    }
+}

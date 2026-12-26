@@ -1,0 +1,9 @@
+component: icu
+version: 78.3-1.1
+licence: LicenseRef-Unicode-3.0  BSD-2-Clause  BSD-3-Clause  NAIST-2003
+upstream: https://icu.unicode.org
+source: Arch Linux package icu-78.3-1.1 (PKGBUILD/sources via the Arch package archive)
+notice-files: package
+libraries:
+  libicudata.so.78
+  libicuuc.so.78

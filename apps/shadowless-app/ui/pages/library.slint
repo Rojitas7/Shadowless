@@ -1,0 +1,288 @@
+import { Button, ListView, ComboBox, CheckBox, LineEdit } from "std-widgets.slint";
+import { Heading, Detail } from "../widgets.slint";
+import { Theme } from "../theme.slint";
+import { Clip, LibRow } from "../types.slint";
+import { Icon, Icons } from "../icons.slint";
+import { IconButton } from "../controls.slint";
+
+// Library page (RC3): browse the whole recording library as All clips / Games / Date, with search, type filter and sorting.
+// The list is virtualised (ListView) and every row has the same height inside a view; posters are requested for the visible rows only.
+export component LibraryPage inherits VerticalLayout {
+    in property <bool> actions-enabled;
+    in property <[Clip]> clips;
+    in property <[LibRow]> rows;
+    in property <string> clips-message;
+    in-out property <string> current-name;
+    in property <string> editor-status;
+    in-out property <string> page;
+    in property <bool> player-available;
+    in property <int> selected-count;
+    callback delete-clip(string);
+    callback set-clip-game(string, string);
+    callback refresh-game-identity();
+    callback set-game-override(string, string);
+    callback clear-game-override();
+    callback merge-selected();
+    callback open-clip(string);
+    callback open-editor(string);
+    callback show-in-folder(string);
+    callback toggle-select(int);
+    callback filter-changed(string, int, int);
+    callback view-changed(int);
+    callback sort-changed(int);
+    callback open-game(string);
+    callback back-from-game();
+    callback rows-visible(int, int);
+    in-out property <string> filter-text;
+    in-out property <int> mode-filter: 0;
+    in property <[string]> game-names;
+    in property <[string]> quick-games;
+    in property <string> detected-game: "Desktop";
+    in property <string> detected-exe: "";
+    in property <bool> detected-override: false;
+    in-out property <int> game-filter: 0;
+    in-out property <int> view: 0;        // 0 All clips, 1 Games, 2 Date
+    in-out property <int> sort: 0;
+    in property <string> open-game-title;
+    in property <bool> game-open;
+    in-out property <length> scroll;
+    property <string> recat-clip: "";
+    property <string> recat-input: "";
+    property <bool> override-open: false;
+    property <string> override-input: "";
+    property <length> row-h: root.view == 2 ? 104px : 82px;
+    function report-visible() { root.rows-visible(Math.floor(-lv.content-y / root.row-h), Math.floor((-lv.content-y + lv.visible-height) / root.row-h)); }
+        padding: 28px;
+        spacing: 14px;
+        alignment: stretch;
+
+        HorizontalLayout {
+            spacing: 12px;
+            height: 34px; vertical-stretch: 0;
+            Heading { text: @tr("Clips"); horizontal-stretch: 0; }
+            for tab[t] in [@tr("All clips"), @tr("Games"), @tr("Date")] : Rectangle {
+                horizontal-stretch: 0; width: tt.preferred-width + 28px; height: 30px; border-radius: 15px;
+                background: root.view == t ? Theme.accent-chip-bg : (tta.has-hover ? Theme.chip : transparent);
+                border-width: 1px; border-color: root.view == t ? Theme.accent : Theme.divider;
+                accessible-role: AccessibleRole.tab; accessible-label: tab; accessible-action-default => { root.view-changed(t); }
+                tt := Text { text: tab; font-size: 12.5px; font-weight: 600; color: root.view == t ? Theme.accent : Theme.text-secondary; horizontal-alignment: center; vertical-alignment: center; }
+                tta := TouchArea { clicked => { root.view-changed(t); } }
+            }
+            Rectangle { horizontal-stretch: 1; }
+            // Discreet live Game Detection pill + manual override toggle
+            Rectangle {
+                horizontal-stretch: 0;
+                height: 28px;
+                border-radius: 14px;
+                background: root.detected-override ? Theme.accent-chip-bg : Theme.control;
+                border-width: 1px;
+                border-color: root.detected-override ? Theme.accent : Theme.divider;
+                width: det-row.preferred-width + 20px;
+                det-row := HorizontalLayout {
+                    padding-left: 10px; padding-right: 10px; spacing: 6px; alignment: center;
+                    Icon { d: Icons.gamepad; size: 13px; tint: root.detected-override ? Theme.accent : Theme.text-secondary; }
+                    Text {
+                        text: root.detected-game != "" ? root.detected-game : @tr("Desktop");
+                        font-size: 11.5px; font-weight: 600;
+                        color: root.detected-override ? Theme.accent : Theme.text-secondary;
+                        vertical-alignment: center;
+                    }
+                }
+                TouchArea {
+                    clicked => {
+                        root.refresh-game-identity();
+                        root.override-input = root.detected-game == "Desktop" ? "" : root.detected-game;
+                        root.override-open = !root.override-open;
+                    }
+                }
+            }
+            if root.selected-count >= 2 : Button {
+                horizontal-stretch: 0;
+                text: @tr("Merge selected");
+                enabled: root.actions-enabled;
+                clicked => { root.merge-selected(); }
+            }
+        }
+        HorizontalLayout {
+            spacing: 10px;
+            height: 38px; vertical-stretch: 0;
+            LineEdit {
+                horizontal-stretch: 1;
+                text <=> root.filter-text;
+                placeholder-text: @tr("Search by name or game");
+                edited => { root.filter-changed(self.text, root.mode-filter, root.game-filter); }
+            }
+            ComboBox {
+                horizontal-stretch: 0;
+                model: [@tr("All types"), @tr("Recording"), @tr("Instant Replay")];
+                current-index: root.mode-filter;
+                selected => { root.mode-filter = self.current-index; root.filter-changed(root.filter-text, self.current-index, root.game-filter); }
+            }
+            ComboBox {
+                horizontal-stretch: 0;
+                model: [@tr("Newest first"), @tr("Oldest first"), @tr("Name"), @tr("Size")];
+                current-index: root.sort;
+                selected => { root.sort = self.current-index; root.sort-changed(self.current-index); }
+            }
+            if !root.game-open && root.view != 1 : ComboBox {
+                horizontal-stretch: 0;
+                model: root.game-names;
+                current-index: root.game-filter;
+                selected => { root.game-filter = self.current-index; root.filter-changed(root.filter-text, root.mode-filter, self.current-index); }
+            }
+        }
+        if root.game-open : Rectangle {
+            height: 32px; vertical-stretch: 0;
+            Rectangle { x: 0px; width: bk.preferred-width + 28px; height: 28px; border-radius: 8px; background: bka.has-hover ? Theme.chip : transparent;
+                bk := Text { text: "‹ " + @tr("Back"); font-size: 12.5px; color: Theme.text; horizontal-alignment: center; vertical-alignment: center; }
+                bka := TouchArea { clicked => { root.back-from-game(); } } }
+            Text { x: 90px; text: root.open-game-title; font-size: 14px; font-weight: 700; color: Theme.text; vertical-alignment: center; }
+        }
+        if root.override-open : Rectangle {
+            height: 44px; vertical-stretch: 0; border-radius: 10px; background: Theme.card; border-width: 1px; border-color: Theme.border;
+            HorizontalLayout {
+                padding-left: 12px; padding-right: 12px; spacing: 8px; alignment: stretch;
+                Text {
+                    horizontal-stretch: 0;
+                    text: root.detected-exe != "" ? (@tr("Game override") + " (" + root.detected-exe + "):") : @tr("Game override:");
+                    font-size: 12px; font-weight: 600; color: Theme.text-secondary; vertical-alignment: center;
+                }
+                LineEdit {
+                    horizontal-stretch: 1;
+                    text <=> root.override-input;
+                    placeholder-text: @tr("Custom game title for active app");
+                }
+                Button {
+                    horizontal-stretch: 0;
+                    text: @tr("Apply");
+                    enabled: root.actions-enabled && root.detected-exe != "" && root.override-input != "";
+                    clicked => { root.set-game-override(root.detected-exe, root.override-input); root.override-open = false; }
+                }
+                if root.detected-override : Button {
+                    horizontal-stretch: 0;
+                    text: @tr("Clear");
+                    enabled: root.actions-enabled;
+                    clicked => { root.clear-game-override(); root.override-open = false; }
+                }
+                Button {
+                    horizontal-stretch: 0;
+                    text: @tr("Close");
+                    clicked => { root.override-open = false; }
+                }
+            }
+        }
+        if root.recat-clip != "" : Rectangle {
+            height: 82px; vertical-stretch: 0; border-radius: 10px; background: Theme.card; border-width: 1px; border-color: Theme.accent;
+            VerticalLayout {
+                padding: 8px; padding-left: 12px; padding-right: 12px; spacing: 6px;
+                HorizontalLayout {
+                    spacing: 8px; height: 32px;
+                    Text {
+                        horizontal-stretch: 0;
+                        text: @tr("Move clip to game:");
+                        font-size: 12px; font-weight: 600; color: Theme.text; vertical-alignment: center;
+                    }
+                    LineEdit {
+                        horizontal-stretch: 1;
+                        text <=> root.recat-input;
+                        placeholder-text: @tr("Game name (empty = Desktop)");
+                    }
+                    Button {
+                        horizontal-stretch: 0;
+                        text: @tr("Save");
+                        enabled: root.actions-enabled;
+                        clicked => { root.set-clip-game(root.recat-clip, root.recat-input); root.recat-clip = ""; }
+                    }
+                    Button {
+                        horizontal-stretch: 0;
+                        text: @tr("Cancel");
+                        clicked => { root.recat-clip = ""; }
+                    }
+                }
+                HorizontalLayout {
+                    spacing: 6px; height: 24px; alignment: start;
+                    for g in root.quick-games : Rectangle {
+                        horizontal-stretch: 0;
+                        width: qt.preferred-width + 18px; height: 22px; border-radius: 11px;
+                        background: qta.has-hover ? Theme.accent-chip-bg : Theme.control;
+                        border-width: 1px; border-color: Theme.divider;
+                        qt := Text { text: g; font-size: 11px; color: Theme.text-secondary; horizontal-alignment: center; vertical-alignment: center; }
+                        qta := TouchArea { clicked => { root.set-clip-game(root.recat-clip, g == "Desktop" ? "" : g); root.recat-clip = ""; } }
+                    }
+                }
+            }
+        }
+        if root.editor-status != "" : Detail { text: root.editor-status; }
+        if root.rows.length == 0 : Detail { text: root.clips-message != "" ? root.clips-message : @tr("No clips found"); vertical-alignment: top; vertical-stretch: 0; }
+        lv := ListView {
+            vertical-stretch: 1;
+            content-y <=> root.scroll;
+            init => { root.report-visible(); }
+            changed content-y => { root.report-visible(); }
+            changed visible-height => { root.report-visible(); }
+            for row[i] in root.rows : Rectangle {
+                height: root.row-h;
+                property <length> band-h: root.view == 2 ? 24px : 0px;
+                if row.band != "" : Text { x: 4px; y: 0px; height: 22px; text: row.band; font-size: 12.5px; font-weight: 700; color: Theme.text-secondary; vertical-alignment: center; }
+                card := Rectangle {
+                    y: band-h; width: parent.width - 8px; height: 72px; border-radius: 10px; clip: true;
+                    background: cta.has-hover || cf.has-focus ? Theme.card : Theme.control;
+                    cf := FocusScope {
+                        key-pressed(e) => {
+                            if (e.text == Key.Return) { if (row.kind == 1) { root.open-game(row.key); } else { root.open-clip(row.clip.name); } return accept; }
+                            reject
+                        }
+                    }
+                    cta := TouchArea { clicked => { cf.focus(); if (row.kind == 1) { root.open-game(row.key); } else { root.open-clip(row.clip.name); } } }
+                    if row.kind == 1 : Rectangle {
+                        Rectangle { x: 14px; y: 14px; width: 44px; height: 44px; border-radius: 22px; background: Theme.accent-chip-bg; Icon { d: Icons.gamepad; size: 22px; tint: Theme.accent; } }
+                        Text { x: 72px; y: 14px; width: parent.width - 72px - 48px; text: row.title; font-size: 14px; font-weight: 700; color: Theme.text; overflow: elide; }
+                        Text { x: 72px; y: 38px; width: parent.width - 72px - 48px; text: row.subtitle; font-size: 12px; color: Theme.text-secondary; overflow: elide; }
+                        Icon { x: parent.width - 34px; y: 26px; d: Icons.chevron-right; size: 16px; tint: Theme.text-muted; }
+                    }
+                    if row.kind == 0 : Rectangle {
+                        CheckBox {
+                            x: 8px; y: (parent.height - self.height) / 2; width: 28px;
+                            checked: row.idx >= 0 && row.idx < root.clips.length && root.clips[row.idx].selected;
+                            toggled => { root.toggle-select(row.idx); }
+                        }
+                        Rectangle {
+                            x: 44px; y: 4px; width: 112px; height: 63px; border-radius: 6px; background: Theme.control; clip: true;
+                            if !row.clip.has-thumb : Icon { d: Icons.play; size: 20px; stroke: 1.4px; tint: Theme.text-muted; }
+                            if row.clip.has-thumb : Image { width: parent.width; height: parent.height; source: row.clip.thumb; image-fit: cover; }
+                            if row.clip.duration != "" : Rectangle {
+                                x: parent.width - self.width - 4px; y: parent.height - self.height - 4px; width: dur.preferred-width + 10px; height: 16px; border-radius: 4px; background: #000000b3;
+                                dur := Text { text: row.clip.duration; font-size: 10px; color: #ffffff; horizontal-alignment: center; vertical-alignment: center; }
+                            }
+                        }
+                        Text { x: 168px; y: 10px; width: parent.width - 168px - 294px; text: row.clip.modified; font-size: 13px; font-weight: 600; color: Theme.text; overflow: elide; }
+                        Text { x: 168px; y: 31px; width: parent.width - 168px - 294px; text: (row.clip.game == "" ? @tr("Desktop") : row.clip.game) + " · " + row.clip.mode; font-size: 11.5px; color: Theme.text-secondary; overflow: elide; }
+                        Text { x: 168px; y: 48px; width: parent.width - 168px - 294px; text: row.clip.size; font-size: 11.5px; color: Theme.text-muted; overflow: elide; }
+                        Rectangle {
+                            x: parent.width - 286px; y: (parent.height - 30px) / 2; width: 280px; height: 30px;
+                            oa := Rectangle {
+                                x: 0px; width: 68px; height: 30px; border-radius: 8px; background: oat.has-hover ? Theme.accent-hover : Theme.accent;
+                                accessible-role: button; accessible-label: @tr("Open"); accessible-action-default => { root.open-clip(row.clip.name); }
+                                Icon { x: 10px; y: 8px; d: Icons.play; size: 14px; tint: Theme.on-accent; }
+                                Text { x: 30px; width: parent.width - 34px; height: parent.height; text: @tr("Open"); font-size: 12px; font-weight: 700; color: Theme.on-accent; vertical-alignment: center; }
+                                oat := TouchArea { enabled: root.player-available; clicked => { root.open-clip(row.clip.name); } }
+                                out property <bool> has-hover: oat.has-hover;
+                            }
+                            ea := Rectangle {
+                                x: 74px; width: 100px; height: 30px; border-radius: 8px; background: eat.has-hover ? Theme.chip : Theme.control; border-width: 1px; border-color: Theme.border-control;
+                                opacity: root.actions-enabled ? 1.0 : 0.4;
+                                accessible-role: button; accessible-label: @tr("Quick Edit"); accessible-action-default => { root.open-editor(row.clip.name); }
+                                Icon { x: 10px; y: 8px; d: Icons.scissors; size: 14px; stroke: 1.8px; tint: Theme.text-secondary; }
+                                Text { x: 30px; width: parent.width - 34px; height: parent.height; text: @tr("Quick Edit"); font-size: 12px; font-weight: 600; color: Theme.text; vertical-alignment: center; overflow: elide; }
+                                eat := TouchArea { enabled: root.actions-enabled; clicked => { root.open-editor(row.clip.name); } }
+                                out property <bool> has-hover: eat.has-hover;
+                            }
+                            IconButton { x: 180px; width: 30px; height: 30px; icon: Icons.gamepad; tip: @tr("Change game"); enabled: root.actions-enabled; clicked => { root.recat-clip = row.clip.name; root.recat-input = row.clip.game; } }
+                            IconButton { x: 212px; width: 30px; height: 30px; icon: Icons.folder; tip: @tr("Show in folder"); clicked => { root.show-in-folder(row.clip.name); } }
+                            IconButton { x: 244px; width: 30px; height: 30px; icon: Icons.trash; tip: @tr("Trash"); enabled: root.actions-enabled; clicked => { root.delete-clip(row.clip.name); } }
+                        }
+                    }
+                }
+            }
+        }
+}

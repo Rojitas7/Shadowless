@@ -1,0 +1,4 @@
+Arch package libidn2 2.3.8-1.1 ships no files under /usr/share/licenses/libidn2/.
+Declared licence: GPL2  LGPL3
+Standard SPDX texts for the declared identifiers were copied from the Arch `licenses` package (spdx/): GPL2 (legacy Arch id, approximated by GPL-2.0-only), LGPL3 (legacy Arch id, approximated by LGPL-3.0-only).
+Component-specific copyright statements are NOT included; consult upstream.

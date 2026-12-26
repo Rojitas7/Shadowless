@@ -1,0 +1,8 @@
+component: rubberband
+version: 4.0.0-2.1
+licence: GPL-2.0-or-later
+upstream: https://www.breakfastquay.com/rubberband/
+source: Arch Linux package rubberband-4.0.0-2.1 (PKGBUILD/sources via the Arch package archive)
+notice-files: spdx-fallback
+libraries:
+  librubberband.so.3

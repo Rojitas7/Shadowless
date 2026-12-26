@@ -1,0 +1,8 @@
+component: libsndfile
+version: 1.2.2-4.1
+licence: LGPL-2.1-or-later
+upstream: https://libsndfile.github.io/libsndfile/
+source: Arch Linux package libsndfile-1.2.2-4.1 (PKGBUILD/sources via the Arch package archive)
+notice-files: spdx-fallback
+libraries:
+  libsndfile.so.1

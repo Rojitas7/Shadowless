@@ -1,0 +1,218 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Shadowless · comparación de indicadores de estado</title>
+<meta name="description" content="Comparación interactiva y autocontenida de los indicadores de estado de Shadowless: Linux Qt 0.3.2–0.3.8, Windows WPF 0.3.1–0.3.3, la implementación Slint actual y la propuesta V3.">
+<style>
+:root{--bg:#141719;--bg2:#181d20;--bd:#262d31;--tx:#e7ecea;--tx2:#8b969d;--tx3:#5d6870;--ac:#b69af7;--warn:#f2c242;--err:#ff6666}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--tx);font:14px/1.45 system-ui,-apple-system,"Segoe UI",Roboto,sans-serif}
+header{padding:22px 28px 6px}
+h1{margin:0 0 4px;font-size:21px}
+h2{font-size:15px;margin:26px 0 8px}
+p{margin:6px 0;color:var(--tx2)}
+.note{background:#1d2226;border:1px solid var(--bd);border-left:3px solid var(--warn);border-radius:8px;padding:10px 14px;margin:12px 28px;color:var(--tx)}
+.note b{color:var(--warn)}
+.bar{position:sticky;top:0;z-index:5;background:#0f1214ee;backdrop-filter:blur(6px);border-bottom:1px solid var(--bd);padding:10px 28px;display:flex;flex-wrap:wrap;gap:8px 18px;align-items:center}
+.grp{display:flex;gap:4px;align-items:center;flex-wrap:wrap}
+.grp>span{color:var(--tx3);font-size:12px;margin-right:2px}
+button,select{font:inherit;color:var(--tx);background:#1f262a;border:1px solid #2d363b;border-radius:7px;padding:5px 10px;cursor:pointer}
+button:hover{background:#262f34}
+button.on{background:#2c2347;border-color:var(--ac);color:#e6dcff}
+input[type=range]{accent-color:var(--ac)}
+main{padding:8px 28px 40px}
+.row{display:grid;grid-template-columns:minmax(260px,1.1fr) 260px minmax(330px,1.4fr);gap:16px;align-items:stretch;border:1px solid var(--bd);background:var(--bg2);border-radius:12px;padding:14px;margin:12px 0}
+.meta h3{margin:0 0 2px;font-size:15px}
+.meta .v{color:var(--ac);font-size:12px;margin-bottom:6px}
+.meta dl{margin:0;display:grid;grid-template-columns:auto 1fr;gap:2px 10px;font-size:12px}
+.meta dt{color:var(--tx3)}.meta dd{margin:0;color:var(--tx2);word-break:break-all}
+.meta code{color:#c9d2d6;font-size:11.5px}
+.flag{margin-top:8px;font-size:12px;color:var(--warn);min-height:16px}
+.big{width:260px;height:260px;border-radius:10px;border:1px solid var(--bd);display:grid;place-items:center;overflow:hidden;position:relative}
+.big svg{width:240px;height:240px;overflow:visible}
+.big .cap{position:absolute;left:8px;bottom:6px;font-size:11px;color:#8b969d;mix-blend-mode:difference}
+.reals{display:grid;grid-template-columns:repeat(3,1fr);gap:10px;align-content:start}
+.tile{border-radius:8px;border:1px solid var(--bd);height:92px;display:grid;place-items:center;position:relative;overflow:hidden}
+.tile svg{width:30px;height:30px;overflow:visible}
+.tile small{position:absolute;left:6px;bottom:3px;font-size:10px;mix-blend-mode:difference;color:#999}
+.bgL{background:#e9ecf1}.bgD{background:#0c0e10}.bgG{background-size:cover;background-position:center}
+.reals .hd{grid-column:1/-1;font-size:12px;color:var(--tx3)}
+.zoomx2{grid-column:1/-1;display:flex;gap:12px;align-items:center;font-size:12px;color:var(--tx3)}
+.zoomx2 .tile{width:92px;height:62px}
+table{border-collapse:collapse;width:100%;font-size:12.5px}
+th,td{border:1px solid var(--bd);padding:6px 8px;text-align:left;vertical-align:top}
+th{background:#1b2125;color:var(--tx2);font-weight:600}
+td{color:var(--tx2)}
+.foot{padding:0 28px 40px}
+@media (max-width:1100px){.row{grid-template-columns:1fr}.big{width:100%}}
+</style>
+</head>
+<body>
+<header>
+<h1>Indicador de estado de Shadowless · comparación de implementaciones</h1>
+<p>Cada fila reproduce la geometría, los colores, la opacidad, la iconografía y las animaciones de una implementación concreta, tomadas de su código fuente (archivo, blob y commit indicados). Las animaciones corren con un reloj virtual: puedes ralentizarlas para comparar fotogramas.</p>
+</header>
+
+<div class="note"><b>Sobre «0.3.9»:</b> no existe evidencia de una versión 0.3.9 del indicador. Se revisaron las 95 referencias git locales (ramas y etiquetas, incluidos los worktrees DUO), los mensajes de commit, los documentos del repositorio y los artifacts publicados. Las etiquetas más recientes son <code>linux-v0.3.7</code> y <code>v0.3.3</code> (Windows) y la rama <code>dev/linux-0.3.8</code>. Aquí no se inventa ni se etiqueta ninguna implementación como 0.3.9: las filas 1–4 son los indicadores originales verificables; si recuerdas otra build de desarrollo, indica cuál de ellas se parece más.</div>
+
+<div class="bar">
+ <div class="grp"><span>Estado</span>
+  <button data-s="off">Desactivado</button><button data-s="replay" class="on">Instant Replay</button><button data-s="rec">Grabando</button><button data-s="pause">Pausado</button><button data-s="error">Error</button><button data-s="unknown">Desconocido</button><button data-s="recover">Recuperando</button>
+  <button id="save">Guardar clip</button><button id="seq">▶ Secuencia automática</button></div>
+ <div class="grp"><span>Fondo ampliado</span><select id="bigbg"><option value="bgD">Oscuro</option><option value="bgL">Claro</option><option value="bgG">Gameplay</option></select></div>
+ <div class="grp"><span>Acento</span><select id="acc"><option value="violet">Violeta #B69AF7</option><option value="mint">Menta #63E0BD</option><option value="blue">Azul #64B5F6</option><option value="rose">Rosa #FF6666</option><option value="amber">Ámbar #F5B94C</option></select></div>
+ <div class="grp"><span>Velocidad</span><input id="speed" type="range" min="5" max="100" value="100" style="width:110px"><b id="speedv">1×</b></div>
+</div>
+
+<main id="rows"></main>
+
+<div class="foot">
+<h2>Diferencias medidas entre implementaciones</h2>
+<table>
+<tr><th></th><th>Tamaño</th><th>Anillo / forma</th><th>Giro</th><th>Guardado</th><th>Color por estado</th><th>Estados propios</th></tr>
+<tr><td>1 · Qt 0.3.6–0.3.8</td><td>30×30 (disco r=11, anillo r=9)</td><td>Arco de 250° con extremos redondos (2,1 px) + punto r=2</td><td>2200 ms continuo; guardando 1050 ms</td><td>Escala 0,78→1 lineal 230 ms; aro + check; 1600 ms</td><td>Acento del sistema; grabando #ff6666; guardando/pausa #f2c242</td><td>buffering, recording, paused, unknown, saving, saved</td></tr>
+<tr><td>2 · Qt 0.3.2–0.3.5</td><td>igual</td><td>igual</td><td>igual</td><td>igual</td><td>igual</td><td>sin paused ni unknown</td></tr>
+<tr><td>3 · WPF 0.3.1</td><td>ventana 30, raíz 28 (disco r=10,5)</td><td>Anillo discontinuo «7 3» (×grosor 2,1) + punto r=2</td><td>2200 ms (Active)</td><td>Pulso BackEase 0,78→1 230 ms; check; 1500 ms</td><td>Acento; recuperando ámbar 242,194,66; error 255,95,99</td><td>Active, Recovering, Error, Saved</td></tr>
+<tr><td>4 · WPF 0.3.2/0.3.3</td><td>igual</td><td>igual; paused «3 3» con opacidad 0,65</td><td>Active <b>sin giro</b>; recuperando 1050 ms; error 650 ms</td><td>igual</td><td>AccentReadable</td><td>+ Paused</td></tr>
+<tr><td>5 · Slint actual</td><td>30×30</td><td>= fila 1</td><td>= fila 1 (animation-tick)</td><td>= fila 1</td><td>Acento fijo lavanda #B69AF7</td><td>= fila 1</td></tr>
+<tr><td>6 · Propuesta V3</td><td>28 en caja de 30</td><td>Anillo «7 3» en px, extremos redondos</td><td>2 s sólo en replay/grabando</td><td>Pulso 230 ms bezier(.175,.885,.32,1.275); 1400 ms</td><td>Verde menta para guardado</td><td>replay, rec, pause, saved, error</td></tr>
+</table>
+<h2>Límites de esta página</h2>
+<p>Es una reproducción en HTML/SVG, no una captura de las aplicaciones reales. Sirve para comparar diseño y temporización; no es evidencia de que la implementación Slint funcione (eso se valida en la aplicación real). En WPF el origen exacto del patrón discontinuo del anillo no se puede verificar sin ejecutar WPF: se asume el eje de las 3 en punto en sentido horario. El tipo de letra no interviene (los indicadores no tienen texto). El HTML no carga archivos externos.</p>
+</div>
+
+<script>
+const PAL={violet:'#B69AF7',mint:'#63E0BD',blue:'#64B5F6',rose:'#FF6666',amber:'#F5B94C'};
+let accent=PAL.violet,speed=1,vt=0,last=performance.now(),big='bgD';
+
+// ---- helpers --------------------------------------------------------------
+function bezier(x1,y1,x2,y2){const cx=3*x1,bx=3*(x2-x1)-cx,ax=1-cx-bx,cy=3*y1,by=3*(y2-y1)-cy,ay=1-cy-by;
+ const X=t=>((ax*t+bx)*t+cx)*t,Y=t=>((ay*t+by)*t+cy)*t;
+ return x=>{if(x<=0)return 0;if(x>=1)return 1;let lo=0,hi=1,t=x;for(let i=0;i<24;i++){const v=X(t);if(Math.abs(v-x)<1e-5)break;v<x?lo=t:hi=t;t=(lo+hi)/2}return Y(t)}}
+const cubicOut=t=>1-Math.pow(1-t,3);
+const backOut=(t,a=.22)=>{const u=1-t;return 1-(u*u*u-a*u*Math.sin(Math.PI*u))};
+const tri=(el,half,a,b)=>{const p=(el%(2*half))/half;return p<=1?a+(b-a)*p:b-(b-a)*(p-1)};
+const pulseV3=bezier(.175,.885,.32,1.275);
+const clamp01=x=>Math.max(0,Math.min(1,x));
+
+// ---- renderers: each returns <svg> inner markup in a 30x30 box -------------
+function qt(s,el,acc){
+ const per=s==='saving'?1050:2200,rot=(el%per)/per*360;
+ const sc=s==='saved'?.78+.22*clamp01(el/230):1;
+ const col=s==='saving'?'#f2c242':s==='recording'?'#ff6666':acc;
+ let o=`<g transform="translate(15 15) scale(${sc})"><circle r="11" fill="#11171a" stroke="#344047" stroke-width="1"/><circle r="9" fill="none" stroke="#344047" stroke-width="1.5"/>`;
+ if(s==='paused')o+=`<rect x="-4" y="-5" width="2.5" height="10" rx="1" fill="#f2c242"/><rect x="1.5" y="-5" width="2.5" height="10" rx="1" fill="#f2c242"/>`;
+ else if(s==='unknown')o+=`<rect x="-1" y="-5" width="2" height="6" rx="1" fill="#f2c242"/><circle cy="4" r="1" fill="#f2c242"/>`;
+ else if(s==='saved')o+=`<circle r="9" fill="none" stroke="${col}" stroke-width="2.1"/><path d="M-5.8 -.2 L-2.3 3.1 L5.8 -4.6" fill="none" stroke="${col}" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"/>`;
+ else o+=`<g transform="rotate(${rot})"><path d="M9 0 A9 9 0 1 0 -3.078 8.457" fill="none" stroke="${col}" stroke-width="2.1" stroke-linecap="round"/></g><circle r="2" fill="${col}"/>`;
+ return o+'</g>';
+}
+function wpf(B){return (s,el,acc)=>{
+ let rot=0,dash=[7,3],dot=true,glyph=null,rootOp=1,ringOp=1,col=acc,sc=1;
+ if(s==='active'){if(!B)rot=(el%2200)/2200*360}
+ else if(s==='paused'){dot=false;dash=[3,3];rootOp=.65}
+ else if(s==='recovering'){col='rgb(242,194,66)';dash=[2,2.4];rot=(el%1050)/1050*360;ringOp=tri(el,420,.38,1)}
+ else if(s==='error'){col='rgb(255,95,99)';dot=false;glyph='err';dash=[1.2,2.2];rot=(el%650)/650*360;rootOp=tri(el,280,.58,1)}
+ else if(s==='saved'){dot=false;glyph='ok';dash=null;sc=.78+.22*backOut(clamp01(el/230))}
+ const da=dash?` stroke-dasharray="${dash.map(x=>x*2.1).join(' ')}"`:'';
+ let o=`<g transform="translate(15 15) scale(${sc})" opacity="${rootOp}"><circle r="10.5" fill="#11171A" stroke="#344047" stroke-width="1"/><circle r="8.25" fill="none" stroke="rgba(80,96,103,.29)" stroke-width="1.5"/>`;
+ o+=`<g transform="rotate(${rot})" opacity="${ringOp}"><circle r="7.95" fill="none" stroke="${col}" stroke-width="2.1"${da}/></g>`;
+ if(dot)o+=`<circle r="2" fill="${col}"/>`;
+ if(glyph==='ok')o+=`<path transform="translate(-9 -9)" d="M3.2 8.8 L6.7 12.1 L14.8 4.4" fill="none" stroke="${col}" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"/>`;
+ if(glyph==='err')o+=`<path transform="translate(-9 -9)" d="M5 5 L13 13 M13 5 L5 13" fill="none" stroke="#FF5F63" stroke-width="2" stroke-linecap="round"/>`;
+ return o+'</g>';}}
+function v3(s,el,acc){
+ const col={replay:acc,rec:'#ff5f63',pause:'#f2c242',saved:'#63e0bd',error:'#ff5f63'}[s];
+ const spin=s==='replay'||s==='rec',rot=spin?(el%2000)/2000*360:0,sc=.78+.22*pulseV3(clamp01(el/230));
+ const da=(s==='saved'||s==='error')?'':' stroke-dasharray="7 3"';
+ let mid=s==='saved'?`<path d="M3.2 8.8 L6.7 12.1 L14.8 4.4" transform="translate(5 5)" stroke="${col}" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" fill="none"/>`:s==='error'?`<path d="M5 5 L13 13 M13 5 L5 13" transform="translate(5 5)" stroke="${col}" stroke-width="2" stroke-linecap="round" fill="none"/>`:`<circle cx="14" cy="14" r="2" fill="${col}"/>`;
+ return `<g transform="translate(15 15) scale(${sc}) translate(-14 -14)"><circle cx="14" cy="14" r="11" fill="#11171a" stroke="#344047"/><circle cx="14" cy="14" r="9" fill="none" stroke="rgba(80,96,103,.6)" stroke-width="1.5"/><circle cx="14" cy="14" r="9" fill="none" stroke="${col}" stroke-width="2.1"${da} stroke-linecap="round" transform="rotate(${rot} 14 14)"/>${mid}</g>`;
+}
+
+// ---- variants ---------------------------------------------------------------
+const QT_A={replay:'buffering',rec:'recording',pause:'paused',error:'unknown',unknown:'unknown',recover:'saving'};
+const QT_B={replay:'buffering',rec:'recording',pause:'recording',error:'buffering',unknown:'buffering',recover:'saving'};
+const NOTE={
+ qtA:{error:'Sin estado de error: se muestra «desconocido» (!)',recover:'Sin estado propio: se muestra «guardando» (ámbar)'},
+ qtB:{pause:'Sin estado pausado: se muestra grabando',error:'Sin estado de error: se muestra replay',unknown:'Sin estado desconocido: se muestra replay',recover:'Sin estado propio: se muestra «guardando» (ámbar)'},
+ wpfA:{rec:'Sin estado de grabación: se muestra Active',pause:'Sin estado pausado: se muestra Active',unknown:'Sin estado desconocido: se muestra Active'},
+ wpfB:{rec:'Sin estado de grabación: se muestra Active',unknown:'Sin estado desconocido: se muestra Active'},
+ sl:{error:'Sin estado de error: se muestra «desconocido» (!)',recover:'Sin estado propio: se muestra «guardando» (ámbar)'},
+ v3:{unknown:'Sin estado desconocido: se muestra replay',recover:'Sin estado propio: se muestra replay'}
+};
+const VARIANTS=[
+ {id:'qtA',n:'1 · Linux Qt (StatusIndicator)',v:'0.3.6 · 0.3.7 · 0.3.8-dev',file:'linux/ui/status_indicator.cpp',blob:'d13d74b',refs:'linux-v0.3.6 (83eb26f), linux-v0.3.7 (87c207f), dev/linux-0.3.8 (023bb25)',
+  map:QT_A,render:(s,el,a)=>qt(s,el,a),fade:0,save:[['saving',650],['saved',1600]],saveOff:false,extra:'QWidget 30×30, QPainter, QVariantAnimation 0→360; feedback QTimer 1600 ms.'},
+ {id:'qtB',n:'2 · Linux Qt (sin pausa)',v:'0.3.2 – 0.3.5',file:'linux/ui/status_indicator.cpp',blob:'fcb7382',refs:'linux-v0.3.2 (e6fd7bf) … linux-v0.3.5',
+  map:QT_B,render:(s,el,a)=>qt(s,el,a),fade:0,save:[['saving',650],['saved',1600]],saveOff:false,extra:'Misma geometría; no tiene los estados paused ni unknown.'},
+ {id:'wpfA',n:'3 · Windows WPF (ReplayStatusIndicatorWindow)',v:'0.3.1',file:'src/Shadowless/ReplayStatusIndicatorWindow.xaml(.cs)',blob:'7513f4c / 3eae987',refs:'v0.3.1 (4497192); copia en los árboles linux-v0.3.x',
+  map:{replay:'active',rec:'active',pause:'active',error:'error',unknown:'active',recover:'recovering'},render:wpf(false),fade:140,save:[['saved',1500]],saveOff:true,extra:'WPF 30/28 px; ShowTransient(Saved, Active, 1500 ms); fundido de entrada 140 ms cubic-out.'},
+ {id:'wpfB',n:'4 · Windows WPF (con Paused)',v:'0.3.2 · 0.3.3 · dev/0.4.0-unified',file:'src/Shadowless/ReplayStatusIndicatorWindow.xaml(.cs)',blob:'884220d / 76d8113',refs:'v0.3.2 (8cfc3fa), v0.3.3 (fda5ccc), dev/0.4.0-unified (bbc8933)',
+  map:{replay:'active',rec:'active',pause:'paused',error:'error',unknown:'active',recover:'recovering'},render:wpf(true),fade:140,save:[['saved',1500]],saveOff:true,extra:'Añade Paused y AccentReadableBrush; Active ya no gira.'},
+ {id:'sl',n:'5 · Slint actual (port del Qt 0.3.7/0.3.8)',v:'0.4.0-dev',file:'apps/overlay-layer/ui/overlay.slint · IndicatorView',blob:'—',refs:'dev/0.4.0-unified, último commit del archivo 8770717',
+  map:QT_A,render:(s,el)=>qt(s,el,'#b69af7'),fade:0,save:[['saving',650],['saved',1600]],saveOff:false,extra:'Acento fijo lavanda. La superficie sólo existe mientras hay replay/grabación o feedback. Verificado aparte en la aplicación real (agent-gui), no aquí.'},
+ {id:'v3',n:'6 · Propuesta V3 (maqueta HTML)',v:'V3 · no es código de producto',file:'docs/design/proposal-0.4.0-v3.html · indSvg()',blob:'—',refs:'commit fe27427 (2026-12-08)',
+  map:{replay:'replay',rec:'rec',pause:'pause',error:'error',unknown:'replay',recover:'replay'},render:v3,fade:140,save:[['saved',1400]],saveOff:false,extra:'Maqueta; adaptación libre del indicador de WPF (r=11/9 en viewBox 28, guardado en verde menta).'}
+];
+
+// ---- DOM --------------------------------------------------------------------
+const rows=document.getElementById('rows');
+function gameBg(){const c=document.createElement('canvas');c.width=320;c.height=180;const x=c.getContext('2d');
+ let g=x.createLinearGradient(0,0,0,180);g.addColorStop(0,'#27406e');g.addColorStop(.55,'#e08a4d');g.addColorStop(1,'#f3c987');x.fillStyle=g;x.fillRect(0,0,320,180);
+ x.fillStyle='#fff6d0';x.beginPath();x.arc(230,64,20,0,7);x.fill();
+ x.fillStyle='#3a2a44';x.beginPath();x.moveTo(0,120);for(let i=0;i<=8;i++)x.lineTo(i*40,95+((i*37)%5)*10);x.lineTo(320,180);x.lineTo(0,180);x.fill();
+ x.fillStyle='#1b1f27';x.fillRect(0,135,320,45);
+ x.fillStyle='#c93a3a';x.fillRect(70,120,90,22);x.fillRect(90,106,45,16);x.fillStyle='#111';x.beginPath();x.arc(92,144,9,0,7);x.arc(140,144,9,0,7);x.fill();
+ for(let i=0;i<260;i++){x.fillStyle=`rgba(255,255,255,${Math.random()*.18})`;x.fillRect(Math.random()*320,Math.random()*180,2,2)}
+ return c.toDataURL('image/png')}
+const GAME=gameBg();
+VARIANTS.forEach(V=>{
+ V.base='replay';V.trans=null;V.eff=null;V.ts=0;V.vis=1;V.visTs=-1e9;V.shown=true;
+ const r=document.createElement('section');r.className='row';
+ r.innerHTML=`<div class="meta"><h3>${V.n}</h3><div class="v">${V.v}</div><dl><dt>Archivo</dt><dd><code>${V.file}</code></dd><dt>Blob</dt><dd><code>${V.blob}</code></dd><dt>Origen</dt><dd>${V.refs}</dd><dt>Notas</dt><dd>${V.extra}</dd></dl><div class="flag" id="f-${V.id}"></div></div>
+ <div class="big bgD" id="big-${V.id}"><svg viewBox="0 0 30 30" id="bs-${V.id}"></svg><span class="cap">ampliado 8× · 30×30 px</span></div>
+ <div class="reals"><div class="hd">Tamaño real (30×30 px CSS) sobre fondos claro, oscuro y de gameplay</div>
+ <div class="tile bgL"><svg viewBox="0 0 30 30" class="rs-${V.id}"></svg><small>claro</small></div><div class="tile bgD"><svg viewBox="0 0 30 30" class="rs-${V.id}"></svg><small>oscuro</small></div><div class="tile bgG" style="background-image:url(${GAME})"><svg viewBox="0 0 30 30" class="rs-${V.id}"></svg><small>gameplay</small></div>
+ <div class="zoomx2"><span>×3:</span><div class="tile bgD"><svg viewBox="0 0 30 30" style="width:60px;height:60px" class="rs-${V.id}"></svg></div><div class="tile bgG" style="background-image:url(${GAME})"><svg viewBox="0 0 30 30" style="width:60px;height:60px" class="rs-${V.id}"></svg></div></div></div>`;
+ rows.append(r);
+ V.big=r.querySelector('#bs-'+V.id);V.smalls=[...r.querySelectorAll('.rs-'+V.id)];V.flag=r.querySelector('#f-'+V.id);
+});
+document.querySelectorAll('.big').forEach(b=>b.style.backgroundImage='');
+function applyBig(){VARIANTS.forEach(V=>{const e=document.getElementById('big-'+V.id);e.className='big '+big;e.style.backgroundImage=big==='bgG'?`url(${GAME})`:''})}
+
+// ---- state machine ----------------------------------------------------------
+function effective(V){if(V.trans&&vt<V.trans.until)return V.trans.s;V.trans=null;if(V.base==='off')return null;return V.map[V.base]}
+function setBase(s){VARIANTS.forEach(V=>{V.base=s;V.trans=null;const n=(NOTE[V.id]||{})[s];V.flag.textContent=n||''})}
+function doSave(){VARIANTS.forEach(V=>{if(V.base==='off'&&!V.saveOff)return;let t=vt;const steps=V.save;V.trans={s:steps[0][0],until:t+steps[0][1],chain:steps.slice(1)};V.chainAt=vt;})}
+function advanceChains(){VARIANTS.forEach(V=>{if(V.trans&&vt>=V.trans.until&&V.trans.chain&&V.trans.chain.length){const [s,d]=V.trans.chain[0];V.trans={s,until:vt+d,chain:V.trans.chain.slice(1)}}})}
+document.querySelectorAll('.bar [data-s]').forEach(b=>b.onclick=()=>{stopSeq();document.querySelectorAll('.bar [data-s]').forEach(x=>x.classList.remove('on'));b.classList.add('on');setBase(b.dataset.s)});
+document.getElementById('save').onclick=doSave;
+document.getElementById('acc').onchange=e=>accent=PAL[e.target.value];
+document.getElementById('bigbg').onchange=e=>{big=e.target.value;applyBig()};
+document.getElementById('speed').oninput=e=>{speed=e.target.value/100;document.getElementById('speedv').textContent=(speed>=.995?'1':speed.toFixed(2).replace(/0$/,''))+'×'};
+let seqT=null,seqI=0;const SEQ=[['replay',2600],['save',2800],['rec',2600],['pause',2200],['rec',1400],['error',2200],['off',1300],['replay',500]];
+function stopSeq(){if(seqT){clearTimeout(seqT);seqT=null;document.getElementById('seq').textContent='▶ Secuencia automática'}}
+function stepSeq(){const [s,d]=SEQ[seqI%SEQ.length];seqI++;if(s==='save')doSave();else setBase(s);document.querySelectorAll('.bar [data-s]').forEach(x=>x.classList.toggle('on',x.dataset.s===s));seqT=setTimeout(stepSeq,d/speed)}
+document.getElementById('seq').onclick=()=>{if(seqT){stopSeq();return}document.getElementById('seq').textContent='■ Detener secuencia';seqI=0;stepSeq()};
+setBase('replay');applyBig();
+
+// ---- frame loop ---------------------------------------------------------------
+function frame(now){const dt=Math.min(100,now-last)*speed;last=now;vt+=dt;advanceChains();
+ VARIANTS.forEach(V=>{const e=effective(V);
+  if(e!==V.eff){const was=V.eff;V.eff=e;V.ts=vt;if(was===null||e===null)V.visTs=vt}
+  let op=1;
+  if(V.eff===null){op=V.fade?1-clamp01((vt-V.visTs)/V.fade):0}
+  else if(V.fade&&V.id!=='v3'){op=cubicOut(clamp01((vt-V.visTs)/V.fade))}
+  else if(V.fade){op=clamp01((vt-V.visTs)/V.fade)}
+  const s=V.eff||V.lastShown||V.map.replay;if(V.eff)V.lastShown=V.eff;
+  const el=vt-V.ts;
+  const svg=op>.002?`<g opacity="${op}">${V.render(s,el,accent)}</g>`:'';
+  V.big.innerHTML=svg;V.smalls.forEach(x=>x.innerHTML=svg);
+ });
+ requestAnimationFrame(frame)}
+requestAnimationFrame(frame);
+</script>
+</body>
+</html>

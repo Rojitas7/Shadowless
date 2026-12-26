@@ -1,0 +1,8 @@
+component: libxrandr
+version: 1.5.5-1.1
+licence: HPND-sell-variant
+upstream: https://xorg.freedesktop.org/
+source: Arch Linux package libxrandr-1.5.5-1.1 (PKGBUILD/sources via the Arch package archive)
+notice-files: package
+libraries:
+  libXrandr.so.2

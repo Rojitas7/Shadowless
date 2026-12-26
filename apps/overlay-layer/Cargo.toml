@@ -1,0 +1,22 @@
+[package]
+name = "overlay-layer"
+version = "0.0.1"
+edition = "2021"
+publish = false
+build = "build.rs"
+
+[dependencies]
+slint = { version = "1.19", default-features = false, features = ["std", "compat-1-2", "renderer-software", "software-renderer-systemfonts"] }
+smithay-client-toolkit = "0.20"
+wayland-client = "0.31"
+libc = "0.2"
+
+[build-dependencies]
+slint-build = "1.19"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+
+# standalone (heavy UI deps, own lockfile); not a member of the shared Core workspace
+[workspace]

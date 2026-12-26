@@ -1,0 +1,17 @@
+// The real components, unchanged, wrapped in fixed-size windows for offscreen rendering.
+import { ToastView, MenuView, ToastData } from "../../../../apps/overlay-layer/ui/overlay.slint";
+import { Timeline } from "../../../../apps/shadowless-app/ui/editor/timeline.slint";
+import { EditorMarker } from "../../../../apps/shadowless-app/ui/types.slint";
+export { ToastView, MenuView, ToastData }
+
+export component TimelineCheck inherits Window {
+    in property <int> selected: -1;
+    background: #101214;
+    width: 400px; height: 90px;
+    Timeline {
+        width: 400px; height: 90px;
+        duration-ms: 10000; start-ms: 0; end-ms: 10000; playhead-ms: -1000;
+        markers: [{ ms: 2500, label: "a", auto: false }, { ms: 7500, label: "b", auto: false }];
+        selected-marker: root.selected;
+    }
+}

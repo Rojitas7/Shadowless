@@ -1,0 +1,9 @@
+QT += core network testlib
+QT -= gui
+CONFIG += console testcase c++17
+CONFIG -= app_bundle
+TARGET = shadowless-discord-tests
+SOURCES += tst_discord.cpp ../../app/discord_presence.cpp ../../capture/replay_paths.cpp
+HEADERS += ../../app/discord_presence.h ../../capture/replay_paths.h
+RESOURCES += games.qrc
+QMAKE_CXXFLAGS += -Wall -Wextra -Werror

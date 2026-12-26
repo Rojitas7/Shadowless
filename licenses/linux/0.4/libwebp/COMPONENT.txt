@@ -1,0 +1,10 @@
+component: libwebp
+version: 1.6.0-2.1
+licence: BSD-3-Clause
+upstream: https://developers.google.com/speed/webp/
+source: Arch Linux package libwebp-1.6.0-2.1 (PKGBUILD/sources via the Arch package archive)
+notice-files: package
+libraries:
+  libsharpyuv.so.0
+  libwebp.so.7
+  libwebpmux.so.3

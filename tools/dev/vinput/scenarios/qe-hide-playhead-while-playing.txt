@@ -1,0 +1,16 @@
+key -M alt -k z -m alt
+wait 2
+vin move 917 121 sleep 300 click 917 121
+wait 2
+vin move 966 225 sleep 300 click 966 225
+wait 4
+vin move 806 69 sleep 300 click 806 69
+wait 5
+shot p-before-hide
+key -M alt -k z -m alt
+wait 2
+key -M alt -k z -m alt
+wait 3
+shot p-after-reopen
+wait 3
+shot p-after-reopen-3s

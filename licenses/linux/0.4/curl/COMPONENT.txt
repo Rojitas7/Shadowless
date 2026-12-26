@@ -1,0 +1,8 @@
+component: curl
+version: 8.24.0-1.1
+licence: curl
+upstream: https://curl.se/
+source: Arch Linux package curl-8.24.0-1.1 (PKGBUILD/sources via the Arch package archive)
+notice-files: package
+libraries:
+  libcurl.so.4

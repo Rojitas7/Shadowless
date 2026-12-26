@@ -1,0 +1,24 @@
+import { Theme } from "theme.slint";
+import { HudKey } from "types.slint";
+
+// Recorded peripheral input drawn over the clip (Media Player). Geometry in layout units; `unit` = pixels per unit.
+// Decoration elements (mouse/pad body) never light up. Same look as the live HUD of the overlay process.
+export component InputHud inherits Rectangle {
+    in property <[HudKey]> keys;
+    in property <length> unit: 20px;
+    in property <float> alpha: 0.95;
+    opacity: root.alpha;
+    for k in root.keys : Rectangle {
+        x: k.x * root.unit + 1px; y: k.y * root.unit + 1px;
+        width: max(1px, k.w * root.unit - 2px); height: max(1px, k.h * root.unit - 2px);
+        border-radius: k.shape == "circle" ? self.width / 2 : (k.shape == "mouseBody" || k.shape == "padBody") ? 0.9 * root.unit : 0.18 * root.unit;
+        background: k.decoration ? #14181bcc : k.down ? Theme.accent : #1d2327e6;
+        border-width: 1px;
+        border-color: k.down ? Theme.accent : #3a444a;
+        if !k.decoration && k.label != "" : Text {
+            text: k.label; color: k.down ? Theme.on-accent : #e7ecea;
+            font-size: max(7px, min(parent.height * 0.42, 0.42 * root.unit)); font-weight: 700;
+            horizontal-alignment: center; vertical-alignment: center; width: parent.width; height: parent.height; overflow: elide;
+        }
+    }
+}

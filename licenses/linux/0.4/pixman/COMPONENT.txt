@@ -1,0 +1,8 @@
+component: pixman
+version: 0.46.4-1.1
+licence: MIT
+upstream: https://gitlab.freedesktop.org/pixman/pixman
+source: Arch Linux package pixman-0.46.4-1.1 (PKGBUILD/sources via the Arch package archive)
+notice-files: package
+libraries:
+  libpixman-1.so.0

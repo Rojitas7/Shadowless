@@ -1,0 +1,9 @@
+component: libpulse
+version: 17.0+r134+g77d25a1e6-2.1
+licence: LGPL-2.1-or-later
+upstream: https://www.freedesktop.org/wiki/Software/PulseAudio/
+source: Arch Linux package libpulse-17.0+r134+g77d25a1e6-2.1 (PKGBUILD/sources via the Arch package archive)
+notice-files: spdx-fallback
+libraries:
+  libpulse.so.0
+  libpulsecommon-17.0.so

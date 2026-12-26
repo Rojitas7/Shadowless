@@ -1,0 +1,8 @@
+component: libsodium
+version: 1.0.22-1.1
+licence: custom:ISC
+upstream: https://github.com/jedisct1/libsodium
+source: Arch Linux package libsodium-1.0.22-1.1 (PKGBUILD/sources via the Arch package archive)
+notice-files: package
+libraries:
+  libsodium.so.26

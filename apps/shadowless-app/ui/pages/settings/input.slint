@@ -1,0 +1,135 @@
+import { Theme } from "../../theme.slint";
+import { SettingsGroup, SubtleButton, AccentButton, AccentCheck, AccentSlider } from "../../controls.slint";
+import { SectionHeader, SettingRow, StackedRow, ToggleRow, SegmentStrip, DarkCombo } from "../../settings-controls.slint";
+import { InputDeviceRow, HudKey } from "../../types.slint";
+import { InputHud } from "../../input-hud.slint";
+
+// INPUT section: the peripheral input overlay is strictly opt-in. Layout "none" (the default) means Core opens no input
+// device. prefs[10..14] = input_layout, input_sidecar, input_corner, input_scale, input_opacity (drafts included).
+// Device access is granted through polkit only after the user ticks the consent box and picks devices.
+export component InputSection inherits VerticalLayout {
+    in property <bool> enabled: true;
+    in property <[string]> prefs;
+    in property <string> status;
+    in property <string> problem;
+    in property <string> access-note;
+    in property <bool> can-grant;
+    in property <bool> show-revoke;
+    in property <bool> can-revoke;
+    in property <[InputDeviceRow]> devices;
+    callback stage(string, string);
+    callback toggle-device(int);
+    callback grant();
+    callback revoke();
+    callback retry();
+    // Geometry of a built-in layout for the preview: its keys and its width ("w") / height ("h") in layout units.
+    pure callback layout-keys(string) -> [HudKey];
+    pure callback layout-dim(string, string) -> float;
+    property <bool> consent: false;
+    property <bool> on: root.prefs[10] != "none" && root.prefs[10] != "";
+    property <string> layout-label: root.prefs[10] == "qwerty" ? "QWERTY (gameplay keys)" : root.prefs[10] == "qwerty-full" ? "QWERTY (full keyboard)"
+        : root.prefs[10] == "arrows" ? @tr("Arrow keys") : root.prefs[10] == "azerty" ? "AZERTY" : root.prefs[10] == "dualsense" ? "DualSense" : @tr("Off");
+    spacing: 8px;
+    SectionHeader { text: @tr("INPUT OVERLAY"); }
+    SettingsGroup {
+        VerticalLayout {
+            SettingRow {
+                label: @tr("Overlay layout");
+                hint: @tr("Shows the keys and buttons you press on top of your clips. Off by default: while it is off no input device is read.");
+                enabled: root.enabled;
+                DarkCombo {
+                    menu-width: 240px;
+                    labels: [@tr("Off"), "QWERTY (gameplay keys)", "QWERTY (full keyboard)", @tr("Arrow keys"), "AZERTY", "DualSense"];
+                    values: ["none", "qwerty", "qwerty-full", "arrows", "azerty", "dualsense"];
+                    current: root.layout-label;
+                    picked(v) => { root.stage("input_layout", v); }
+                }
+            }
+            if root.on : ToggleRow {
+                label: @tr("Save pressed keys with each clip");
+                hint: root.prefs[10] == "qwerty-full"
+                    ? @tr("Writes a <clip>.inputs.json file next to the clip for playback. The full keyboard layout records every key, including anything you type: leave this off if you type passwords or messages while capturing.")
+                    : @tr("Writes a <clip>.inputs.json file next to the clip for playback. Only the keys of the chosen layout are saved; never text, device names or times of day.");
+                enabled: root.enabled;
+                checked: root.prefs[11] == "on";
+                toggled(v) => { root.stage("input_sidecar", v ? "on" : "off"); }
+            }
+            if root.on : StackedRow {
+                label: @tr("Position");
+                enabled: root.enabled;
+                SegmentStrip {
+                    labels: [@tr("Top left"), @tr("Top right"), @tr("Bottom left"), @tr("Bottom right")];
+                    values: ["top-left", "top-right", "bottom-left", "bottom-right"];
+                    current: root.prefs[12];
+                    picked(v) => { root.stage("input_corner", v); }
+                }
+            }
+            if root.on : StackedRow {
+                label: @tr("Size") + " · " + root.prefs[13] + "%";
+                enabled: root.enabled;
+                AccentSlider { minimum: 50; maximum: 200; value: root.prefs[13].to-float(); label: @tr("Size"); edited(v) => { root.stage("input_scale", round(v)); } }
+            }
+            if root.on : StackedRow {
+                label: @tr("Opacity") + " · " + root.prefs[14] + "%";
+                divider: false;
+                enabled: root.enabled;
+                AccentSlider { minimum: 20; maximum: 100; value: root.prefs[14].to-float(); label: @tr("Opacity"); edited(v) => { root.stage("input_opacity", round(v)); } }
+            }
+            // How the overlay will look at the chosen size and opacity (no device is read for this).
+            if root.on : Rectangle {
+                property <[HudKey]> keys: root.layout-keys(root.prefs[10]);
+                property <float> span: max(0.01, root.layout-dim(root.prefs[10], "w"));
+                property <float> aspect: self.span / max(0.01, root.layout-dim(root.prefs[10], "h"));
+                // Same unit as the live overlay (28 px at 100 %), shrunk only when the card is narrower.
+                property <length> want-w: 28px * root.prefs[13].to-float() / 100 * self.span;
+                property <length> hud-w: min(self.want-w, self.width - 28px);
+                height: self.hud-w / max(0.01, self.aspect) + 28px;
+                Rectangle { x: 14px; y: 6px; width: parent.width - 28px; height: parent.height - 12px; border-radius: 8px; background: #0b0e10; }
+                InputHud {
+                    x: 14px + (parent.width - 28px - self.width) / 2; y: 14px;
+                    width: parent.hud-w; height: parent.hud-w / max(0.01, parent.aspect);
+                    unit: parent.hud-w / parent.span;
+                    alpha: root.prefs[14].to-float() / 100;
+                    keys: parent.keys;
+                }
+            }
+        }
+    }
+    SectionHeader { text: @tr("DEVICE ACCESS"); }
+    SettingsGroup {
+        VerticalLayout {
+            padding: 14px; spacing: 10px;
+            Text { text: root.status; color: Theme.text; font-size: 13px; wrap: word-wrap; accessible-role: text; accessible-label: root.status; }
+            if root.problem != "" : Text { text: root.problem; color: Theme.error; font-size: 12px; wrap: word-wrap; accessible-role: text; accessible-label: root.problem; }
+            if root.access-note != "" : Text { text: root.access-note; color: Theme.text-secondary; font-size: 12px; wrap: word-wrap; accessible-role: text; accessible-label: root.access-note; }
+            for d[i] in root.on ? root.devices : [] : HorizontalLayout {
+                spacing: 10px; height: 30px;
+                Rectangle {
+                    width: 24px;
+                    AccentCheck {
+                        y: (parent.height - self.height) / 2; width: 24px; checked: d.selected; enabled: root.enabled && root.can-grant;
+                        accessible-label: d.name;
+                        toggled(v) => { root.toggle-device(i); }
+                    }
+                }
+                Text { horizontal-stretch: 1; text: d.name + " · " + d.kind; color: Theme.text; font-size: 12.5px; vertical-alignment: center; overflow: elide; }
+                Text { text: d.readable ? @tr("Readable") : @tr("No access"); color: d.readable ? Theme.accent : Theme.text-muted; font-size: 12px; vertical-alignment: center; }
+            }
+            if root.on && root.devices.length == 0 : Text { text: @tr("No keyboard, mouse or controller was detected."); color: Theme.text-muted; font-size: 12px; }
+            if root.on && root.can-grant : HorizontalLayout {
+                spacing: 10px;
+                Rectangle { width: 24px; height: 24px; AccentCheck { width: 24px; checked: root.consent; enabled: root.enabled; accessible-label: @tr("I understand"); toggled(v) => { root.consent = v; } } }
+                Text {
+                    horizontal-stretch: 1; wrap: word-wrap; color: Theme.text; font-size: 12px;
+                    text: @tr("I understand: A system rule lets the active seat user read and write input on all devices of each selected model and class until revoked. Shadowless uses key presses only for the overlay and optional clip file. They stay on this computer.");
+                }
+            }
+            if root.on || root.show-revoke : HorizontalLayout {
+                spacing: 8px; alignment: start; height: 34px;
+                if root.on && root.can-grant : AccentButton { width: 150px; font-size: 12.5px; text: @tr("Grant access…"); enabled: root.enabled && root.consent; clicked => { root.grant(); } }
+                if root.show-revoke : SubtleButton { width: 120px; text: @tr("Revoke access"); enabled: root.enabled && root.can-revoke; clicked => { root.revoke(); } }
+                if root.on : SubtleButton { width: 96px; text: @tr("Retry"); enabled: root.enabled; clicked => { root.retry(); } }
+            }
+        }
+    }
+}

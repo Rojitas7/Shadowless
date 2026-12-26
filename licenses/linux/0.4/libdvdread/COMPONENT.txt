@@ -1,0 +1,8 @@
+component: libdvdread
+version: 7.1.1-1.1
+licence: GPL-2.0-or-later
+upstream: https://www.videolan.org/developers/libdvdnav.html
+source: Arch Linux package libdvdread-7.1.1-1.1 (PKGBUILD/sources via the Arch package archive)
+notice-files: spdx-fallback
+libraries:
+  libdvdread.so.8

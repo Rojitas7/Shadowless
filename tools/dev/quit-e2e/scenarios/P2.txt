@@ -1,0 +1,13 @@
+# page: editor:Replay_a.mp4
+# P2: dirty edit, switch clip, confirm dialog, then Discard: the new clip must show.
+@H@ waitreg
+key -M alt -k z -m alt
+wait 4
+vin drag 370 928 532 928
+wait 1
+vin move 350 248 sleep 200 click 350 248
+wait 1
+sh grim -c @SH@/P2a-dialog.png
+vin move 912 605 sleep 200 click 912 605
+wait 3
+sh grim -c @SH@/P2b-after-discard.png

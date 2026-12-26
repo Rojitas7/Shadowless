@@ -1,0 +1,8 @@
+component: openjpeg2
+version: 2.5.4-1.1
+licence: BSD-2-Clause  MIT
+upstream: https://github.com/uclouvain/openjpeg
+source: Arch Linux package openjpeg2-2.5.4-1.1 (PKGBUILD/sources via the Arch package archive)
+notice-files: package
+libraries:
+  libopenjp2.so.7

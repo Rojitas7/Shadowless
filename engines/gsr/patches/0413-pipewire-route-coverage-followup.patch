@@ -1,0 +1,188 @@
+From: Shadowless <engine@shadowless.invalid>
+Subject: [PATCH] Preserve dynamic audio coverage and route loss bounds
+
+Keep the established per-side mapping across port churn and require full
+coverage for declared stereo setup. Use first attempt time until a healthy
+fence verifies the route, close outages on source ineligibility, and skip
+background syncs with no healthy watermark to advance.
+
+diff --git a/include/pipewire_audio.h b/include/pipewire_audio.h
+--- a/include/pipewire_audio.h
++++ b/include/pipewire_audio.h
+@@ -24,9 +24,10 @@
+     gsr_pipewire_audio_node_type type;
+     bool is_virtual;
+     double route_setup_since, missing_route_since;
+-    double route_verified_at, route_loss_from;
++    double route_ready_at, route_verified_at, route_loss_from;
+     int route_loss_sync;
+-    unsigned int declared_channels, required_channels, required_links, required_sides;
++    unsigned int declared_channels, layout_declaration, required_channels;
++    unsigned int required_left_links, required_right_links;
+     bool ever_routed;
+     bool route_failure_reported;
+     bool is_application; /* The node has application properties (application.id, application.name or application.process.binary), so it's an application and not a device or a module stream */
+diff --git a/src/pipewire_audio.c b/src/pipewire_audio.c
+--- a/src/pipewire_audio.c
++++ b/src/pipewire_audio.c
+@@ -21,12 +21,17 @@
+     bool done;
+ } gsr_pipewire_audio_save_fence;
+ 
++static bool can_verify_route(const gsr_pipewire_audio_node *node, double when) {
++    return node->ever_routed && !node->missing_route_since &&
++        when >= node->route_ready_at && when > node->route_verified_at;
++}
++
+ /* A reply drains events ordered before the request. Use the request time so
+    delivery latency cannot move the verified point past a queued loss. */
+ static void verify_healthy_routes(gsr_pipewire_audio *self, double when) {
+     for(size_t i = 0; i < self->num_stream_nodes; ++i) {
+         gsr_pipewire_audio_node *node = &self->stream_nodes[i];
+-        if(node->ever_routed && !node->missing_route_since && when > node->route_verified_at)
++        if(can_verify_route(node, when))
+             node->route_verified_at = when;
+     }
+ }
+@@ -122,8 +127,12 @@
+     return false;
+ }
+ 
++static bool gsr_pipewire_audio_source_eligible(const gsr_pipewire_audio_node *node) {
++    return node->type == GSR_PIPEWIRE_AUDIO_NODE_TYPE_STREAM_OUTPUT && !node->is_virtual;
++}
++
+ static bool gsr_pipewire_audio_node_is_application(const gsr_pipewire_audio_node *node) {
+-    return node->type == GSR_PIPEWIRE_AUDIO_NODE_TYPE_STREAM_OUTPUT && node->is_application && !node->is_virtual;
++    return gsr_pipewire_audio_source_eligible(node) && node->is_application;
+ }
+ 
+ static bool requested_link_has_type(const gsr_pipewire_audio_requested_link *requested_link, gsr_pipewire_audio_requested_type type) {
+@@ -352,7 +361,7 @@
+ 
+     const bool app = gsr_pipewire_audio_node_is_application(node);
+     if(request->route == GSR_DYNAMIC_AUDIO_ROUTE_REMAINDER) {
+-        if(node->is_virtual)
++        if(!gsr_pipewire_audio_source_eligible(node))
+             return false;
+         if(!app || !node->name[0])
+             return true;
+@@ -506,18 +515,22 @@
+ }
+ 
+ static void update_dynamic_route(gsr_pipewire_audio *self, gsr_pipewire_audio_node *node, bool ready) {
++    const double now = clock_get_monotonic_seconds();
+     if(!node->ever_routed && node->missing_route_since == 0.0) {
+         /* A new node can be discovered before its ports or links are ready. */
+-        const double now = clock_get_monotonic_seconds();
+-        if(!ready && node->route_setup_since == 0.0)
++        if(node->route_setup_since == 0.0)
+             node->route_setup_since = now;
+         check_route_setup_timeout(node, now);
+         if(!ready && node->missing_route_since == 0.0)
+             return;
+     }
+     if(ready) {
++        /* Until a fence verifies the first ready route, loss can reach back
++           to the initial attempt, even if both callbacks arrive together. */
++        if(!node->ever_routed)
++            node->route_verified_at = node->route_setup_since > 0.0 ? node->route_setup_since : node->missing_route_since;
+         if(!node->ever_routed || node->missing_route_since > 0.0)
+-            node->route_verified_at = clock_get_monotonic_seconds();
++            node->route_ready_at = now;
+         node->ever_routed = true;
+         node->route_setup_since = 0.0;
+     }
+@@ -565,12 +578,15 @@
+         const gsr_pipewire_audio_port *left, const gsr_pipewire_audio_port *right, bool create) {
+     gsr_pipewire_audio_desired_link desired[64];
+     const size_t count = left && right ? gsr_pipewire_get_node_output_ports(self, output, desired, 64, left, right) : 0;
+-    unsigned int sides = 0, channels = 0;
++    unsigned int left_links = 0, right_links = 0, channels = 0;
+     bool ready = count > 0;
+     for(size_t i = 0; i < count; ++i) {
+         const gsr_pipewire_audio_port *source = desired[i].output_port;
+         const gsr_pipewire_audio_port *sink = desired[i].input_port;
+-        sides |= sink == left ? 1 : 2;
++        if(sink == left)
++            ++left_links;
++        else
++            ++right_links;
+         if(i == 0 || source != desired[i - 1].output_port)
+             ++channels;
+         if(create) {
+@@ -588,17 +604,29 @@
+         }
+     }
+     const bool mono = channels == 1 && string_ends_with(desired[0].output_port->name, "_MONO");
+-    /* A confirmed layout can replace a prior one. A smaller port inventory
+-       by itself can also be a missing channel and leaves the outage open. */
+-    const bool confirmed_layout = channels > 0 && (channels == output->declared_channels || mono);
+-    ready &= confirmed_layout ||
+-        (channels >= output->required_channels &&
+-            count >= output->required_links && (sides & output->required_sides) == output->required_sides);
++    const bool stereo_ready = channels >= 2 && left_links && right_links;
++    const bool first_layout = !output->ever_routed;
++    const unsigned int previous_count = output->layout_declaration ? output->layout_declaration : output->required_channels;
++    /* Port churn can preserve coverage, but changing the required mapping
++       takes a new declaration or a genuine mono output. */
++    const bool changed_declaration = output->declared_channels && output->declared_channels != previous_count &&
++        channels == output->declared_channels && (channels != 2 || stereo_ready);
++    if(first_layout)
++        ready &= output->declared_channels != 2 || stereo_ready;
++    else if(!mono && !changed_declaration)
++        ready &= channels >= output->required_channels &&
++            left_links >= output->required_left_links && right_links >= output->required_right_links;
+     if(ready) {
+         output->route_loss_sync = 0;
+-        output->required_channels = channels;
+-        output->required_links = count;
+-        output->required_sides = sides;
++        /* A live mono mapping must not consume a declaration for ports
++           whose links have yet to arrive. */
++        if(first_layout || changed_declaration)
++            output->layout_declaration = output->declared_channels;
++        if(first_layout || mono || changed_declaration) {
++            output->required_channels = channels;
++            output->required_left_links = left_links;
++            output->required_right_links = right_links;
++        }
+     }
+     /* Link callbacks establish readiness at delivery time, even if the next
+        recorder poll runs past the setup deadline. */
+@@ -842,8 +870,15 @@
+ uint64_t gsr_pipewire_audio_route_failures(gsr_pipewire_audio *self, bool check_pending) {
+     pw_thread_loop_lock(self->thread_loop);
+     reconcile_dynamic_links(self);
+-    if(self->route_checkpoint_sync <= 0)
+-        checkpoint_routes(self, clock_get_monotonic_seconds());
++    if(self->route_checkpoint_sync <= 0) {
++        const double now = clock_get_monotonic_seconds();
++        for(size_t i = 0; i < self->num_stream_nodes; ++i) {
++            if(can_verify_route(&self->stream_nodes[i], now)) {
++                checkpoint_routes(self, now);
++                break;
++            }
++        }
++    }
+     uint64_t failures = self->route_failures;
+     if(check_pending) {
+         failures += self->core_failed;
+@@ -1147,14 +1182,16 @@
+                     gsr_pipewire_audio_remove_owned_link(self, i);
+                 }
+             }
+-            if(!is_virtual || is_application) {
++            if(gsr_pipewire_audio_source_eligible(existing_node)) {
+                 if(detached && existing_node->ever_routed) {
+                     existing_node->route_loss_sync = 0;
+                     dynamic_route_status(self, existing_node, false);
+                 }
+             } else {
++                check_route_setup_timeout(existing_node, clock_get_monotonic_seconds());
+                 existing_node->route_loss_sync = 0;
+                 existing_node->route_setup_since = 0.0;
++                existing_node->ever_routed = false;
+                 dynamic_route_status(self, existing_node, true);
+             }
+             gsr_pipewire_audio_create_links(self);

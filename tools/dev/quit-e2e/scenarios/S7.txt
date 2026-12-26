@@ -1,0 +1,6 @@
+# page: player:Replay_a.mp4
+wait 2
+sh timeout 20 /home/zefth/.local/share/shadowless-dev-bundle-0.4.0-rc8/shadowless-dev.sh ui
+wait 6
+sh grim -c @SH@/S7-player.png
+sh /home/zefth/.local/share/shadowless-dev-bundle-0.4.0-rc8/shadowless-dev.sh down

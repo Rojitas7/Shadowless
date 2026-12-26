@@ -1,0 +1,8 @@
+wait 2
+key -M alt -k z -m alt
+wait 3
+vin move 775 170 sleep 200 click 775 170
+wait 3
+vin move 980 102 sleep 200 click 980 102
+wait 4
+shot nav-editor

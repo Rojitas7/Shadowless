@@ -1,0 +1,60 @@
+[package]
+name = "shadowless-app"
+version = "0.0.1"
+edition = "2021"
+publish = false
+
+[features]
+default = []
+# Release packaging only: production identity and locations (shadowless-core-proto/production).
+production = ["shadowless-core-proto/production"]
+# Clip playback through libmpv; needs the femtovg (OpenGL) renderer.
+mpv = ["dep:libmpv2-sys", "dep:libc", "dep:shadowless-media", "slint/renderer-femtovg"]
+# Linux/Wayland: present the same UI on a wlr-layer-shell OVERLAY surface (EGL + femtovg) instead of a desktop window.
+layer = ["mpv", "dep:smithay-client-toolkit", "dep:wayland-client", "dep:wayland-backend", "dep:glutin", "dep:raw-window-handle"]
+
+[dependencies]
+libmpv2-sys = { version = "4.0", optional = true }
+libc = { version = "0.2", optional = true }
+chrono = { version = "0.4", default-features = false, features = ["std"] }
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "bmp", "webp", "gif"] }
+i-slint-backend-testing = { version = "=1.19.1", features = ["renderer-software"] }
+serde_json = "1"
+shadowless-client = { path = "../../crates/client" }
+shadowless-media = { path = "../../crates/media", optional = true }
+shadowless-core-proto = { path = "../../crates/core" }
+shadowless-input = { path = "../../crates/input" }
+slint = { version = "=1.19.1", default-features = false, features = ["std", "backend-winit", "renderer-software", "compat-1-2"] }
+tempfile = "3"
+
+# Linux needs the Wayland glue explicitly or winit has no display backend (no window appears).
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_System_Com", "Win32_System_LibraryLoader", "Win32_UI_Controls_Dialogs", "Win32_UI_Shell", "Win32_UI_Shell_Common", "Win32_UI_WindowsAndMessaging", "Win32_Graphics_Gdi"] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+url = "2"
+zbus = { version = "5", default-features = false, features = ["blocking-api", "async-io"] }
+slint = { version = "=1.19.1", default-features = false, features = ["backend-winit-wayland"] }
+smithay-client-toolkit = { version = "0.20", optional = true }
+wayland-client = { version = "0.31", optional = true }
+wayland-backend = { version = "0.3", features = ["client_system"], optional = true }
+glutin = { version = "0.32", default-features = false, features = ["egl", "wayland"], optional = true }
+raw-window-handle = { version = "0.6", optional = true }
+
+[build-dependencies]
+slint-build = "=1.19.1"
+
+# Keep desktop dependencies out of the shared Core workspace.
+[workspace]
+
+# Development builds keep file:line backtraces but drop full debuginfo (measured 2026-12-12: ~47 % smaller target,
+# ~13 % faster cold build). For a real debugger session: `cargo build --profile debugging`.
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+debug = false
+
+[profile.debugging]
+inherits = "dev"
+debug = true

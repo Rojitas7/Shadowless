@@ -1,0 +1,8 @@
+component: vmaf
+version: 3.2.1-1.1
+licence: BSD-2-Clause-Patent
+upstream: https://github.com/Netflix/vmaf/
+source: Arch Linux package vmaf-3.2.1-1.1 (PKGBUILD/sources via the Arch package archive)
+notice-files: package
+libraries:
+  libvmaf.so.3

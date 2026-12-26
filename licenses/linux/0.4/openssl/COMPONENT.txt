@@ -1,0 +1,9 @@
+component: openssl
+version: 4.1.1-1.1
+licence: Apache-2.0
+upstream: https://www.openssl.org
+source: Arch Linux package openssl-4.1.1-1.1 (PKGBUILD/sources via the Arch package archive)
+notice-files: package
+libraries:
+  libcrypto.so.4
+  libssl.so.4

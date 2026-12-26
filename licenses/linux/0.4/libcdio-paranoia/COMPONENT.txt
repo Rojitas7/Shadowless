@@ -1,0 +1,9 @@
+component: libcdio-paranoia
+version: 10.2+2.0.2-3.1
+licence: GPL-3.0-or-later
+upstream: https://www.gnu.org/software/libcdio/
+source: Arch Linux package libcdio-paranoia-10.2+2.0.2-3.1 (PKGBUILD/sources via the Arch package archive)
+notice-files: spdx-fallback
+libraries:
+  libcdio_cdda.so.2
+  libcdio_paranoia.so.2

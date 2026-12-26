@@ -1,0 +1,27 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Shadowless Dev <dev@localhost.invalid>
+Date: Wed, 9 Dec 2026 22:12:23 -0500
+Subject: [PATCH] Bind to the parent only for a managed launch
+
+Standalone invocations and probes keep stock behaviour; Core opts in with SHADOWLESS_GSR_PARENT_PID=<its pid>.
+
+diff --git a/src/cli/main.c b/src/cli/main.c
+index 07ac8dc..1909da5 100644
+--- a/src/cli/main.c
++++ b/src/cli/main.c
+@@ -694,8 +694,11 @@ static int run(args_parser *arg_parser) {
+ 
+ #include "../../include/shadowless_parent.h"
+ int main(int argc, char **argv) {
++    /* Only a managed launch (Core sets the variable to its own pid) binds the recorder to its parent. Probes and
++       standalone invocations behave like stock gpu-screen-recorder. */
+     const char *launcher_pid = getenv("SHADOWLESS_GSR_PARENT_PID");
+-    shadowless_bind_parent(launcher_pid ? atoi(launcher_pid) : 0);
++    if(launcher_pid && atoi(launcher_pid) > 1)
++        shadowless_bind_parent((pid_t)atoi(launcher_pid));
+     setlocale(LC_ALL, "C"); /* Sigh... stupid C */
+ #ifdef __GLIBC__
+     mallopt(M_MMAP_THRESHOLD, 65536);
+-- 
+2.56.1
+

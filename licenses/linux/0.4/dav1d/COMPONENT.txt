@@ -1,0 +1,8 @@
+component: dav1d
+version: 1.5.5-1.1
+licence: BSD-2-Clause
+upstream: https://code.videolan.org/videolan/dav1d
+source: Arch Linux package dav1d-1.5.5-1.1 (PKGBUILD/sources via the Arch package archive)
+notice-files: package
+libraries:
+  libdav1d.so.7

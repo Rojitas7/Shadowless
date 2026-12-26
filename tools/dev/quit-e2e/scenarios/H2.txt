@@ -1,0 +1,15 @@
+# page: editor:Replay_desktop.mp4
+# H2: trim edited and then dragged back to the exact baseline clears the dirty state: Escape goes straight to the Dashboard.
+@H@ gate_open
+wait 2
+key -M alt -k z -m alt
+wait 4
+vin drag 370 928 532 928
+wait 1
+sh grim -c @SH@/H2a-edited.png
+vin drag 532 928 360 928
+wait 1
+sh grim -c @SH@/H2b-reverted.png
+key -k Escape
+wait 2
+sh grim -c @SH@/H2c-escape-after-revert.png

@@ -1,0 +1,7 @@
+component: AppImage type2 runtime (prefix of the .AppImage file, not in the AppDir)
+upstream: https://github.com/AppImage/type2-runtime
+runtime-x86_64 sha256: 617aa77314d57c8b8e4fae9c3f0b35af7b30d5529cb69e98f64f92510ed98a46
+licence: MIT (runtime) with statically linked fuse (LGPL-2.1-only), squashfuse (BSD-2-Clause),
+  musl (MIT), zlib (Zlib), zstd (BSD-3-Clause/GPL-2.0 dual) and mimalloc (MIT)
+  [from the notices preserved from the 0.3 tree; verify against the pinned runtime build]
+preserved-notices: 11 files copied from the repo's 0.3 tree

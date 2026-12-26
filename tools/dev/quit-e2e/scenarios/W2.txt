@@ -1,0 +1,6 @@
+# page: player:Replay_gone.mp4
+# W2: a clip name whose file does not exist in the library folder (moved/deleted outside the app): explicit message, black cover, no mpv load, no decoder retry.
+@H@ waitreg
+key -M alt -k z -m alt
+wait 4
+sh grim -c @SH@/W2a-missing.png

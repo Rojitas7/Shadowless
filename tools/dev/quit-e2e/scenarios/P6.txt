@@ -1,0 +1,12 @@
+# page: editor:Replay_a.mp4
+# P6: switch to the 10-bit 1440p clip (NVDEC cannot decode it: hwdec fallback chain) and record thread stacks + a picture afterwards.
+@H@ waitreg
+@H@ gate_open
+key -M alt -k z -m alt
+wait 4
+vin move 350 195 sleep 200 click 350 195
+wait 6
+sh grim -c @SH@/P6a-after-switch.png
+sh sh -c 'ps -L -o tid,stat,pcpu,wchan:28,comm -p $(for d in /proc/[0-9]*; do [ "$(readlink $d/exe)" = "@U@/apps/shadowless-app/target/debug/shadowless-app" ] && echo ${d#/proc/}; done | head -1) > @S@/stack1.txt 2>&1'
+wait 2
+sh sh -c 'ps -L -o tid,stat,pcpu,wchan:28,comm -p $(for d in /proc/[0-9]*; do [ "$(readlink $d/exe)" = "@U@/apps/shadowless-app/target/debug/shadowless-app" ] && echo ${d#/proc/}; done | head -1) > @S@/stack2.txt 2>&1'

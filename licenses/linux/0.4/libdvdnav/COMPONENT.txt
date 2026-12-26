@@ -1,0 +1,8 @@
+component: libdvdnav
+version: 7.0.0-1.1
+licence: GPL-2.0-or-later
+upstream: https://www.videolan.org/developers/libdvdnav.html
+source: Arch Linux package libdvdnav-7.0.0-1.1 (PKGBUILD/sources via the Arch package archive)
+notice-files: spdx-fallback
+libraries:
+  libdvdnav.so.4

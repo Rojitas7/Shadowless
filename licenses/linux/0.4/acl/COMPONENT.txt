@@ -1,0 +1,8 @@
+component: acl
+version: 2.4.0-1.1
+licence: LGPL-2.1-or-later AND GPL-2.0-or-later
+upstream: https://savannah.nongnu.org/projects/acl
+source: Arch Linux package acl-2.4.0-1.1 (PKGBUILD/sources via the Arch package archive)
+notice-files: spdx-fallback
+libraries:
+  libacl.so.1

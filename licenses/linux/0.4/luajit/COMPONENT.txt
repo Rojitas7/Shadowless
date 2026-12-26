@@ -1,0 +1,8 @@
+component: luajit
+version: 2.1.1795877850+b82d612-1.1
+licence: MIT
+upstream: https://luajit.org/
+source: Arch Linux package luajit-2.1.1795877850+b82d612-1.1 (PKGBUILD/sources via the Arch package archive)
+notice-files: package
+libraries:
+  libluajit-5.1.so.2

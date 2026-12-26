@@ -1,0 +1,425 @@
+// Controls ported from the original WPF styles (Theme.xaml / SettingsWindow.xaml). Names follow the WPF style keys.
+import { Theme, Popups } from "theme.slint";
+import { Icon, Icons, Ring } from "icons.slint";
+
+export component SettingsGroup inherits Rectangle {   // style SettingsGroup: surface, 1px divider, radius 12
+    background: Theme.card;
+    border-width: 1px;
+    border-color: Theme.divider;
+    border-radius: 12px;
+}
+
+export component AccentButton inherits Rectangle {    // style AccentButton: radius 11, ExtraBold
+    in property <string> text;
+    in property <bool> enabled: true;
+    in property <length> font-size: 14px;
+    callback clicked();
+    min-height: 32px;
+    border-radius: 11px;
+    border-width: 1px;
+    border-color: fs.has-focus ? Theme.accent : transparent;
+    background: !enabled ? Theme.border : ta.has-hover ? Theme.accent-hover : Theme.accent;
+    opacity: ta.pressed && enabled ? 0.78 : 1.0;
+    animate background { duration: 120ms; }
+    accessible-role: button;
+    accessible-label: root.text;
+    accessible-enabled: root.enabled;
+    accessible-action-default => { if (root.enabled) { root.clicked(); } }
+    fs := FocusScope {
+        enabled: root.enabled;
+        key-pressed(e) => {
+            if (e.text == Key.Return || e.text == " ") { root.clicked(); return accept; }
+            reject
+        }
+    }
+    ta := TouchArea { enabled: root.enabled; clicked => { fs.focus(); root.clicked(); } }
+    @children
+    if root.text != "" : Text {
+        text: root.text;
+        color: root.enabled ? Theme.on-accent : Theme.text-muted;
+        font-size: root.font-size;
+        font-weight: 800;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+    }
+}
+
+export component SubtleButton inherits Rectangle {    // style SubtleButton: control surface, 1px control border
+    in property <string> text;
+    in property <bool> enabled: true;
+    in property <length> font-size: 11.5px;
+    out property <bool> hovering: ta.has-hover;
+    callback clicked();
+    out property <length> natural-width: label.preferred-width + 24px;
+    height: 32px;
+    width: natural-width;
+    border-radius: 9px;
+    border-width: 1px;
+    border-color: fs.has-focus || ta.has-hover ? Theme.accent-dim : Theme.border-control;
+    background: ta.has-hover ? Theme.chip : Theme.control;
+    opacity: !enabled ? 0.4 : ta.pressed ? 0.78 : 1.0;
+    animate background { duration: 120ms; }
+    accessible-role: button;
+    accessible-label: root.text;
+    accessible-action-default => { if (root.enabled) { root.clicked(); } }
+    fs := FocusScope {
+        enabled: root.enabled;
+        key-pressed(e) => {
+            if (e.text == Key.Return || e.text == " ") { root.clicked(); return accept; }
+            reject
+        }
+    }
+    ta := TouchArea { enabled: root.enabled; clicked => { fs.focus(); root.clicked(); } }
+    label := Text {
+        text: root.text;
+        color: ta.has-hover ? Theme.text : Theme.text-secondary;
+        font-size: root.font-size;
+        font-weight: 700;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+    }
+}
+
+// Tooltip drawn in the tree: delayed in (no flicker while passing over), instant out, never receives input.
+export component HoverTip inherits Rectangle {
+    in property <string> text;
+    in property <bool> shown;
+    in property <bool> below: true;
+    // Size of the control it describes (a component cannot read its parent's geometry).
+    in property <length> anchor-width;
+    in property <length> anchor-height;
+    x: (root.anchor-width - self.width) / 2;
+    y: root.below ? root.anchor-height + 6px : -self.height - 6px;
+    width: tt.preferred-width + 14px; height: 22px; border-radius: 6px; z: 100;
+    background: Theme.card; border-width: 1px; border-color: Theme.border-control;
+    opacity: root.shown && root.text != "" ? 1 : 0;
+    visible: self.opacity > 0;
+    animate opacity { duration: root.shown ? 120ms : 0ms; delay: root.shown ? 450ms : 0ms; easing: ease-out; }
+    tt := Text { text: root.text; color: Theme.text; font-size: 11px; horizontal-alignment: center; vertical-alignment: center; }
+}
+
+export component IconButton inherits Rectangle {      // style IconButton (gear)
+    in property <string> icon;
+    in property <string> tip;
+    in property <bool> tip-below: true;
+    in property <bool> enabled: true;
+    out property <bool> hovering: ta.has-hover;
+    callback clicked();
+    width: 40px;
+    height: 40px;
+    border-radius: 9px;
+    background: ta.has-hover ? Theme.chip : transparent;
+    animate background { duration: 120ms; }
+    accessible-role: button;
+    accessible-label: root.tip;
+    accessible-action-default => { root.clicked(); }
+    ta := TouchArea { enabled: root.enabled; clicked => { root.clicked(); } }
+    Icon { d: root.icon; size: 15px; tint: ta.has-hover ? Theme.text : Theme.text-secondary; }
+    // In-tree tooltip (no popup, no TouchArea): it can never take the pointer, and it hides the moment the hover ends
+    // (owner RC9 report: the old close-on-click popup stayed open and swallowed hover and the next click).
+    HoverTip { text: root.tip; shown: ta.has-hover; below: root.tip-below; anchor-width: root.width; anchor-height: root.height; }
+}
+
+export component ToggleSwitch inherits Rectangle {    // style ToggleSwitch: toggle-off track, accent when on, round knob
+    in property <bool> checked;   // controlled: the owner applies `toggled` (settings stage it first)
+    in property <string> label;
+    callback toggled(bool);
+    width: 44px;
+    height: 24px;
+    border-radius: 12px;
+    background: checked ? Theme.accent : Theme.toggle-off;
+    animate background { duration: 140ms; }
+    accessible-role: switch;
+    accessible-label: root.label;
+    accessible-checked: root.checked;
+    accessible-action-default => { root.toggled(!root.checked); }
+    Rectangle {
+        width: 18px;
+        height: 18px;
+        border-radius: 9px;
+        y: 3px;
+        x: root.checked ? parent.width - 21px : 3px;
+        background: Theme.toggle-knob;
+        animate x { duration: 140ms; easing: ease-out; }
+    }
+    TouchArea { clicked => { root.toggled(!root.checked); } }
+}
+
+// Dashboard link (style DashboardLinkButton): quiet text that turns accent on hover.
+export component LinkText inherits Rectangle {
+    in property <string> text;
+    in property <bool> mono;
+    in property <length> font-size: 11.5px;
+    callback clicked();
+    width: t.preferred-width;
+    height: t.preferred-height;
+    accessible-role: button;
+    accessible-label: root.text;
+    accessible-action-default => { root.clicked(); }
+    ta := TouchArea { clicked => { root.clicked(); } }
+    t := Text {
+        text: root.text;
+        font-family: root.mono ? "monospace" : "";
+        font-size: root.font-size;
+        color: ta.has-hover ? Theme.accent : #aeb8bd;
+        overflow: elide;
+    }
+}
+
+// Overlay mode tile (style OverlayModeTile): 64 px ring + 18 px dot, 16 px semibold label, chevron; opens its menu on click.
+export component ModeTile inherits Rectangle {
+    in property <string> label;
+    in property <string> sub;   // small contextual status line under the label
+    in property <bool> active;
+    in property <bool> spin: false;
+    in property <color> active-color: Theme.accent;
+    in property <bool> dashed: true;
+    in property <bool> enabled: true;
+    in property <[string]> items;
+    in property <[bool]> items-enabled;
+    in property <[string]> item-icons;   // optional, same order as items
+    callback picked(int);
+    border-radius: 14px;
+    border-width: active || fs.has-focus ? 2px : 1px;
+    border-color: active || fs.has-focus ? root.active-color : Theme.divider;
+    background: active ? root.active-color.with-alpha(0.09) : ta.has-hover ? Theme.chip : Theme.card;
+    opacity: !enabled ? 0.4 : ta.pressed ? 0.78 : 1.0;
+    animate background { duration: 120ms; }
+    accessible-role: button;
+    accessible-label: root.label;
+    accessible-enabled: root.enabled;
+    accessible-action-default => { if (root.enabled) { Popups.any = true; menu.show(); } }
+    fs := FocusScope {
+        enabled: root.enabled;
+        key-pressed(e) => {
+            if (e.text == Key.Return || e.text == " ") { Popups.any = true; menu.show(); return accept; }
+            reject
+        }
+    }
+    ta := TouchArea { enabled: root.enabled; clicked => { fs.focus(); Popups.any = true; menu.show(); } }
+    Icon { d: Icons.chevron; x: parent.width - 26px; y: 14px; size: 10px; stroke: 2px; tint: root.active ? root.active-color : (ta.has-hover ? Theme.text : Theme.text-secondary); }
+    VerticalLayout {
+        alignment: center;
+        spacing: 10px;
+        // fixed-size round icon container: the ring is drawn at its natural size, never stretched to fill the card
+        Rectangle {
+            height: 76px;
+            Rectangle {
+                x: (parent.width - 76px) / 2; width: 76px; height: 76px; border-radius: 38px;
+                background: root.active ? root.active-color.with-alpha(0.16) : Theme.state-hover;
+                animate background { duration: 120ms; }
+                Ring {
+                    x: 15px; y: 15px; size: 46px; thickness: 3.4px; dot-size: 11px; dashed: root.dashed;
+                    track: true;
+                    spin: root.active && root.spin;
+                    tint: root.active ? root.active-color : #8a969e;
+                }
+            }
+        }
+        Text {
+            text: root.label;
+            font-size: 16px;
+            font-weight: 700;
+            horizontal-alignment: center;
+            color: root.active ? root.active-color : Theme.text;
+        }
+        Text {
+            text: root.sub;
+            visible: root.sub != "";
+            font-size: 12px;
+            horizontal-alignment: center;
+            color: root.active ? root.active-color : Theme.text-secondary;
+        }
+    }
+    property <int> esc-gen: Popups.close-gen;
+    changed esc-gen => { menu.close(); }
+    menu := PopupWindow {
+        x: 12px;
+        y: parent.height - 12px;
+        width: 220px;
+        height: root.items.length * 34px + 12px;
+        Rectangle { background: #151a1d; border-width: 1px; border-color: Theme.border; border-radius: 12px; }
+        VerticalLayout {
+            padding: 6px;
+            for item[i] in root.items : Rectangle {
+                height: 34px;
+                border-radius: 8px;
+                background: mi.has-hover && root.items-enabled[i] ? Theme.chip : transparent;
+                opacity: root.items-enabled[i] ? 1.0 : 0.4;
+                if i < root.item-icons.length : Icon { x: 12px; y: (parent.height - 14px) / 2; size: 14px; stroke: 1.8px; d: root.item-icons[i]; tint: Theme.text-secondary; }
+                Text { x: i < root.item-icons.length ? 34px : 12px; width: parent.width - self.x - 12px; height: parent.height; vertical-alignment: center; overflow: elide; text: item; color: Theme.text; font-size: 12.5px; }
+                mi := TouchArea { enabled: root.items-enabled[i]; clicked => { root.picked(i); } }
+            }
+        }
+    }
+}
+
+// Audio source chip (styles AudioMuteButton + AudioVolumeButton inside a SettingsGroup-like surface).
+export component AudioChip inherits Rectangle {
+    in property <string> icon;
+    in property <string> label;
+    in property <string> volume-text: "100%";
+    in property <bool> muted;
+    in property <bool> enabled: true;
+    callback toggle-mute();
+    callback open-volume();
+    height: 42px;
+    background: Theme.card;
+    border-width: 1px;
+    border-color: Theme.divider;
+    border-radius: 10px;
+    opacity: enabled ? 1.0 : 0.4;
+    HorizontalLayout {
+        Rectangle {
+            width: 42px;
+            Rectangle {
+                width: 100%;
+                height: 40px;
+                border-radius: 9px;
+                background: !root.muted ? Theme.accent-chip-bg : (mute.has-hover ? Theme.chip : transparent);
+                Icon { d: root.icon; size: 18px; tint: !root.muted ? Theme.accent : Theme.text-muted; }
+                if root.muted : Path {
+                    commands: "M 1 1 L 17 17";
+                    x: (parent.width - 18px) / 2;
+                    y: (parent.height - 18px) / 2;
+                    width: 18px;
+                    height: 18px;
+                    viewbox-width: 18;
+                    viewbox-height: 18;
+                    stroke: Theme.text-secondary;
+                    stroke-width: 2px;
+                }
+            }
+            accessible-role: button;
+            accessible-label: root.label;
+            mute := TouchArea { enabled: root.enabled; clicked => { root.toggle-mute(); } }
+        }
+        Rectangle {
+            horizontal-stretch: 1;
+            Rectangle { y: 1px; height: 40px; border-radius: 9px; background: vol.has-hover ? Theme.chip : transparent; }
+            HorizontalLayout {
+                padding-left: 8px;
+                padding-right: 8px;
+                spacing: 6px;
+                Text { text: root.label; font-size: 12px; color: Theme.text-secondary; vertical-alignment: center; overflow: elide; horizontal-stretch: 1; }
+                Text { text: root.volume-text; font-family: "monospace"; font-size: 11px; color: Theme.text-secondary; vertical-alignment: center; }
+                VerticalLayout {
+                    alignment: center;
+                    Icon { d: Icons.chevron-down; size: 11px; stroke: 2px; tint: Theme.text-secondary; }
+                }
+            }
+            vol := TouchArea { enabled: root.enabled; clicked => { root.open-volume(); } }
+        }
+    }
+}
+
+// Fixed-size SubtleButton for toolbars/rows (natural width).
+export component FitButton inherits Rectangle {
+    in property <string> text;
+    in property <bool> enabled: true;
+    callback clicked();
+    width: b.natural-width;
+    height: 30px;
+    b := SubtleButton { text: root.text; enabled: root.enabled; clicked => { root.clicked(); } }
+}
+
+// Checkbox in the theme accent (std CheckBox ignores the Shadowless accent).
+export component AccentCheck inherits Rectangle {
+    in property <bool> checked;
+    in property <bool> partial;
+    in property <string> tip;
+    in property <string> text;
+    in property <bool> enabled: true;
+    callback toggled(bool);
+    height: 24px;
+    opacity: root.enabled ? 1.0 : 0.4;
+    accessible-role: checkbox;
+    accessible-label: root.text;
+    accessible-description: root.tip;
+    accessible-checked: root.checked;
+    HorizontalLayout {
+        spacing: 8px;
+        Rectangle {
+            width: 18px; height: 18px; y: (parent.height - 18px) / 2; border-radius: 5px;
+            background: root.checked ? Theme.accent : Theme.control;
+            border-width: 1px; border-color: root.checked ? Theme.accent : Theme.border-control;
+            animate background { duration: 120ms; }
+            if root.checked : Path {
+                width: 18px; height: 18px; viewbox-width: 18; viewbox-height: 18;
+                commands: "M 4.5 9.5 L 7.8 12.5 L 13.5 5.8";
+                stroke: Theme.on-accent; stroke-width: 2px; stroke-line-cap: round; stroke-line-join: round; fill: transparent;
+            }
+            if root.partial : Rectangle {
+                x: 4px; y: 8px; width: 10px; height: 2px; border-radius: 1px; background: Theme.accent;
+            }
+        }
+        Text { text: root.text; horizontal-stretch: 1; overflow: elide; color: Theme.text; font-size: 12.5px; vertical-alignment: center; }
+    }
+    focus := FocusScope {
+        key-pressed(e) => {
+            if (root.enabled && (e.text == " " || e.text == Key.Return)) { root.toggled(!root.checked); return accept; }
+            reject
+        }
+    }
+    border-width: focus.has-focus ? 1px : 0px; border-color: Theme.accent;
+    accessible-action-default => { if (root.enabled) { root.toggled(!root.checked); } }
+    touch := TouchArea { enabled: root.enabled; clicked => { focus.focus(); root.toggled(!root.checked); } }
+    if root.tip != "" && root.tip != root.text : Rectangle {
+        x: parent.width + 4px; width: full-label.preferred-width + 12px; height: parent.height; z: 10;
+        background: Theme.card; border-width: 1px; border-color: Theme.border-control; border-radius: 6px;
+        opacity: touch.has-hover || focus.has-focus ? 1 : 0; visible: self.opacity > 0;
+        animate opacity { duration: 100ms; delay: touch.has-hover ? 350ms : 0ms; }
+        full-label := Text { text: root.tip; font-size: 11px; color: Theme.text; horizontal-alignment: center; vertical-alignment: center; }
+    }
+
+}
+
+// Switch with a label, using the themed ToggleSwitch.
+export component LabeledSwitch inherits HorizontalLayout {
+    in property <bool> checked;
+    in property <string> text;
+    in property <bool> enabled: true;
+    callback toggled(bool);
+    spacing: 10px;
+    opacity: root.enabled ? 1.0 : 0.4;
+    ToggleSwitch { checked: root.checked; label: root.text; toggled(v) => { if (root.enabled) { root.toggled(v); } } }
+    Text { text: root.text; color: Theme.text; font-size: 12.5px; vertical-alignment: center; }
+}
+
+// Accent slider (replaces the stock blue Slider where Shadowless styling matters): drag, click, arrow keys (+-5), Home/End.
+export component AccentSlider inherits Rectangle {
+    in property <float> minimum: 0;
+    in property <float> maximum: 100;
+    in property <float> value;
+    in property <string> label;
+    callback edited(float);
+    out property <bool> pressed: ta.pressed;
+    height: 24px;
+    accessible-role: slider;
+    accessible-label: root.label;
+    accessible-value: root.value;
+    accessible-value-minimum: root.minimum;
+    accessible-value-maximum: root.maximum;
+    property <float> frac: root.maximum > root.minimum ? max(0, min(1, (root.value - root.minimum) / (root.maximum - root.minimum))) : 0;
+    function set-from(x: length) { root.edited(root.minimum + max(0, min(1, x / max(1px, root.width))) * (root.maximum - root.minimum)); }
+    fs := FocusScope {
+        key-pressed(e) => {
+            if (e.text == Key.LeftArrow || e.text == Key.DownArrow) { root.edited(max(root.minimum, root.value - 5)); return accept; }
+            if (e.text == Key.RightArrow || e.text == Key.UpArrow) { root.edited(min(root.maximum, root.value + 5)); return accept; }
+            if (e.text == Key.Home) { root.edited(root.minimum); return accept; }
+            if (e.text == Key.End) { root.edited(root.maximum); return accept; }
+            reject
+        }
+    }
+    Rectangle { x: 0px; y: (parent.height - 4px) / 2; height: 4px; width: parent.width; border-radius: 2px; background: Theme.divider; }
+    Rectangle { x: 0px; y: (parent.height - 4px) / 2; height: 4px; width: parent.width * root.frac; border-radius: 2px; background: Theme.accent; }
+    Rectangle {
+        x: parent.width * root.frac - self.width / 2; y: (parent.height - self.height) / 2; width: ta.pressed || fs.has-focus ? 16px : 14px; height: self.width; border-radius: self.width / 2;
+        background: ta.has-hover || ta.pressed ? Theme.accent-hover : Theme.accent;
+        border-width: fs.has-focus ? 2px : 0px; border-color: Theme.text;
+    }
+    ta := TouchArea {
+        pointer-event(e) => { if (e.kind == PointerEventKind.down) { fs.focus(); root.set-from(self.mouse-x); } }
+        moved => { if (self.pressed) { root.set-from(self.mouse-x); } }
+    }
+}

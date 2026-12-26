@@ -1,0 +1,28 @@
+# page: editor:Replay_zz_with_groups.mp4
+# A2: audio groups in the Quick Editor with a recorded map: expand/collapse, untick a group, switch the four layouts. Needs E2E_EXTRA_SH=tools/dev/quit-e2e/fixtures-audio.sh
+@H@ waitreg
+@H@ gate_open
+key -M alt -k z -m alt
+wait 5
+vin move 1469 151 sleep 200 click 1469 151
+wait 2
+vin move 1290 383 sleep 200 click 1290 383
+wait 1
+sh grim -c @SH@/A2a-game-expanded.png
+vin move 1290 383 sleep 200 click 1290 383
+wait 1
+vin move 1319 420 sleep 200 click 1319 420
+wait 1
+sh grim -c @SH@/A2b-chat-unticked-collapsed.png
+vin move 1414 304 sleep 200 click 1414 304
+wait 1
+sh grim -c @SH@/A2c-grouped.png
+vin move 1524 304 sleep 200 click 1524 304
+wait 1
+sh grim -c @SH@/A2d-individual.png
+vin move 1643 304 sleep 200 click 1643 304
+wait 1
+sh grim -c @SH@/A2e-merge.png
+vin move 1317 304 sleep 200 click 1317 304
+wait 1
+sh grim -c @SH@/A2f-as-recorded-again.png

@@ -1,0 +1,942 @@
+import { ComboLabels } from "settings-controls.slint";
+import { Button, ListView, Switch, Slider, ComboBox, CheckBox, LineEdit } from "std-widgets.slint";
+import { Chip, Card, Rebind, Heading, Detail, PanelCorners } from "widgets.slint";
+import { Theme, Popups } from "theme.slint";
+import { Tr } from "tr.slint";
+import { ShortcutRow, TrackRow, PlayerMixRow, Clip, Action, EditorMarker, RecoveryEntry, EditorAudioRow, LibRow, InputDeviceRow, HudKey } from "types.slint";
+import { DashboardPage } from "pages/dashboard.slint";
+import { LibraryPage } from "pages/library.slint";
+import { PlayerPage } from "pages/player.slint";
+import { EditorPage, ImportedAudioRow } from "pages/editor.slint";
+import { SharedMixerRow } from "mixer.slint";
+import { FitButton } from "controls.slint";
+import { SettingsPage } from "pages/settings.slint";
+import { ShellFrame } from "shell.slint";
+import { ConfirmDialog, NoticeBanner, QuitDialog, QuitBanner } from "popups.slint";
+import { OverlaysPage, OverlayLayer } from "pages/overlays.slint";
+import { SavingOverlay } from "player-parts.slint";
+import { RecoveryPanel } from "recovery/recovery-panel.slint";
+export { Tr, Theme, Popups, Rebind, ComboLabels, ShortcutRow, TrackRow, Clip, LibRow, Action, OverlayLayer }
+
+export component MainWindow inherits Window {
+    title: "Shadowless";
+    icon: @image-url("../assets/shadowless-256.png");
+    // Over the layer-shell host (and Windows overlay) the window itself must not paint anything: the dim comes from Theme.desktop.
+    background: Theme.overlay ? transparent : #0b0d0f;
+    no-frame: Theme.overlay;
+    always-on-top: Theme.overlay;
+    in-out property <bool> editor-fullscreen: false;
+    full-screen: (root.editor-fullscreen && root.page == "editor") || (root.player-fullscreen && root.page == "player");
+    callback gallery-visible(int, int);
+    callback recovery-previews-wanted();
+    // Editor layout memory (Rust persists it): -1 auto / 0 closed / 1 open, plus the dragged panel widths.
+    callback gallery-cancel();
+    callback capture-overlays-page(bool);
+    changed page => {
+        if (root.page != "player") { root.player-fullscreen = false; }
+        if (root.page != "settings") { Rebind.id = ""; Rebind.error = ""; }
+        Theme.secondary = root.page != "dashboard";
+        if (root.page != "editor") { root.gallery-cancel(); }
+        root.capture-overlays-page(root.page == "overlays");
+    }
+    callback editor-video-rect(length, length, length, length);
+    callback filter-changed(string, int, int);
+    in-out property <string> library-filter;
+    in-out property <int> library-mode: 0;
+    in-out property <int> library-game: 0;
+    in-out property <[string]> library-games: ["All games"];
+    in-out property <[string]> library-quick-games: ["Desktop"];
+    in-out property <string> detected-game: "Desktop";
+    in-out property <string> detected-exe: "";
+    in-out property <bool> detected-override: false;
+    preferred-width: 1100px;
+    preferred-height: 700px;
+    min-width: 760px;
+    min-height: 470px;
+
+    in property <[Clip]> clips;
+    // The dashboard's Recent Replays: newest clips of the WHOLE library (every game folder), independent of Library filters.
+    in-out property <[Clip]> recent-clips;
+    // Library page state (kept while the page is left, so returning from the player restores view, filters and scroll).
+    in-out property <[LibRow]> lib-rows;
+    in-out property <int> lib-view: 0;
+    in-out property <int> lib-sort: 0;
+    in-out property <string> lib-open-game-title;
+    in-out property <bool> lib-game-open: false;
+    in-out property <length> lib-scroll: 0px;
+    callback lib-view-changed(int);
+    callback lib-sort-changed(int);
+    callback lib-open-game(string);
+    callback lib-back-from-game();
+    callback show-in-folder(string);
+    callback browse-folder();
+    in-out property <[OverlayLayer]> capture-overlay-layers;
+    in-out property <bool> capture-overlays-enabled;
+    in-out property <bool> capture-overlays-ready;
+    in-out property <int> capture-overlay-selected: -1;
+    in-out property <float> capture-overlay-aspect: 16.0 / 9.0;
+    in-out property <string> capture-overlay-status;
+    callback capture-overlays-enable(bool);
+    callback capture-overlay-add();
+    callback capture-overlay-move(int, int);
+    callback capture-overlay-remove(int);
+    callback capture-overlay-visible(int, bool);
+    callback capture-overlay-edit(int, string, float);
+    callback capture-overlay-position(int, float, float);
+    callback capture-overlays-apply();
+    callback open-folder();
+    in property <string> clips-message;
+    in property <bool> capture-paused;
+    in property <string> connection: "Offline";
+    in property <string> caps-summary: "Core capabilities unavailable";
+    in property <string> error-text;
+    in property <string> last-event: "Waiting for Core events";
+    in property <bool> replay;
+    in property <bool> recording;
+    in property <bool> recording-supported;
+    in property <bool> recording-action-enabled;
+    in property <Action> recording-action;
+    in property <bool> pause-action-enabled;
+    in property <Action> pause-action;
+    in-out property <bool> action-pending;
+    in-out property <string> toast;
+    in-out property <int> toast-generation;
+    callback action(Action);
+    callback open-clip(string);
+    callback toggle-pause();
+    callback seek(float);
+    callback leave-player();
+    /// Close button on the home page: hides the overlay (layer-shell on Linux, frameless overlay on Windows).
+    callback hide-overlay();
+    /// Top-right × button: closes the current subview back to the previous view / Dashboard, or hides overlay on Dashboard.
+    callback close-requested();
+    /// Unhandled Escape key (routes through contextual close on all platforms).
+    callback escape-pressed();
+    in property <bool> player-available;
+    in-out property <string> player-error;
+    in-out property <string> preview-state: "ready";   // "ready" | "loading" | "failed": whether the picture area may show the video, or an opaque cover instead
+    in-out property <[PlayerMixRow]> player-mix-rows: [];
+    in-out property <[HudKey]> player-input-keys: [];
+    in-out property <float> player-input-w: 1;
+    in-out property <float> player-input-h: 1;
+    in-out property <bool> player-input-shown: true;
+    in-out property <bool> player-mix-error: false;
+    in-out property <float> player-volume: 100;
+    in-out property <bool> player-muted: false;
+    in-out property <string> player-audio-info;
+    in-out property <bool> player-overlap: false;
+    callback player-mix-action(int, string);
+    // 0.4.1 Shared Audio Mixer (used by both Main Player and Quick Editor)
+    in-out property <[SharedMixerRow]> shared-mixer-rows: [];
+    in-out property <float> shared-mixer-master-volume: 1.0;
+    in-out property <bool> shared-mixer-master-muted: false;
+    in-out property <bool> shared-mixer-limiter-active: false;
+    callback shared-mixer-toggle-expand(int);
+    callback shared-mixer-toggle-mute(int);
+    callback shared-mixer-set-volume(int, float);
+    callback shared-mixer-toggle-master-mute();
+    callback shared-mixer-set-master-volume(float);
+    // 0.4.1 Quick Editor Compose (imported audio)
+    in-out property <[ImportedAudioRow]> imported-audio: [];
+    callback request-import-audio();
+    callback move-imported-audio(int, float);
+    callback commit-imported-audio-move(int, float);
+    callback trim-imported-audio(int, float, float);
+    callback set-imported-audio-volume(int, float);
+    callback set-imported-audio-fades(int, float, float);
+    callback remove-imported-audio(int);
+    callback toggle-imported-audio-mute(int);
+    // F3 trim handle scrub callbacks
+    callback pause-for-trim();
+    callback seek-editor-exact(float);
+    // G3 non-blocking audio-degraded notice
+    in-out property <string> audio-degraded-reason: "";
+    in-out property <string> audio-degraded-details: "";
+    in-out property <bool> audio-degraded-open: false;
+    callback set-player-volume(float);
+    callback toggle-player-mute();
+    in-out property <string> current-name;
+    in property <string> speed-text: "1x";
+    in property <bool> speed-shown;
+    in property <bool> has-previous;
+    in property <bool> has-next;
+    callback previous-replay();
+    callback next-replay();
+    callback change-speed(int);
+    in-out property <bool> paused;
+    in-out property <float> position;
+    in-out property <float> duration;
+    in-out property <float> video-aspect: 0;   // displayed picture aspect (width/height) of the loaded clip, 0 = unknown
+    callback change-setting(string, string);
+    // Dashboard recording levels: committed Core values (settings echo); writes go straight to Core.
+    in-out property <int> dash-system-volume: 100;
+    in-out property <int> dash-mic-volume: 100;
+    in-out property <bool> dash-system-muted: false;
+    in-out property <bool> dash-mic-muted: false;
+    callback audio-level(string, string);
+    callback delete-clip(string);
+    callback set-clip-game(string, string);
+    callback refresh-game-identity();
+    callback set-game-override(string, string);
+    callback clear-game-override();
+    callback open-editor(string);
+    callback export-trim();
+    callback export-replace(bool);
+    in-out property <string> editor-replace-loss: "";
+    in-out property <[TrackRow]> editor-tracks: [];
+    in-out property <[image]> editor-thumbs: [];
+    in-out property <[image]> editor-detail-thumbs: [];
+    in-out property <float> editor-detail-from: 0;
+    in-out property <float> editor-detail-span: 0;
+    callback editor-view-changed(float, float, float);
+    in-out property <[EditorMarker]> editor-markers: [];
+    in-out property <[EditorAudioRow]> editor-audio-rows;
+    in-out property <int> editor-output-count;
+    // Visible track lanes and group headers of the audio dock: the layout gives the preview what they do not need.
+    in-out property <int> editor-audio-lines;
+    in-out property <int> editor-audio-headers;
+    in-out property <bool> editor-audio-inferred;
+    in-out property <bool> editor-monitor-error;
+    in-out property <bool> editor-merge;
+    in-out property <bool> editor-export-menu-open: false;
+    in-out property <bool> editor-replace-confirm-open: false;
+    in-out property <bool> editor-keyframe-cut;
+    in-out property <bool> editor-keyframes-loading;
+    in-out property <float> editor-effective-start-ms: -1;
+    callback audio-row-action(int, string);
+    callback audio-merge-changed();
+    callback update-editor-cut();
+    changed editor-start-ms => { root.update-editor-cut(); }
+    in-out property <float> editor-playhead-ms: 0;
+    in-out property <int> editor-embedded-chapters: -1;
+    callback seek-editor(float);
+    callback add-marker(int);
+    in-out property <bool> recovery-open: false;
+    in property <[RecoveryEntry]> recovery-entries;
+    in property <string> recovery-usage;
+    in property <string> recovery-retention;
+    callback recovery-refresh();
+    callback recovery-restore(string);
+    callback recovery-save-copy(string);
+    callback recovery-delete(string);
+    callback recovery-empty(string);
+    callback toggle-play();
+    callback step-seek(float);
+    callback navigate-marker(int);
+    callback rename-marker(int, string);
+    callback delete-marker(int);
+    callback export-markers();
+    callback toggle-select(int);
+    callback merge-selected();
+    in-out property <int> selected-count: 0;
+    callback cancel-trim();
+    in-out property <string> editor-name;
+    in-out property <int> editor-duration-ms: 0;
+    in-out property <float> editor-start-ms: 0;
+    in-out property <float> editor-end-ms: 0;
+    in-out property <bool> editor-busy: false;
+    in-out property <int> editor-progress: 0;
+    in-out property <string> editor-status;
+    in-out property <bool> setting-mic;
+    in-out property <int> setting-replay-secs: 30;
+    in-out property <bool> setting-autostart: false;
+    in-out property <bool> setting-presence: false;
+    in-out property <string> setting-codec: "h264";
+    // Dashboard info: committed Core values only (never staged drafts).
+    in-out property <string> dash-folder;
+    in-out property <string> dash-folder-full;
+    in-out property <string> dash-resolution;
+    in-out property <string> setting-fps: "30";
+    in-out property <bool> setting-game-folders: false;
+    in-out property <string> look-icon: "violet";
+    in-out property <bool> look-indicator: true;
+    in-out property <string> look-ipos: "top-right";
+    in-out property <string> look-nstyle: "tile";
+    in-out property <string> look-nsize: "compact";
+    in-out property <string> look-npos: "top-right";
+    in-out property <int> look-nms: 3200;
+    in-out property <bool> look-sound: true;
+    in-out property <string> look-limit: "0";
+    in-out property <[string]> audio-output-labels: [];
+    in-out property <[string]> audio-input-labels: [];
+    in-out property <string> audio-output-current;
+    in-out property <string> audio-input-current;
+    in-out property <[string]> prefs;
+    in-out property <[string]> display-ids;
+    in-out property <[string]> display-labels;
+    in-out property <string> gpu-text;
+    // Windows only: set from what the recorder host advertises. win-available stays false on Linux.
+    in-out property <bool> win-available: false;
+    in-out property <[string]> win-gpu-ids;
+    in-out property <[string]> win-gpu-labels;
+    in-out property <string> win-gpu-current;
+    in-out property <[string]> win-method-ids;
+    in-out property <[string]> win-method-labels;
+    in-out property <string> win-method-current;
+    in-out property <bool> win-restart: false;
+    in-out property <string> win-note;
+    in-out property <string> win-error;
+    in-out property <[bool]> audio-separate: [true, true, true, true];
+    in-out property <string> audio-tracks-summary;
+    in-out property <string> audio-mode-notice;
+    callback audio-separate-toggled(string, bool);
+    in-out property <[string]> audio-excluded;
+    in-out property <[string]> audio-exclude-candidates;
+    in-out property <bool> audio-exclusions-supported: true;
+    in property <bool> advanced-app-audio: true;
+    in-out property <string> audio-exclusions-fingerprint;
+    in property <string> audio-exclusions-names;
+    callback audio-exclusions-acknowledged(string);
+    callback audio-exclusions-cancelled();
+    callback audio-exclusion-changed(string, bool);
+    in-out property <string> audio-app-text;
+    in-out property <string> audio-app-status;
+    in-out property <string> audio-app-hint;
+    in-out property <bool> setting-isolate: false;
+    callback change-audio(string, string);
+    in-out property <[ShortcutRow]> shortcut-rows: [];
+    in-out property <[ShortcutRow]> saved-shortcut-rows: [];
+    in-out property <string> shortcut-backend: "none";
+    in-out property <string> shortcut-note;
+    in-out property <string> shortcut-counters;
+    callback refresh-shortcuts();
+    // Settings → Input / About
+    in property <bool> input-overlay;
+    in property <string> input-status;
+    in property <string> input-problem;
+    in property <string> input-access-note;
+    in property <bool> input-can-grant;
+    in property <bool> input-show-revoke;
+    in property <bool> input-can-revoke;
+    in property <[InputDeviceRow]> input-devices;
+    callback input-toggle-device(int);
+    callback input-grant();
+    callback input-revoke();
+    callback input-retry();
+    pure callback input-layout-keys(string) -> [HudKey];
+    pure callback input-layout-dim(string, string) -> float;
+    in property <string> update-status;
+    in property <string> update-action;
+    in property <string> update-action-label;
+    in property <bool> update-busy;
+    callback update-run(string);
+    in property <string> diag-status;
+    in property <bool> diag-busy;
+    in property <bool> diag-done;
+    callback export-diagnostics();
+    callback show-diagnostics();
+    callback refresh-system();
+    // Input/About show live Core state: re-read it while one of them is open (fast while an update runs).
+    system-poll := Timer {
+        interval: root.update-busy ? 500ms : 3s;
+        running: root.page == "settings" && ((root.input-overlay && root.settings-category == 6) || root.settings-category == 7);
+        triggered => { root.refresh-system(); }
+    }
+    changed settings-category => {
+        if (root.settings-category != 5) { Rebind.id = ""; Rebind.error = ""; }
+        if ((root.input-overlay && root.settings-category == 6) || root.settings-category == 7) { root.refresh-system(); }
+    }
+    callback capture-shortcut(string, string, bool, bool, bool, bool) -> bool;
+    callback rebind-changed(bool);
+    property <string> rebind-id: Rebind.id;
+    changed rebind-id => { root.rebind-changed(root.rebind-id != ""); }
+    // Cancel/Done semantics: the settings page stages edits, Done commits them, Cancel drops them (src/staging.rs).
+    in-out property <int> pending-count: 0;
+    in-out property <bool> committing: false;   // Done is draining the batch; the page is left only when all applied
+    callback stage-setting(string, string);
+    callback stage-audio(string, string);
+    callback commit-settings();
+    callback discard-settings();
+    in-out property <string> language: "en";
+    callback set-language(string);
+    callback open-link(string);
+    in property <string> version-text: "v0.0.0";
+    in property <bool> update-available;
+    in-out property <string> notice-title;
+    in-out property <string> notice-message;
+    // Why Core rejected the folder typed in Settings > Storage (empty = no problem); cleared when the field is edited again.
+    in-out property <string> storage-error;
+    // Pending discard confirmation ("" = none): editor-home | editor-back | editor-clip | settings-home. Rust owns the target.
+    in-out property <string> discard-kind;
+    // Quit with work in flight: recording | export | replace ("" = none). `quit-waiting` = quit pending until the job ends.
+    in-out property <string> quit-kind;
+    in-out property <bool> quit-waiting;
+    callback quit-choice(string);
+    callback discard-confirmed();
+    callback discard-cancelled();
+    callback leave-editor();
+    in-out property <string> confirm-clip;     // clip waiting for delete confirmation
+
+    in-out property <string> page: "dashboard";
+    in-out property <string> prev-page: "dashboard";
+    in-out property <int> settings-category: 0;
+    // RC3: player and Quick Editor are centred panels (about 80 % of the screen) over the dimmed game; the layer surface stays full screen.
+    property <length> panel-w: min(max(root.width * 0.8, min(root.width, 900px)), 1760px);
+    property <length> panel-h: min(root.height - 132px, max(root.height * 0.8, 520px));
+    // The player panel hugs the picture: width/height follow the media aspect inside the 80 % budget (no side bars); unknown aspect = full budget.
+    // 12 px of surface around the picture (rounded panel), 44 px header on top.
+    property <length> pl-w: root.player-fullscreen ? root.width : root.video-aspect > 0 ? max(min(560px, root.panel-w), min(root.panel-w, (root.panel-h - 44px - 12px) * root.video-aspect + 24px)) : root.panel-w;
+    property <length> pl-h: root.player-fullscreen ? root.height : root.video-aspect > 0 ? min(root.panel-h, (root.pl-w - 24px) / root.video-aspect + 44px + 12px) : root.panel-h;
+    in-out property <bool> player-fullscreen: false;
+    // Quick Editor: near-full window under the compact 52/26 px chrome (legacy layout; the preview needs the room).
+    property <length> chrome-h: root.page == "editor" ? 78px : 132px;
+    property <length> ed-avail-h: max(360px, root.height - root.chrome-h);
+    property <length> ed-w: min(root.width - 32px, min(1600px, max(960px, root.width * 0.86)));
+    property <length> ed-h: min(root.ed-avail-h - 24px, min(900px, max(540px, root.height * 0.85)));
+    property <length> cur-w: root.page == "player" ? root.pl-w : root.page == "editor" ? root.ed-w : root.panel-w;
+    property <length> cur-h: root.page == "player" ? root.pl-h : root.page == "editor" ? root.ed-h : root.panel-h;
+    property <bool> connected: connection == "Connected";
+    property <bool> actions-enabled: connected && !action-pending;
+
+    FocusScope {
+        width: root.width;
+        height: root.height;
+        key-pressed(e) => {
+            if (e.text == Key.Escape) {
+                root.escape-pressed();
+                return accept;
+            }
+            reject
+        }
+
+    ShellFrame {
+        width: root.width;
+        height: root.height;
+        body-transparent: root.page == "player" || root.page == "editor";   // libmpv draws under both: the video hole must stay see-through
+        chrome: (root.page == "editor" && root.editor-fullscreen) || (root.page == "player" && root.player-fullscreen) ? 2 : root.page == "editor" ? 1 : 0;
+        settings-open: root.page == "settings";
+        busy: root.committing;
+        overlays-enabled: root.capture-overlays-enabled;
+        language: root.language;
+        version-text: root.version-text;
+        update-available: root.update-available;
+        open-overlays() => { root.page = "overlays"; }
+        set-language(c) => { root.set-language(c); }
+        open-link(u) => { root.open-link(u); }
+        // The version pill in the About popup opens Settings → About (update status, check, install, diagnostics).
+        check-updates() => { root.settings-category = 7; root.page = "settings"; }
+        open-settings() => { root.page = "settings"; }
+        cancel-settings() => { root.discard-settings(); root.page = "dashboard"; }
+        done() => { root.commit-settings(); }
+        close() => { root.close-requested(); }
+        close-label: root.page == "dashboard" ? "Esc" : @tr("Back");
+
+    if page == "dashboard" : DashboardPage {
+        width: parent.width;
+        height: root.height - 132px;   // the page area between the 80 px header and 52 px footer
+        action(a0) => { root.action(a0); }
+        actions-enabled: root.actions-enabled;
+        caps-summary: root.caps-summary;
+        capture-paused: root.capture-paused;
+        connected: root.connected;
+        connection: root.connection;
+        error-text: root.error-text;
+        last-event: root.last-event;
+        recording: root.recording;
+        recording-supported: root.recording-supported;
+        recording-action-enabled: root.recording-action-enabled;
+        recording-action: root.recording-action;
+        pause-action-enabled: root.pause-action-enabled;
+        pause-action: root.pause-action;
+        replay: root.replay;
+        clips: root.recent-clips;
+        clips-message: root.clips-message;
+        open-clip(a0) => { root.prev-page = "dashboard"; root.current-name = a0; root.page = "player"; root.open-clip(a0); }
+        delete-clip(a0) => { root.confirm-clip = a0; }
+        show-in-folder(a0) => { root.show-in-folder(a0); }
+        open-library() => { root.page = "library"; }
+        open-editor(a0) => { root.prev-page = "dashboard"; root.open-editor(a0); }
+        open-setting(a0) => { root.page = "settings"; }
+        codec-text: root.setting-codec == "h264" ? "H.264" : root.setting-codec == "hevc" ? "HEVC" : root.setting-codec == "av1" ? "AV1" : root.setting-codec.to-uppercase();
+        fps-text: root.setting-fps + " FPS";
+        folder-text: root.dash-folder;
+        folder-full: root.dash-folder-full;
+        resolution-text: root.dash-resolution;
+        open-folder() => { root.open-folder(); }
+        system-volume <=> root.dash-system-volume;
+        mic-volume <=> root.dash-mic-volume;
+        system-muted <=> root.dash-system-muted;
+        mic-muted <=> root.dash-mic-muted;
+        audio-mute(target, muted) => { root.audio-level(target == "system" ? "system_mute" : "mic_mute", muted ? "on" : "off"); }
+        audio-volume(target, volume) => { root.audio-level(target == "system" ? "system_gain" : "mic_gain", "" + volume); }
+    }
+
+    if page == "library" : Rectangle {
+        x: (parent.width - self.width) / 2; y: (root.height - 132px - self.height) / 2;
+        width: min(root.width - 40px, max(root.panel-w, 760px)); height: min(root.height - 148px, max(root.panel-h, 440px));
+        background: Theme.surface-panel; border-radius: Theme.radius-panel; border-width: 1px; border-color: Theme.border;
+    }
+    if page == "library" : LibraryPage {
+        x: (parent.width - min(root.width - 40px, max(root.panel-w, 760px))) / 2; y: (root.height - 132px - min(root.height - 148px, max(root.panel-h, 440px))) / 2;
+        width: min(root.width - 40px, max(root.panel-w, 760px)); height: min(root.height - 148px, max(root.panel-h, 440px));
+        filter-text <=> root.library-filter;
+        mode-filter <=> root.library-mode;
+        game-filter <=> root.library-game;
+        game-names: root.library-games;
+        quick-games: root.library-quick-games;
+        detected-game: root.detected-game;
+        detected-exe: root.detected-exe;
+        detected-override: root.detected-override;
+        set-clip-game(c, g) => { root.set-clip-game(c, g); }
+        refresh-game-identity() => { root.refresh-game-identity(); }
+        set-game-override(e, n) => { root.set-game-override(e, n); }
+        clear-game-override() => { root.clear-game-override(); }
+        rows: root.lib-rows;
+        view <=> root.lib-view;
+        sort <=> root.lib-sort;
+        scroll <=> root.lib-scroll;
+        open-game-title: root.lib-open-game-title;
+        game-open: root.lib-game-open;
+        view-changed(v) => { root.lib-view-changed(v); }
+        sort-changed(s) => { root.lib-sort-changed(s); }
+        open-game(k) => { root.lib-open-game(k); }
+        back-from-game() => { root.lib-back-from-game(); }
+        rows-visible(a, b) => { root.gallery-visible(a, b); }
+        show-in-folder(a0) => { root.show-in-folder(a0); }
+        filter-changed(t, m, g) => { root.filter-changed(t, m, g); }
+        actions-enabled: root.actions-enabled;
+        clips: root.clips;
+        clips-message: root.clips-message;
+        current-name <=> root.current-name;
+        delete-clip(a0) => { root.delete-clip(a0); }
+        editor-status: root.editor-status;
+        merge-selected() => { root.merge-selected(); }
+        open-clip(a0) => {
+            if (root.player-available) {
+                root.prev-page = "library";
+                root.current-name = a0;
+                root.page = "player";
+                root.open-clip(a0);
+            }
+        }
+        open-editor(a0) => { root.prev-page = "library"; root.open-editor(a0); }
+        page <=> root.page;
+        player-available: root.player-available;
+        selected-count: root.selected-count;
+        toggle-select(a0) => { root.toggle-select(a0); }
+    }
+
+    // Dim outside the panel (translucent on the overlay host; slabs so the video hole is never covered).
+    if (page == "player" || page == "editor") && !(page == "editor" && root.editor-fullscreen) && !(page == "player" && root.player-fullscreen) : Rectangle {
+        x: 0px; y: 0px; width: parent.width; height: parent.height;
+        Rectangle { x: 0px; y: 0px; width: (parent.width - root.cur-w) / 2; height: root.height; background: Theme.desktop; }
+        Rectangle { x: (parent.width + root.cur-w) / 2; y: 0px; width: (parent.width - root.cur-w) / 2; height: root.height; background: Theme.desktop; }
+        Rectangle { x: (parent.width - root.cur-w) / 2; y: 0px; width: root.cur-w; height: (root.height - root.chrome-h - root.cur-h) / 2; background: Theme.desktop; }
+        Rectangle { x: (parent.width - root.cur-w) / 2; y: (root.height - root.chrome-h + root.cur-h) / 2; width: root.cur-w; height: (root.height - root.chrome-h - root.cur-h) / 2; background: Theme.desktop; }
+    }
+    // G3 non-blocking audio-degraded notice with Details toggle
+    if root.audio-degraded-reason != "" : Rectangle {
+        x: (parent.width - self.width) / 2;
+        y: 12px;
+        width: min(540px, parent.width - 32px);
+        background: Theme.card;
+        border-color: Theme.accent-dim;
+        border-width: 1px;
+        border-radius: 10px;
+        z: 20;
+        VerticalLayout {
+            padding: 10px;
+            spacing: 6px;
+            HorizontalLayout {
+                spacing: 8px;
+                Text {
+                    text: root.audio-degraded-reason;
+                    color: Theme.text;
+                    font-size: 12.5px;
+                    font-weight: 600;
+                    vertical-alignment: center;
+                    overflow: elide;
+                    horizontal-stretch: 1;
+                }
+                FitButton {
+                    height: 28px;
+                    text: root.audio-degraded-open ? @tr("Hide details") : @tr("Details");
+                    clicked => { root.audio-degraded-open = !root.audio-degraded-open; }
+                }
+                FitButton {
+                    height: 28px;
+                    text: "×";
+                    clicked => { root.audio-degraded-reason = ""; root.audio-degraded-open = false; }
+                }
+            }
+            if root.audio-degraded-open && root.audio-degraded-details != "" : Text {
+                text: root.audio-degraded-details;
+                color: Theme.text-secondary;
+                font-size: 11.5px;
+                wrap: word-wrap;
+            }
+        }
+    }
+    if page == "player" : PlayerPage {
+        x: root.player-fullscreen ? 0px : (parent.width - self.width) / 2; y: root.player-fullscreen ? 0px : (root.height - 132px - self.height) / 2;
+        fullscreen <=> root.player-fullscreen;
+        width: root.pl-w;
+        height: root.pl-h;
+        video-aspect: root.video-aspect;
+        preview-state: root.preview-state;
+        video-rect(x, y, w, h) => { root.editor-video-rect(x, y, w, h); }
+        current-name: root.current-name;
+        speed-text: root.speed-text;
+        speed-shown: root.speed-shown;
+        has-previous: root.has-previous;
+        has-next: root.has-next;
+        previous-replay() => { root.previous-replay(); }
+        next-replay() => { root.next-replay(); }
+        change-speed(a0) => { root.change-speed(a0); }
+        duration: root.duration;
+        leave-player() => { root.leave-player(); }
+        open-editor(n) => { root.prev-page = "library"; root.open-editor(n); }
+        prev-page: root.prev-page;
+        page <=> root.page;
+        paused: root.paused;
+        player-audio-info: root.player-audio-info;
+        player-error: root.player-error;
+        player-muted: root.player-muted;
+        player-overlap: root.player-overlap;
+        player-mix-rows: root.player-mix-rows;
+        player-input-keys: root.player-input-keys;
+        player-input-w: root.player-input-w;
+        player-input-h: root.player-input-h;
+        player-input-shown <=> root.player-input-shown;
+        player-mix-error: root.player-mix-error;
+        player-volume <=> root.player-volume;
+        position: root.position;
+        seek(a0) => { root.seek(a0); }
+        set-player-volume(a0) => { root.set-player-volume(a0); }
+        toggle-pause() => { root.toggle-pause(); }
+        toggle-player-mute() => { root.toggle-player-mute(); }
+        player-mix-action(i, action) => { root.player-mix-action(i, action); }
+        shared-mixer-rows: root.shared-mixer-rows;
+        shared-mixer-master-volume <=> root.shared-mixer-master-volume;
+        shared-mixer-master-muted: root.shared-mixer-master-muted;
+        shared-mixer-limiter-active: root.shared-mixer-limiter-active;
+        shared-mixer-toggle-expand(i) => { root.shared-mixer-toggle-expand(i); }
+        shared-mixer-toggle-mute(i) => { root.shared-mixer-toggle-mute(i); }
+        shared-mixer-set-volume(i, v) => { root.shared-mixer-set-volume(i, v); }
+        shared-mixer-toggle-master-mute() => { root.shared-mixer-toggle-master-mute(); }
+        shared-mixer-set-master-volume(v) => { root.shared-mixer-set-master-volume(v); }
+    }
+
+    if page == "player" && !root.player-fullscreen : PanelCorners {
+        x: (parent.width - root.pl-w) / 2; y: (root.height - 132px - root.pl-h) / 2; width: root.pl-w; height: root.pl-h;
+        radius: Theme.radius-panel; tint: Theme.desktop; z: 3;
+    }
+    if page == "editor" && !root.editor-fullscreen : PanelCorners {
+        x: (parent.width - root.ed-w) / 2; y: (root.height - root.chrome-h - root.ed-h) / 2; width: root.ed-w; height: root.ed-h;
+        radius: Theme.radius-panel; tint: Theme.desktop; z: 3;
+    }
+    if page == "editor" : EditorPage {
+        x: root.editor-fullscreen ? 0px : (parent.width - self.width) / 2; y: root.editor-fullscreen ? 0px : (root.height - root.chrome-h - self.height) / 2;
+        width: root.editor-fullscreen ? root.width : root.ed-w;
+        height: root.editor-fullscreen ? root.height : root.ed-h;
+        actions-enabled: root.actions-enabled;
+        editor-audio-rows: root.editor-audio-rows;
+        editor-output-count: root.editor-output-count;
+        editor-audio-lines: root.editor-audio-lines;
+        editor-audio-headers: root.editor-audio-headers;
+        editor-audio-inferred: root.editor-audio-inferred;
+        editor-monitor-error: root.editor-monitor-error;
+        editor-merge <=> root.editor-merge;
+        keyframe-cut: root.editor-keyframe-cut;
+        keyframes-loading: root.editor-keyframes-loading;
+        cut-ready: root.editor-effective-start-ms >= 0;
+        effective-start-ms: root.editor-effective-start-ms;
+        audio-row-action(i, a) => { root.audio-row-action(i, a); }
+        audio-merge-changed() => { root.audio-merge-changed(); }
+        video-aspect: root.video-aspect;
+        preview-state: root.preview-state;
+        video-rect(x, y, w, h) => { root.editor-video-rect(x, y, w, h); }
+        leave-editor() => { root.leave-editor(); }
+        fullscreen <=> root.editor-fullscreen;
+        editor-busy: root.editor-busy;
+        editor-duration-ms: root.editor-duration-ms;
+        editor-end-ms <=> root.editor-end-ms;
+        editor-name: root.editor-name;
+        editor-start-ms <=> root.editor-start-ms;
+        editor-status: root.editor-status;
+        editor-thumbs: root.editor-thumbs;
+        editor-detail-thumbs: root.editor-detail-thumbs;
+        editor-detail-from: root.editor-detail-from;
+        editor-detail-span: root.editor-detail-span;
+        view-changed(a, b, c) => { root.editor-view-changed(a, b, c); }
+        editor-markers: root.editor-markers;
+        editor-playhead-ms <=> root.editor-playhead-ms;
+        seek-editor(ms) => { root.seek-editor(ms); }
+        pause-for-trim() => { root.pause-for-trim(); }
+        seek-editor-exact(ms) => { root.seek-editor-exact(ms); }
+        change-speed(d) => { root.change-speed(d); }
+        set-player-volume(v) => { root.set-player-volume(v); }
+        paused: root.paused;
+        speed-text: root.speed-text;
+        player-volume <=> root.player-volume;
+        toggle-play() => { root.toggle-play(); }
+        step-seek(ms) => { root.step-seek(ms); }
+        editor-tracks: root.editor-tracks;
+        mixer-rows: root.shared-mixer-rows;
+        mixer-master-volume <=> root.shared-mixer-master-volume;
+        mixer-master-muted: root.shared-mixer-master-muted;
+        mixer-limiter-active: root.shared-mixer-limiter-active;
+        mixer-toggle-expand(i) => { root.shared-mixer-toggle-expand(i); }
+        mixer-toggle-mute(i) => { root.shared-mixer-toggle-mute(i); }
+        mixer-set-volume(i, v) => { root.shared-mixer-set-volume(i, v); }
+        mixer-toggle-master-mute() => { root.shared-mixer-toggle-master-mute(); }
+        mixer-set-master-volume(v) => { root.shared-mixer-set-master-volume(v); }
+        imported-audio: root.imported-audio;
+        request-import-audio() => { root.request-import-audio(); }
+        move-imported-audio(id, ms) => { root.move-imported-audio(id, ms); }
+        commit-imported-audio-move(id, ms) => { root.commit-imported-audio-move(id, ms); }
+        trim-imported-audio(id, a, b) => { root.trim-imported-audio(id, a, b); }
+        set-imported-audio-volume(id, v) => { root.set-imported-audio-volume(id, v); }
+        set-imported-audio-fades(id, fi, fo) => { root.set-imported-audio-fades(id, fi, fo); }
+        remove-imported-audio(id) => { root.remove-imported-audio(id); }
+        toggle-imported-audio-mute(id) => { root.toggle-imported-audio-mute(id); }
+        request-save() => { root.export-trim(); }
+        replace-loss: root.editor-replace-loss;
+        export-menu-open <=> root.editor-export-menu-open;
+        replace-confirm-open <=> root.editor-replace-confirm-open;
+        request-replace(confirm) => { root.export-replace(confirm); }
+    }
+
+    if page == "overlays" : OverlaysPage {
+        width: parent.width;
+        height: root.height - 132px;   // the page area between the 80 px header and 52 px footer
+        overlays-enabled: root.capture-overlays-enabled;
+        available: root.capture-overlays-ready && root.connection == "Connected" && !root.action-pending;
+        layers: root.capture-overlay-layers;
+        selected <=> root.capture-overlay-selected;
+        aspect: root.capture-overlay-aspect;
+        status: root.capture-overlay-status;
+        set-enabled(value) => { root.capture-overlays-enable(value); }
+        add-media() => { root.capture-overlay-add(); }
+        move-layer(index, direction) => { root.capture-overlay-move(index, direction); }
+        remove-layer(index) => { root.capture-overlay-remove(index); }
+        set-layer-visible(index, visible) => { root.capture-overlay-visible(index, visible); }
+        set-layer(index, key, value) => { root.capture-overlay-edit(index, key, value); }
+        position-layer(index, x, y) => { root.capture-overlay-position(index, x, y); }
+        apply() => { root.capture-overlays-apply(); }
+    }
+
+    if page == "settings" : SettingsPage {
+        x: (parent.width - self.width) / 2; y: (root.height - 132px - self.height) / 2;
+        width: min(root.width - 40px, 1060px);
+        height: min(root.height - 148px, 740px);
+        category <=> root.settings-category;
+        input-overlay: root.input-overlay;
+        version-text: root.version-text;
+        busy: root.committing;
+        storage-error: root.storage-error;
+        cancel() => { root.discard-settings(); root.page = "dashboard"; }
+        done() => { root.commit-settings(); }
+        browse-folder() => { root.browse-folder(); }
+        open-folder() => { root.open-folder(); }
+        actions-enabled: root.actions-enabled;
+        pending-count: root.pending-count;
+        replay: root.replay;
+        prefs: root.prefs;
+        folder-text: root.dash-folder-full;
+        display-ids: root.display-ids;
+        display-labels: root.display-labels;
+        gpu-text: root.gpu-text;
+        win-available: root.win-available;
+        win-gpu-ids: root.win-gpu-ids;
+        win-gpu-labels: root.win-gpu-labels;
+        win-gpu-current: root.win-gpu-current;
+        win-method-ids: root.win-method-ids;
+        win-method-labels: root.win-method-labels;
+        win-method-current: root.win-method-current;
+        win-restart: root.win-restart;
+        win-note: root.win-note;
+        win-error: root.win-error;
+        audio-separate: root.audio-separate;
+        audio-tracks-summary: root.audio-tracks-summary;
+        audio-mode-notice: root.audio-mode-notice;
+        audio-separate-toggled(id, v) => { root.audio-separate-toggled(id, v); }
+        audio-excluded: root.audio-excluded;
+        audio-exclude-candidates: root.audio-exclude-candidates;
+        audio-exclusions-supported: root.audio-exclusions-supported;
+        advanced-app-audio: root.advanced-app-audio;
+        audio-exclusion-changed(app, v) => { root.audio-exclusion-changed(app, v); }
+        audio-app-hint: root.audio-app-hint;
+        audio-app-text: root.audio-app-text;
+        audio-app-status: root.audio-app-status;
+        audio-input-current: root.audio-input-current;
+        audio-input-labels: root.audio-input-labels;
+        audio-output-current: root.audio-output-current;
+        audio-output-labels: root.audio-output-labels;
+        caps-summary: root.caps-summary;
+        error-text: root.error-text;
+        look-icon: root.look-icon;
+        look-indicator: root.look-indicator;
+        look-ipos: root.look-ipos;
+        look-limit: root.look-limit;
+        look-npos: root.look-npos;
+        look-nsize: root.look-nsize;
+        look-nstyle: root.look-nstyle;
+        look-sound: root.look-sound;
+        setting-autostart: root.setting-autostart;
+        setting-codec: root.setting-codec;
+        setting-fps: root.setting-fps;
+        setting-game-folders: root.setting-game-folders;
+        setting-isolate: root.setting-isolate;
+        setting-mic: root.setting-mic;
+        setting-presence: root.setting-presence;
+        setting-replay-secs: root.setting-replay-secs;
+        shortcut-backend: root.shortcut-backend;
+        shortcut-counters: root.shortcut-counters;
+        shortcut-note: root.shortcut-note;
+        shortcut-rows: root.shortcut-rows;
+        capture-shortcut(a0, a1, a2, a3, a4, a5) => { root.capture-shortcut(a0, a1, a2, a3, a4, a5) }
+        refresh-shortcuts() => { root.refresh-shortcuts(); }
+        input-status: root.input-status;
+        input-problem: root.input-problem;
+        input-access-note: root.input-access-note;
+        input-can-grant: root.input-can-grant;
+        input-show-revoke: root.input-show-revoke;
+        input-can-revoke: root.input-can-revoke;
+        input-devices: root.input-devices;
+        input-toggle-device(i) => { root.input-toggle-device(i); }
+        input-grant() => { root.input-grant(); }
+        input-revoke() => { root.input-revoke(); }
+        input-retry() => { root.input-retry(); }
+        input-layout-keys(id) => { return root.input-layout-keys(id); }
+        input-layout-dim(id, d) => { return root.input-layout-dim(id, d); }
+        update-status: root.update-status;
+        update-action: root.update-action;
+        update-action-label: root.update-action-label;
+        update-busy: root.update-busy;
+        update-run(a) => { root.update-run(a); }
+        diag-status: root.diag-status;
+        diag-busy: root.diag-busy;
+        diag-done: root.diag-done;
+        export-diagnostics() => { root.export-diagnostics(); }
+        show-diagnostics() => { root.show-diagnostics(); }
+        stage-setting(k, v) => { root.stage-setting(k, v); }
+        stage-audio(k, v) => { root.stage-audio(k, v); }
+    }
+    }
+    }
+
+    Rectangle {
+        x: parent.width - 300px;
+        y: root.toast == "" ? -64px : 20px;
+        width: 280px;
+        height: 56px;
+        border-radius: 12px;
+        background: Theme.chip;
+        border-width: 1px;
+        border-color: Theme.accent;
+        animate y { duration: 220ms; easing: ease-out; }
+        Text {
+            x: 12px;
+            width: parent.width - 24px;
+            height: parent.height;
+            text: root.toast;
+            color: white;
+            horizontal-alignment: center;
+            vertical-alignment: center;
+            overflow: elide;
+        }
+    }
+
+    if root.recovery-open : Rectangle {
+        width: root.width; height: root.height; background: #00000099;
+        TouchArea { clicked => { root.recovery-open = false; } }
+        RecoveryPanel {
+            width: min(720px, root.width - 48px);
+            // sized to its content: header + rows (or the empty line) + the Empty row, never taller than the window
+            height: min(root.height - 48px, 32px + 34px + max(1, root.recovery-entries.length) * 62px + 56px);
+            x: (root.width - self.width) / 2; y: (root.height - self.height) / 2;
+            entries: root.recovery-entries; usage-text: root.recovery-usage; retention-text: root.recovery-retention;
+            close() => { root.recovery-open = false; }
+            restore(id) => { root.recovery-restore(id); }
+            save-copy(id) => { root.recovery-save-copy(id); }
+            delete-version(id) => { root.recovery-delete(id); }
+            empty-store(t) => { root.recovery-empty(t); }
+        }
+    }
+
+    ConfirmDialog {
+        width: root.width;
+        height: root.height;
+        open: root.confirm-clip != "";
+        title: @tr("Delete this replay?");
+        subject: root.confirm-clip;
+        message: @tr("File will be moved to Recycle Bin.");
+        confirm-text: @tr("Delete");
+        cancel-text: @tr("Cancel");
+        confirmed() => { root.delete-clip(root.confirm-clip); root.confirm-clip = ""; }
+        cancelled() => { root.confirm-clip = ""; }
+    }
+
+    ConfirmDialog {
+        width: root.width;
+        height: root.height;
+        open: root.discard-kind != "";
+        cancel-primary: true;
+        title: @tr("Discard changes?");
+        message: root.discard-kind == "editor-quit" ? @tr("You have unsaved changes to this clip. Quitting Shadowless will discard your edits. Markers are saved immediately and are not affected.")
+            : root.discard-kind == "settings-quit" ? @tr("You have unapplied changes in Settings. Quitting Shadowless will discard them.")
+            : root.discard-kind == "editor-settings" ? @tr("You have unsaved changes to this clip. Opening Settings will discard your edits. Markers are saved immediately and are not affected.")
+            : root.discard-kind == "settings-home" ? @tr("You have unapplied changes in Settings. Returning to the main menu will discard them.")
+            : root.discard-kind == "editor-clip" ? @tr("You have unsaved changes to this clip. Switching clips will discard your edits. Markers are saved immediately and are not affected.")
+            : root.discard-kind == "editor-back" ? @tr("You have unsaved changes to this clip. Leaving the editor will discard your edits. Markers are saved immediately and are not affected.")
+            : @tr("You have unsaved changes to this clip. Returning to the main menu will discard your edits. Markers are saved immediately and are not affected.");
+        confirm-text: @tr("Discard changes");
+        cancel-text: @tr("Keep editing");
+        confirmed() => { root.discard-confirmed(); }
+        cancelled() => { root.discard-cancelled(); }
+    }
+
+    ConfirmDialog {
+        width: root.width;
+        height: root.height;
+        open: root.audio-exclusions-fingerprint != "";
+        scroll-message: true;
+        title: @tr("Application exclusions");
+        message: @tr("Application exclusions are unavailable in 0.4.0. When PC audio is enabled, it will include these apps: {}", root.audio-exclusions-names);
+        confirm-text: @tr("Continue");
+        cancel-text: @tr("Cancel");
+        confirmed() => { root.audio-exclusions-acknowledged(root.audio-exclusions-fingerprint); }
+        cancelled() => { root.audio-exclusions-cancelled(); }
+    }
+
+    NoticeBanner {
+        x: (root.width - self.width) / 2;
+        shown: root.notice-message != "";
+        title: root.notice-title != "" ? root.notice-title : @tr("Error");
+        message: root.notice-message;
+    }
+
+    SavingOverlay {
+        width: root.width;
+        height: root.height;
+        open: root.editor-busy;
+        status: @tr("Saving clip…");
+        progress: root.editor-progress;
+        cancellable: root.page == "editor";
+        cancel() => { root.cancel-trim(); }
+    }
+
+    QuitDialog {
+        width: root.width;
+        height: root.height;
+        open: root.quit-kind != "";
+        title: root.quit-kind == "recording" ? @tr("Recording in progress") : @tr("Export in progress");
+        message: root.quit-kind == "recording" ? @tr("Quitting stops and saves the current recording first. Do you want to quit Shadowless now?")
+            : root.quit-kind == "replace" ? @tr("A Replace operation is running. It must finish before Shadowless can quit safely.")
+            : @tr("An export is still running. You can keep working, quit when it finishes, or cancel it and quit now.");
+        keep-text: root.quit-kind == "recording" ? @tr("Keep recording") : @tr("Keep running");
+        wait-text: root.quit-kind == "export" || root.quit-kind == "replace" ? @tr("Quit when finished") : "";
+        force-text: root.quit-kind == "recording" ? @tr("Stop recording and quit") : root.quit-kind == "export" ? @tr("Cancel export and quit") : "";
+        choice(c) => { root.quit-choice(c); }
+    }
+
+    QuitBanner {
+        x: (root.width - self.width) / 2;
+        shown: root.quit-waiting;
+        message: @tr("Shadowless will quit when the job finishes.");
+        cancel-text: @tr("Cancel quit");
+        cancel() => { root.quit-choice("cancel-wait"); }
+    }
+
+}

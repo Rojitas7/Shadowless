@@ -1,0 +1,8 @@
+component: libbsd
+version: 0.12.2-2.1
+licence: custom
+upstream: https://libbsd.freedesktop.org
+source: Arch Linux package libbsd-0.12.2-2.1 (PKGBUILD/sources via the Arch package archive)
+notice-files: package
+libraries:
+  libbsd.so.0

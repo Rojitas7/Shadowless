@@ -1,0 +1,4 @@
+Arch package opencore-amr 0.1.6-2.1 ships no files under /usr/share/licenses/opencore-amr/.
+Declared licence: Apache
+Standard SPDX texts for the declared identifiers were copied from the Arch `licenses` package (spdx/): Apache (legacy Arch id, approximated by Apache-2.0).
+Component-specific copyright statements are NOT included; consult upstream.

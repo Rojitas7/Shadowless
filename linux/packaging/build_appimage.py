@@ -1,0 +1,244 @@
+#!/usr/bin/env python3
+"""Build a private-test x86_64 AppImage from a unified production build."""
+import argparse
+import fnmatch
+import hashlib
+import os
+from pathlib import Path
+import platform
+import re
+import shutil
+import subprocess
+import tempfile
+import urllib.request
+
+REPO = Path(__file__).resolve().parents[2]
+PACKAGING = Path(__file__).resolve().parent
+# Continuous upstream tags can move; fail closed if their bytes change.
+TOOLS = {
+    "linuxdeploy": ("linuxdeploy/linuxdeploy", "continuous", "linuxdeploy-x86_64.AppImage", "df908b19f1ed1cdafa79508d415aa12d6c56ce4d56d4149aa8c09286718706e5"),
+    "appimagetool": ("AppImage/appimagetool", "1.9.1", "appimagetool-x86_64.AppImage", "ed4ce84f0d9caff66f50bcca6ff6f35aae54ce8135408b3fa33abfc3cb384eb0"),
+    "runtime": ("AppImage/type2-runtime", "continuous", "runtime-x86_64", "617aa77314d57c8b8e4fae9c3f0b35af7b30d5529cb69e98f64f92510ed98a46"),
+}
+
+
+def sha256(path):
+    with path.open("rb") as stream:
+        return hashlib.file_digest(stream, "sha256").hexdigest()
+
+
+def acquire_tools(cache):
+    cache.mkdir(parents=True, exist_ok=True)
+    result = {}
+    for name, (repository, tag, asset, digest) in TOOLS.items():
+        path = cache / (digest[:16] + "-" + asset)
+        if not path.is_file() or sha256(path) != digest:
+            url = f"https://github.com/{repository}/releases/download/{tag}/{asset}"
+            with tempfile.NamedTemporaryFile(dir=cache, delete=False) as target:
+                temporary = Path(target.name)
+                try:
+                    with urllib.request.urlopen(url, timeout=60) as response:
+                        shutil.copyfileobj(response, target)
+                    target.close()
+                    if sha256(temporary) != digest:
+                        raise RuntimeError(f"SHA-256 verification failed for {name}")
+                    temporary.replace(path)
+                finally:
+                    temporary.unlink(missing_ok=True)
+        path.chmod(0o755)
+        if name == "runtime":
+            result[name] = path
+            continue
+        extracted = cache / (digest[:16] + "-extracted")
+        if not (extracted / "squashfs-root/AppRun").exists():
+            extracted.mkdir(exist_ok=True)
+            subprocess.run([str(path), "--appimage-extract"], cwd=extracted, check=True, stdout=subprocess.DEVNULL)
+        result[name] = extracted / "squashfs-root/AppRun"
+    return result
+
+
+def stage_appdir(prebuilt, appdir, version):
+    binaries = {
+        "shadowless-core": "usr/bin/shadowless-core",
+        "shadowless-app": "usr/bin/shadowless-app",
+        "shadowless-overlay": "usr/bin/shadowless-overlay",
+        "gpu-screen-recorder": "usr/engine/gpu-screen-recorder",
+    }
+    payload = {
+        **binaries,
+        "game-catalog.json": "usr/bin/game-catalog.json",
+        "gsr-source.tar.gz": "usr/share/doc/shadowless/engine/gsr-source.tar.gz",
+    }
+    for name in payload:
+        source = prebuilt / name
+        if not source.is_file():
+            raise FileNotFoundError(f"Missing prebuilt input: {source}")
+
+    prefix = re.escape(f"v{version} · ".encode())
+    label = re.search(prefix + rb"[0-9a-f]{4,}\+?", (prebuilt / "shadowless-app").read_bytes())
+    if label is None or label[0].endswith(b"+"):
+        raise ValueError(
+            f"Expected a clean version label v{version} · <rev> in shadowless-app. "
+            f"Build from a clean tree with SHADOWLESS_VERSION_LABEL=v{version}."
+        )
+
+    appdir.mkdir()  # Never merge or clean a caller's existing directory.
+    for name, relative_target in payload.items():
+        target = appdir / relative_target
+        target.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(prebuilt / name, target)
+        target.chmod(0o755 if name in binaries else 0o644)
+
+    docs = appdir / "usr/share/doc/shadowless"
+    engine = REPO / "engines/gsr"
+    for name in ["PROVENANCE.md", "UPSTREAM", "build.sh"]:
+        shutil.copy2(engine / name, docs / "engine" / name)
+    shutil.copytree(engine / "patches", docs / "engine/patches")
+    shutil.copy2(PACKAGING / "AppRun", appdir / "AppRun")
+    (appdir / "AppRun").chmod(0o755)
+
+    desktop = "io.github.zefth051.Shadowless"
+    shutil.copy2(PACKAGING / (desktop + ".desktop"), appdir / (desktop + ".desktop"))
+    icon = REPO / "apps/shadowless-app/assets/shadowless-256.png"
+    icon_dir = appdir / "usr/share/icons/hicolor/256x256/apps"
+    icon_dir.mkdir(parents=True)
+    shutil.copy2(icon, appdir / ".DirIcon")
+    shutil.copy2(icon, appdir / (desktop + ".png"))
+    shutil.copy2(icon, icon_dir / (desktop + ".png"))
+    for name in ["LICENSE", "THIRD_PARTY_NOTICES.md", "README.md"]:
+        shutil.copy2(REPO / name, docs / name)
+    shutil.copy2(PACKAGING / "README.md", docs / "APPIMAGE.md")
+    for name in ["AI_DEVELOPMENT.md", "FEATURES.md", "DEPENDENCY_AUDIT.md"]:
+        shutil.copy2(REPO / "docs" / name, docs / name)
+    # The 0.4 Linux closure only (licenses/linux/0.4, generated by tools/release/linux/gen_notices.py) plus the GNU texts.
+    shutil.copytree(REPO / "licenses/linux/0.4", docs / "licenses/linux/0.4")
+    for name in ["GPL-3.0.txt", "LGPL-2.1.txt", "LGPL-3.0.txt", "README.md"]:
+        shutil.copy2(REPO / "licenses" / name, docs / "licenses" / name)
+    shutil.copy2(REPO / "docs/release/LINUX_REDISTRIBUTION_040.md", docs / "LINUX_REDISTRIBUTION.md")
+
+    host_tools = appdir / "usr/libexec/shadowless-host"
+    host_tools.mkdir(parents=True)
+    for tool in ["ffmpeg", "ffprobe", "hyprctl", "pactl"]:
+        target = host_tools / tool
+        shutil.copy2(PACKAGING / "host-tool", target)
+        target.chmod(0o755)
+
+
+def strip_symbols(appdir, symbols):
+    symbols.mkdir()
+    for name in ["shadowless-core", "shadowless-app", "shadowless-overlay"]:
+        binary = appdir / "usr/bin" / name
+        debug = symbols / (name + ".debug")
+        subprocess.run(["objcopy", "--only-keep-debug", str(binary), str(debug)], check=True)
+        subprocess.run(["objcopy", "--strip-all", f"--add-gnu-debuglink={debug}", str(binary)], check=True)
+
+
+HOST_ONLY_LIBRARIES = ("libdb-5.3.so*",)
+
+
+def check_host_only(appdir, patchelf):
+    """Fail if a host-only library was bundled or a bundled ELF names it in DT_NEEDED."""
+    for path in sorted(appdir.rglob("*")):
+        if any(fnmatch.fnmatch(path.name, pattern) for pattern in HOST_ONLY_LIBRARIES):
+            raise ValueError(f"host-only library was bundled: {path.relative_to(appdir)}")
+        if path.is_symlink() or not path.is_file():
+            continue
+        with open(path, "rb") as file:
+            if file.read(4) != b"\x7fELF":
+                continue
+        listed = subprocess.run([str(patchelf), "--print-needed", str(path)], capture_output=True, text=True)
+        for name in listed.stdout.split() if listed.returncode == 0 else []:
+            if any(fnmatch.fnmatch(Path(name).name, pattern) for pattern in HOST_ONLY_LIBRARIES):
+                raise ValueError(f"{path.relative_to(appdir)} needs host-only library {name}")
+
+
+def bundle_absolute_needed(appdir, patchelf):
+    """linuxdeploy keeps NEEDED entries that are absolute paths (Arch links libmpv to /usr/lib/libmujs.so), so the
+    bundle would load only where that exact host file exists. Bundle each such library and refer to it by name."""
+    lib = appdir / "usr/lib"
+    for elf in sorted(appdir.rglob("*")):
+        if elf.is_symlink() or not elf.is_file():
+            continue
+        with open(elf, "rb") as file:
+            if file.read(4) != b"\x7fELF":
+                continue
+        listed = subprocess.run([str(patchelf), "--print-needed", str(elf)], capture_output=True, text=True)
+        for name in listed.stdout.split() if listed.returncode == 0 else []:
+            if "/" not in name:
+                continue
+            # shortcut: the bundled copy's own dependencies are not rescanned; Arch's libmujs needs only libc/libm.
+            target = lib / Path(name).name
+            source = Path(name).resolve(strict=True)
+            if not target.exists():
+                shutil.copy2(source, target)
+            elif sha256(target) != sha256(source):
+                raise ValueError(f"{elf.name} needs {name}, but a different {target.name} is already bundled")
+            subprocess.run([str(patchelf), "--replace-needed", name, target.name, str(elf)], check=True)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--version", required=True)
+    parser.add_argument("--prebuilt", required=True, type=Path,
+                        help="directory containing the five payload files and gsr-source.tar.gz")
+    parser.add_argument("--output-dir", type=Path)
+    args = parser.parse_args()
+    if not re.fullmatch(r"\d+\.\d+\.\d+", args.version):
+        parser.error("version must be X.Y.Z")
+    if platform.machine() != "x86_64":
+        parser.error("only native x86_64 builds are supported")
+    output = (args.output_dir or REPO / "artifacts/release" / ("linux-" + args.version)).resolve()
+    symbols = output.with_name(output.name + ".symbols")
+    if os.path.lexists(output) or os.path.lexists(symbols):
+        parser.error("release output already exists; use a new output directory")
+    filename = f"Shadowless-{args.version}-linux-x86_64.AppImage"
+    output.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(prefix="appimage-", dir=output.parent) as temporary:
+        work = Path(temporary)
+        appdir = work / "Shadowless.AppDir"
+        try:
+            stage_appdir(args.prebuilt.resolve(), appdir, args.version)
+        except (FileNotFoundError, ValueError) as error:
+            parser.error(str(error))
+        strip_symbols(appdir, work / "symbols")
+        tools = acquire_tools(REPO / ".qa/appimage-tools")
+        env = dict(os.environ, ARCH="x86_64")
+        # Berkeley DB is reached only through the host's libjack (which linuxdeploy never bundles); no bundled ELF
+        # needs it, so it stays on the host with the JACK library that uses it (0.4.0 distribution correction).
+        subprocess.run([str(tools["linuxdeploy"]), "--appdir", str(appdir), "--deploy-deps-only", str(appdir / "usr"),
+                        "--custom-apprun", str(PACKAGING / "AppRun"),
+                        *(arg for lib in HOST_ONLY_LIBRARIES for arg in ("--exclude-library", lib))],
+                       env=env, check=True)
+        # The pinned linuxdeploy ships patchelf; use it rather than a host tool.
+        patchelf = tools["linuxdeploy"].parent / "usr/bin/patchelf"
+        bundle_absolute_needed(appdir, patchelf)
+        check_host_only(appdir, patchelf)
+        # linuxdeploy may generate its own AppRun; preserve our dependency/host boundary.
+        (appdir / "AppRun").unlink(missing_ok=True)
+        shutil.copy2(PACKAGING / "AppRun", appdir / "AppRun")
+        (appdir / "AppRun").chmod(0o755)
+        docs = appdir / "usr/share/doc/shadowless"
+        inventory = ["Private test artifact. Public distribution requires the source/license review in docs/DEPENDENCY_AUDIT.md.",
+                     "glibc build baseline: " + " ".join(platform.libc_ver())]
+        for name in sorted(tools):
+            inventory.append(f"Packaging tool {name}: {TOOLS[name][3]}")
+        for path in sorted(appdir.rglob("*")):
+            if path.is_file() and not path.is_symlink():
+                inventory.append(sha256(path) + "  " + path.relative_to(appdir).as_posix())
+        (docs / "BUNDLE_MANIFEST.txt").write_text("\n".join(inventory) + "\n")
+        subprocess.run([str(tools["appimagetool"]), "--runtime-file", str(tools["runtime"]), str(appdir), str(work / filename)], env=env, check=True)
+        subprocess.run([str(work / filename), "--appimage-extract"], cwd=work, check=True, stdout=subprocess.DEVNULL)
+        extracted = work / "squashfs-root"
+        subprocess.run([str(extracted / "AppRun"), "--help"], check=True, stdout=subprocess.DEVNULL)
+        sums = sha256(work / filename) + "  " + filename + "\n"
+        output.mkdir()
+        symbols.mkdir()
+        for debug in (work / "symbols").iterdir():
+            debug.rename(symbols / debug.name)
+        (work / filename).rename(output / filename)
+        (output / "SHA256SUMS.txt").write_text(sums)
+    print(output / filename)
+
+
+if __name__ == "__main__":
+    main()

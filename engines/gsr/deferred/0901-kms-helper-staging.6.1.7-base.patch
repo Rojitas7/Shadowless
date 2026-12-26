@@ -1,0 +1,108 @@
+diff --color -ruN a/kms/client/kms_client.c b/kms/client/kms_client.c
+--- a/kms/client/kms_client.c	2026-11-03 08:39:35.000000000 -0500
++++ b/kms/client/kms_client.c	2026-11-17 19:07:17.000000000 -0500
+@@ -180,40 +180,6 @@
+         *end = '\0';
+ }
+ 
+-static bool find_program_in_path(const char *program_name, char *filepath, int filepath_len) {
+-    const char *path = getenv("PATH");
+-    if(!path)
+-        return false;
+-
+-    int program_name_len = strlen(program_name);
+-    const char *end = path + strlen(path);
+-    while(path != end) {
+-        const char *part_end = strchr(path, ':');
+-        const char *next = part_end;
+-        if(part_end) {
+-            next = part_end + 1;
+-        } else {
+-            part_end = end;
+-            next = end;
+-        }
+-
+-        int len = part_end - path;
+-        if(len + 1 + program_name_len < filepath_len) {
+-            memcpy(filepath, path, len);
+-            filepath[len] = '/';
+-            memcpy(filepath + len + 1, program_name, program_name_len);
+-            filepath[len + 1 + program_name_len] = '\0';
+-
+-            if(access(filepath, F_OK) == 0)
+-                return true;
+-        }
+-
+-        path = next;
+-    }
+-
+-    return false;
+-}
+-
+ int gsr_kms_client_init(gsr_kms_client *self, const char *card_path) {
+     int result = -1;
+     self->kms_server_pid = -1;
+@@ -249,19 +215,22 @@
+ #else
+ #error "Implement it by yourself"
+ #endif
+-    file_get_directory(server_filepath);
+-
+-    if(!strcat_safe(server_filepath, sizeof(server_filepath), "/gsr-kms-server")) {
+-        gsr_log(GSR_LOG_LEVEL_ERROR, "gsr_kms_client_init: gsr-kms-server path too long");
+-        return -1;
+-    }
+-
+-    if(access(server_filepath, F_OK) != 0) {
+-        gsr_log(GSR_LOG_LEVEL_INFO, "gsr_kms_client_init: gsr-kms-server is not installed in the same directory as gpu-screen-recorder (%s not found), looking for gsr-kms-server in PATH instead", server_filepath);
+-        if(!find_program_in_path("gsr-kms-server", server_filepath, sizeof(server_filepath)) || access(server_filepath, F_OK) != 0) {
+-            gsr_log(GSR_LOG_LEVEL_ERROR, "gsr_kms_client_init: gsr-kms-server was not found in PATH. Please install gpu-screen-recorder properly");
++    /* Shadowless stages the matching helper outside AppImage's user-only FUSE mount. */
++    const char *managed_helper = getenv("SHADOWLESS_GSR_KMS_SERVER");
++    if(managed_helper) {
++        if(managed_helper[0] != '/' || strlen(managed_helper) >= sizeof(server_filepath)) {
++            gsr_log(GSR_LOG_LEVEL_ERROR, "gsr_kms_client_init: invalid managed KMS helper path");
+             return -1;
+         }
++        snprintf(server_filepath, sizeof(server_filepath), "%s", managed_helper);
++    } else {
++        file_get_directory(server_filepath);
++        if(!strcat_safe(server_filepath, sizeof(server_filepath), "/gsr-kms-server"))
++            return -1;
++    }
++    if(access(server_filepath, X_OK) != 0) {
++        gsr_log(GSR_LOG_LEVEL_ERROR, "gsr_kms_client_init: matching Shadowless KMS helper is unavailable");
++        return -1;
+     }
+ 
+     gsr_log(GSR_LOG_LEVEL_INFO, "gsr_kms_client_init: setting up connection to %s", server_filepath);
+@@ -338,6 +307,7 @@
+             const char *args[] = { server_filepath, self->initial_socket_path, card_path, NULL };
+             execvp(args[0], (char *const*)args);
+         } else {
++            gsr_log(GSR_LOG_LEVEL_INFO, "shadowless-kms-auth: begin");
+             const char *args[] = { "pkexec", server_filepath, self->initial_socket_path, card_path, NULL };
+             execvp(args[0], (char *const*)args);
+         }
+@@ -381,6 +351,8 @@
+         }
+         poll_fd.revents = 0;
+     }
++    if(!inside_flatpak && !has_perm)
++        gsr_log(GSR_LOG_LEVEL_INFO, "shadowless-kms-auth: end");
+     gsr_log(GSR_LOG_LEVEL_INFO, "gsr_kms_client_init: server connected");
+ 
+     gsr_log(GSR_LOG_LEVEL_INFO, "replacing file-backed unix domain socket with socketpair");
+diff --color -ruN a/kms/server/kms_server.c b/kms/server/kms_server.c
+--- a/kms/server/kms_server.c	2026-11-03 08:39:35.000000000 -0500
++++ b/kms/server/kms_server.c	2026-11-17 19:07:17.000000000 -0500
+@@ -508,7 +508,9 @@
+     return (double)ts.tv_sec + (double)ts.tv_nsec * 0.000000001;
+ }
+ 
++#include "../../include/shadowless_parent.h"
+ int main(int argc, char **argv) {
++    shadowless_bind_parent(0);
+     setlocale(LC_ALL, "C"); // Sigh... stupid C
+ 
+     int res = 0;

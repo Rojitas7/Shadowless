@@ -1,0 +1,15 @@
+# page: dashboard
+# T (R9): Core does not answer the shutdown request. After the 20 s window the app says so and stays usable (no force kill, tray
+# kept); when Core wakes up later its late acknowledgement still ends the app cleanly.
+@H@ gate_open
+@H@ waitreg
+key -M alt -k z -m alt
+wait 3
+@H@ stop_core
+@H@ cmd "event 5"
+wait 23
+sh grim -c @SH@/T1-notice-after-timeout.png
+@H@ running after-timeout
+@H@ cont_core
+@H@ waitexit
+@H@ verify T

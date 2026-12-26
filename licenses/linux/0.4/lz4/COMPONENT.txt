@@ -1,0 +1,8 @@
+component: lz4
+version: 1:1.11.1-3
+licence: GPL-2.0-or-later
+upstream: https://lz4.github.io/lz4/
+source: Arch Linux package lz4-1:1.11.1-3 (PKGBUILD/sources via the Arch package archive)
+notice-files: spdx-fallback
+libraries:
+  liblz4.so.1

@@ -1,0 +1,12 @@
+# page: dashboard
+# N3: Settings with NO unapplied change: Alt+Z hides, reopening shows the Dashboard.
+@H@ waitreg
+key -M alt -k z -m alt
+wait 3
+vin move 1779 40 sleep 200 click 1779 40
+wait 2
+key -M alt -k z -m alt
+wait 2
+key -M alt -k z -m alt
+wait 3
+sh grim -c @SH@/N3-reopened-dashboard.png

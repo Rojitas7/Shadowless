@@ -1,0 +1,8 @@
+component: libxau
+version: 1.0.12-1.1
+licence: MIT-open-group
+upstream: https://xorg.freedesktop.org/
+source: Arch Linux package libxau-1.0.12-1.1 (PKGBUILD/sources via the Arch package archive)
+notice-files: package
+libraries:
+  libXau.so.6

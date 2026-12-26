@@ -1,0 +1,19 @@
+# page: editor:Replay_zz_with_groups.mp4
+# A3: untick the Chat group (As recorded), then Save changes: the exported copy must carry 3 audio tracks. Needs E2E_EXTRA_SH=tools/dev/quit-e2e/fixtures-audio.sh
+@H@ waitreg
+@H@ gate_open
+key -M alt -k z -m alt
+wait 5
+vin move 1469 151 sleep 200 click 1469 151
+wait 2
+vin move 1319 420 sleep 200 click 1319 420
+wait 1
+key -k Escape
+wait 1
+vin move 1649 151 sleep 200 click 1649 151
+wait 2
+sh grim -c @SH@/A3a-save-menu.png
+vin move 1075 625 sleep 200 click 1075 625
+wait 8
+sh grim -c @SH@/A3b-exported.png
+sh sh -c 'for f in @W@/clips/*.mp4; do echo "$f $(ffprobe -v error -select_streams a -show_entries stream=index -of csv=p=0 "$f" | wc -l)"; done > @S@/audio-counts.txt'

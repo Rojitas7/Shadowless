@@ -1,0 +1,12 @@
+# Windows validation kit (for the friend / a Windows CI runner) — prepared, UNTESTED (no Windows host here)
+Purpose: close the "pending on other OS" rows. Nothing below was executed; scripts are skeletons to be debugged on Windows.
+## What must be verified, in order (stop and report at the first failure)
+1. `cargo test` for `crates/*` (std-only; expect 25 pass). `python -I -m unittest discover -s tools/perms-fixtures` is Linux-only.
+2. Slint UI prototype builds on Windows (`prototypes/ui-slint`, needs libmpv `mpv-2.dll` + import lib or dynamic load; the prototype uses `libmpv2-sys`, which needs mpv headers/lib: use the project's `tools/AcquireMpvRuntime.ps1` runtime) and plays `make_fixtures` clips; check GL context lifetime (our GL glue is Linux/EGL-tested only; on Windows Slint uses winit+WGL/ANGLE for femtovg — resolver and state-isolation code must be re-checked), hwdec (`d3d11va`), 30-cycle open/close with PSS/VRAM (Task Manager / `nvidia-smi`).
+3. Win32 overlay skeleton (`apps/overlay-win`, written but never compiled; spec `research/OVERLAY_WIN32.md`): layered, topmost, `WS_EX_TRANSPARENT|WS_EX_LAYERED|WS_EX_NOACTIVATE|WS_EX_TOOLWINDOW`, per-pixel alpha, IPC client, interactive mode toggling `WS_EX_TRANSPARENT`, multi-monitor DPI. Must NOT inject DLLs or hook games; behaviour over borderless-fullscreen vs exclusive fullscreen to be recorded (exclusive fullscreen overlays are not guaranteed).
+4. Windows engine host extraction (ADR 0009): `ObsReplayEngine.cs` as headless exe speaking the contract; regression = existing Windows QA scripts under `tools/*Qa` + audio fallback tests (Win10 mixed-audio behaviour, ADR 0002/0006).
+5. Report: OS build, GPU/driver, results table, logs. Template: `tools/windows-kit/REPORT_TEMPLATE.md`.
+## One-shot runner
+`pwsh tools/windows-kit/run-kit.ps1` runs steps 1-3 (crate tests, Slint build + 100/1000/3000-clip scroll benchmark, overlay skeleton build + 6 s run) and writes `artifacts\windows-kit\report.md`. **The script itself is untested** (drafted on Linux, no pwsh available): fix it as you go and note edits in the report. What to read in the results: `SCROLLBENCH` p50/p95/p99 vs the Linux table in `prototypes/ui-slint/WINDOWS_PREP.md` (60 Hz: p50 ≈ 16.4 ms), any `GL error after mpv render`, whether `Gl::load` asserts on missing `gl*` entry points (see WINDOWS_PREP item 2).
+## Constraints
+No installer/Store changes, no publishing; run from a clean clone of `dev/0.4.0-unified`.

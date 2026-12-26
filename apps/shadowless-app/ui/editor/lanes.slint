@@ -1,0 +1,106 @@
+import { Theme } from "../theme.slint";
+import { AccentCheck, IconButton } from "../controls.slint";
+import { EditorMarker } from "../types.slint";
+
+// One audio lane of the editor dock. Row = gutter (keep toggle + label) | waveform. The waveform area uses EXACTLY the Timeline's
+// coordinate system (10 px inset, same view-start / span), so zooming and panning the strip moves every waveform with it and
+// the trim shade, playhead and marker hairlines line up with the thumbnails above.
+export component AudioLane inherits Rectangle {
+    in property <string> label;
+    in property <string> tip;
+    in property <bool> on;
+    in property <image> wave;
+    in property <bool> enabled: true;
+    in property <int> duration-ms;
+    in property <float> view-start-ms;
+    in property <float> span-ms;
+    in property <float> start-ms;
+    in property <float> end-ms;
+    in property <float> playhead-ms;
+    in property <[EditorMarker]> markers;
+    in property <int> selected-marker: -1;
+    in property <length> gutter: 150px;
+    // Tracks listed under a group header are inset so the hierarchy reads at a glance.
+    in property <length> indent: 0px;
+    callback toggled(bool);
+    height: 28px;
+    out property <length> lane-w: root.width - root.gutter - 2 * 10px;
+    pure function rel(ms: float) -> length { return root.duration-ms > 0 ? root.lane-w * (ms - root.view-start-ms) / max(1, root.span-ms) : 0px; }
+    AccentCheck {
+        x: root.indent; width: root.gutter - 6px - root.indent; height: root.height;
+        text: root.label; tip: root.tip; checked: root.on; enabled: root.enabled;
+        toggled(v) => { root.toggled(v); }
+    }
+    Rectangle {
+        x: root.gutter + 10px; width: root.lane-w; y: 2px; height: root.height - 4px;
+        clip: true; border-radius: 4px; background: Theme.desktop;
+        opacity: root.on ? 1.0 : 0.35;
+        Image { x: root.rel(0); width: root.duration-ms > 0 ? root.lane-w * root.duration-ms / max(1, root.span-ms) : root.lane-w; height: parent.height; image-fit: fill; source: root.wave; colorize: Theme.accent; }
+        // outside the trim range
+        Rectangle { x: 0; width: max(0px, min(root.lane-w, root.rel(root.start-ms))); background: #000000a0; }
+        Rectangle { x: max(0px, min(root.lane-w, root.rel(root.end-ms))); width: root.lane-w - self.x; background: #000000a0; }
+        if root.playhead-ms >= root.view-start-ms && root.playhead-ms <= root.view-start-ms + root.span-ms : Rectangle {
+            x: root.rel(root.playhead-ms) - 0.5px; width: 1px; background: Theme.text;
+        }
+        for m[i] in root.markers : Rectangle { x: root.rel(m.ms) - 0.5px; width: 1px; background: (m.auto ? Theme.text-secondary : Theme.marker).with-alpha(i == root.selected-marker ? 0.9 : 0.4); }
+    }
+}
+
+// Header lane of one recorded audio group (Game, Chat, Music, Microphone, PC) in the editor dock: collapse toggle and the
+// group's keep check in the gutter, the group's sources in the lane area. Its physical tracks follow as AudioLanes.
+export component GroupLane inherits Rectangle {
+    in property <string> label;
+    in property <string> detail;
+    in property <bool> open;
+    in property <bool> on;
+    in property <bool> partial;
+    in property <bool> enabled: true;
+    in property <string> expand-tip;
+    in property <length> gutter: 150px;
+    callback toggled(bool);
+    callback open-toggled();
+    height: 26px;
+    IconButton {
+        x: 0; y: (root.height - self.height) / 2; width: 22px; height: min(24px, root.height);
+        icon: root.open ? "M6 9l6 6 6-6" : "M9 6l6 6-6 6"; tip: root.expand-tip;
+        clicked => { root.open-toggled(); }
+    }
+    AccentCheck {
+        x: 24px; width: root.gutter - 30px; height: root.height;
+        text: root.label; checked: root.on; partial: root.partial; enabled: root.enabled;
+        toggled(v) => { root.toggled(v); }
+    }
+    Text {
+        x: root.gutter + 10px; width: root.width - root.gutter - 20px; height: root.height;
+        text: root.detail; font-size: 11.5px; color: Theme.text-muted; vertical-alignment: center; overflow: elide;
+        opacity: root.on ? 1.0 : 0.5;
+    }
+    Rectangle { y: root.height - 1px; height: 1px; x: root.gutter + 10px; width: root.width - root.gutter - 20px; background: Theme.divider; }
+}
+
+// Collapsed view of one audio group (or of a track outside any group): keep check (partial when only some apps are kept)
+// and how many tracks it holds. The whole card toggles; expanding is a separate action of the panel.
+export component GroupCard inherits Rectangle {
+    in property <string> label;
+    in property <string> detail;
+    in property <bool> on;
+    in property <bool> partial;
+    in property <bool> enabled: true;
+    in property <string> tip;
+    callback toggled();
+    height: 40px;
+    border-radius: 9px;
+    background: ta.has-hover && root.enabled ? Theme.chip : Theme.control;
+    border-width: 1px;
+    border-color: root.on || root.partial ? Theme.border-control : Theme.divider;
+    ta := TouchArea { enabled: root.enabled; clicked => { root.toggled(); } }
+    HorizontalLayout {
+        padding-left: 12px; padding-right: 12px; spacing: 8px;
+        AccentCheck {
+            horizontal-stretch: 1; y: (parent.height - self.height) / 2;
+            text: root.label; tip: root.tip; checked: root.on; partial: root.partial; enabled: root.enabled;
+            toggled(v) => { root.toggled(); }
+        }
+        Text { text: root.detail; color: Theme.text-muted; font-size: 11.5px; vertical-alignment: center; horizontal-alignment: right; }
+    }
+}

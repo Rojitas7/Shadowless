@@ -1,0 +1,8 @@
+component: libxdmcp
+version: 1.1.5-2.1
+licence: MIT-open-group
+upstream: https://gitlab.freedesktop.org/xorg/lib/libxdmcp
+source: Arch Linux package libxdmcp-1.1.5-2.1 (PKGBUILD/sources via the Arch package archive)
+notice-files: package
+libraries:
+  libXdmcp.so.6

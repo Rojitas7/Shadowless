@@ -1,0 +1,528 @@
+name: Unified CI (ci/0.4.0-unified)
+# Cross-platform validation for the unified 0.4.0 trunk. Standard hosted runners only, read-only token, no secrets, no tags/releases/pushes,
+# no remote-access tools. Existing workflows are reused, not copied: `Build` (ci.yml) also runs on this branch for the full .NET build + QA suite.
+# Every step name says what level it reaches: [typecheck] [compile] [ran: ...]. A compiled component is NOT a passed behavioural test.
+on:
+  push:
+    branches: ['ci/0.4.0-unified']
+    paths-ignore: ['docs/**', '**/*.md']
+  workflow_dispatch:
+    inputs:
+      full: { description: 'Ignore change detection and run every area', type: boolean, default: false }
+      portal_lab: { description: 'Also run the experimental Linux portal restore-token lab (container, no GPU)', type: boolean, default: false }
+      package: { description: 'Build the first-party-only dev package artifact (3-day retention; repository is public)', type: boolean, default: false }
+      release_package: { description: 'Build the Windows 0.4.0 ZIP, Setup and checksums (private repository only, 3-day artifact)', type: boolean, default: false }
+      windows_smoke: { description: 'Also build and smoke-test Setup on Windows Server 2022 (private repository only)', type: boolean, default: false }
+      package_only: { description: 'Skip the Linux/Windows/engine-host test jobs (iterate on packaging or smoke only; a release candidate needs a full run)', type: boolean, default: false }
+permissions:
+  contents: read
+concurrency:
+  group: unified-ci-${{ github.ref }}
+  cancel-in-progress: true
+env:
+  CARGO_TERM_COLOR: never
+  RUST_BACKTRACE: 1
+  CARGO_INCREMENTAL: 0
+
+jobs:
+  changes:
+    name: Detect changed areas
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      rust: ${{ steps.d.outputs.rust }}
+      ui: ${{ steps.d.outputs.ui }}
+      overlay: ${{ steps.d.outputs.overlay }}
+      app: ${{ steps.d.outputs.app }}
+      kit: ${{ steps.d.outputs.kit }}
+      obs: ${{ steps.d.outputs.obs }}
+      engine: ${{ steps.d.outputs.engine }}
+      host: ${{ steps.d.outputs.host }}
+      linuxpy: ${{ steps.d.outputs.linuxpy }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with: { fetch-depth: 0, persist-credentials: false }
+      - id: d
+        shell: bash
+        run: |
+          base="${{ github.event.before }}"
+          if [[ "${{ inputs.full }}" == "true" || "$GITHUB_EVENT_NAME" != push || -z "$base" || "$base" =~ ^0+$ ]] || ! git cat-file -e "$base^{commit}" 2>/dev/null; then
+            files="ALL"
+          else
+            files="$(git diff --name-only "$base" "$GITHUB_SHA")"
+          fi
+          echo "changed files: $(echo "$files" | wc -l)"; echo "$files" | head -50
+          hit() { [[ "$files" == "ALL" ]] || echo "$files" | grep -Eq "$1" && echo true || echo false; }
+          ci='^(\.github/workflows/unified-ci\.yml|tools/ci/|Cargo\.(toml|lock))'
+          echo "rust=$(hit "^crates/|$ci")"           >> "$GITHUB_OUTPUT"
+          echo "ui=$(hit "^prototypes/ui-slint/|$ci")" >> "$GITHUB_OUTPUT"
+          echo "overlay=$(hit "^apps/overlay-win/|$ci")" >> "$GITHUB_OUTPUT"
+          echo "app=$(hit "^(apps/shadowless-app|crates/(client|core|contracts))/|$ci")" >> "$GITHUB_OUTPUT"
+          echo "kit=$(hit "^tools/windows-kit/|$ci")"  >> "$GITHUB_OUTPUT"
+          echo "obs=$(hit "^tools/(AcquireObsRuntime|AddVcRuntime)\.ps1|^tools/check_runtime_dependencies\.py|$ci")" >> "$GITHUB_OUTPUT"
+          echo "engine=$(hit "^(src|native|tools/EngineHostQa|crates/core)/|^Shadowless\.sln|$ci")" >> "$GITHUB_OUTPUT"
+          if ls src/Shadowless.EngineHost/*.csproj >/dev/null 2>&1; then echo "host=true" >> "$GITHUB_OUTPUT"; else echo "host=false" >> "$GITHUB_OUTPUT"; echo "::notice::C# engine host not extracted yet (WINHOST_EXTRACTION.md): engine-host job skipped, not passed"; fi
+          echo "linuxpy=$(hit "^tools/(perms-fixtures|portal-lab)/|^linux/|$ci")" >> "$GITHUB_OUTPUT"
+
+  safety:
+    name: Repository safety (secrets scan)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with: { fetch-depth: 0, persist-credentials: false }
+      - name: "[ran: unit tests and workflow scan] Block publication from private CI"
+        if: github.event.repository.private == true
+        run: |
+          python3 -B -m unittest discover -s tools/ci -p test_check_workflow_publication.py
+          python3 -I tools/ci/check_workflow_publication.py
+      - name: "[ran] scanner self-test and full-history scan (same tool as security.yml)"
+        run: |
+          python3 -m unittest discover -s tools/tests -p test_check_secrets.py
+          python3 tools/check_secrets.py --history
+
+  linux-shared:
+    name: Linux - shared crates, permissions, restore tokens
+    needs: changes
+    if: (!inputs.package_only) && (needs.changes.outputs.rust == 'true' || needs.changes.outputs.linuxpy == 'true')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with: { persist-credentials: false }
+      - name: "[ran: setup] pinned FFmpeg n9.1 (same commit as tools/deps/ffmpeg.lock.json; GPL variant like the bundled Arch 9.1, fixtures use libx264; test-only, never shipped"
+        run: |
+          set -euo pipefail
+          a=ffmpeg-n9.1-12-g79619c55e3-linux64-gpl-9.1
+          curl -fsSL -o "$RUNNER_TEMP/$a.tar.xz" "https://github.com/FFmpeg-Builds/FFmpeg-Builds/releases/download/autobuild-2026-12-07-13-42/$a.tar.xz"
+          echo "1457804afa34a9fd0b68b1736ca6c76d0c36cb91748e3128e53d32adb2ed4a11  $RUNNER_TEMP/$a.tar.xz" | sha256sum -c -
+          tar -xJf "$RUNNER_TEMP/$a.tar.xz" -C "$RUNNER_TEMP"
+          echo "$RUNNER_TEMP/$a/bin" >> "$GITHUB_PATH"
+          "$RUNNER_TEMP/$a/bin/ffmpeg" -version | head -1
+      - name: "[ran: unit/fault-injection/IPC tests] cargo test --workspace (contracts, Core IPC + token store, GSR adapter against a fake)"
+        run: cargo test --workspace
+      - name: "[ran] permissions fixtures (negative tests; present only where the fixtures are published)"
+        if: hashFiles('tools/perms-fixtures/**') != ''
+        run: python3 -I -m unittest discover -s tools/perms-fixtures
+      - name: "[ran] shadowless-app unit tests + --selftest against the in-process Core (headless, software path; experimental: system libs may be missing)"
+        if: needs.changes.outputs.app == 'true'
+        continue-on-error: true
+        run: |
+          cargo test --manifest-path apps/shadowless-app/Cargo.toml
+          cargo run --manifest-path apps/shadowless-app/Cargo.toml -- --selftest
+      - name: "[ran] restore-token store reference model"
+        run: python3 -I tools/portal-lab/test_tokenstore.py
+      - name: "[typecheck] shared crates still build for Windows (fast portability guard)"
+        run: |
+          rustup target add x86_64-pc-windows-msvc
+          cargo check --workspace --target x86_64-pc-windows-msvc
+          (cd apps/overlay-win && cargo check --target x86_64-pc-windows-msvc)
+      - name: Summary
+        run: |
+          {
+            echo "### Linux shared validation"
+            echo "- ran: workspace tests (GSR adapter uses a FAKE recorder), perms fixtures, token-store model tests"
+            echo "- typecheck only: Windows target for crates + overlay-win"
+            echo "- NOT covered here: real GSR, real portal sessions, GPU capture (see docs/migration/CI.md)"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  windows:
+    name: Windows - ${{ matrix.os }}
+    needs: changes
+    if: (!inputs.package_only) && (needs.changes.outputs.rust == 'true' || needs.changes.outputs.ui == 'true' || needs.changes.outputs.overlay == 'true' || needs.changes.outputs.app == 'true' || needs.changes.outputs.kit == 'true' || needs.changes.outputs.obs == 'true')
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-2022, windows-2025]
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with: { persist-credentials: false }
+      - name: Toolchain versions
+        run: |
+          rustc --version; cargo --version
+      - name: Cache cargo registry and the app/prototype target dirs (keyed by lock files and OS image, avoids rebuilding Slint every push)
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            apps/shadowless-app/target
+            prototypes/ui-slint/target
+            target
+          key: cargo-${{ matrix.os }}-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: cargo-${{ matrix.os }}-
+      - name: "[ran: unit tests] cargo test --workspace (Windows host)"
+        if: needs.changes.outputs.rust == 'true'
+        run: cargo test --workspace
+      - name: "[compile] overlay-win (Win32 layered window) - release link"
+        if: needs.changes.outputs.overlay == 'true' || needs.changes.outputs.kit == 'true'
+        run: cargo build --release --manifest-path apps/overlay-win/Cargo.toml
+      - name: "[ran: window-API readback only] overlay-win --selftest (styles, layered paint call, size). NOT a visibility test"
+        if: needs.changes.outputs.overlay == 'true' || needs.changes.outputs.kit == 'true'
+        run: ./apps/overlay-win/target/release/overlay-win.exe --selftest
+      - name: "[compile] shadowless-app (Slint app, no libmpv) - release build"
+        if: needs.changes.outputs.app == 'true'
+        run: cargo build --release --manifest-path apps/shadowless-app/Cargo.toml
+      - name: "[ran] shadowless-app unit tests + --selftest (real client <-> in-process Core over a Windows named pipe, no window shown)"
+        if: needs.changes.outputs.app == 'true'
+        run: |
+          cargo test --release --manifest-path apps/shadowless-app/Cargo.toml
+          ./apps/shadowless-app/target/release/shadowless-app.exe --selftest
+          if ($LASTEXITCODE) { throw "app selftest failed" }
+      - name: "[syntax] kit and CI PowerShell scripts (parser + PSScriptAnalyzer errors), nothing executed"
+        if: needs.changes.outputs.kit == 'true' && matrix.os == 'windows-2022'
+        run: ./tools/ci/Test-RunKit.ps1
+      - name: "[info] what this runner can do graphically"
+        if: matrix.os == 'windows-2022'
+        run: ./tools/ci/Probe-RunnerGraphics.ps1
+      - name: mpv import library from the pinned dev archive (stays in the runner)
+        if: needs.changes.outputs.ui == 'true' && matrix.os == 'windows-2022'
+        run: ./tools/ci/Get-MpvImportLib.ps1
+      - name: "[compile + link] prototypes/ui-slint (Slint + libmpv). Not run: hosted runners have no OpenGL 3.3 GPU"
+        if: needs.changes.outputs.ui == 'true' && matrix.os == 'windows-2022'
+        run: cargo build --release --manifest-path prototypes/ui-slint/Cargo.toml
+      - name: "[ran: load probe] libobs 32.2.2 - dependencies, LoadLibrary, version string (+ experimental startup). Not a capture test"
+        if: needs.changes.outputs.obs == 'true' && matrix.os == 'windows-2022'
+        run: ./tools/ci/Test-ObsLoad.ps1
+      - name: "[ran: partial] windows-kit runner in -Ci mode (env capture, overlay build + selftest)"
+        if: needs.changes.outputs.kit == 'true' && matrix.os == 'windows-2022'
+        run: ./tools/windows-kit/run-kit.ps1 -Ci -SkipUi -Out artifacts/windows-kit
+      - name: Summary
+        run: |
+          @"
+          ### Windows ${{ matrix.os }}
+          - ran: unit tests (host), overlay-win --selftest (window-API readback)
+          - compile/link only: overlay-win release, ui-slint (windows-2022)
+          - load probe only: libobs (no capture, no encoder)
+          - not possible on this runner: GL playback, GPU/NVENC/AMF/QSV, game capture, per-app audio, fullscreen overlay, hotkeys. See docs/migration/CI.md
+          "@ | Out-File -Append -Encoding utf8 $env:GITHUB_STEP_SUMMARY
+
+  engine-host:
+    name: Windows - C# engine host (starts when src/Shadowless.EngineHost exists)
+    needs: changes
+    if: (!inputs.package_only) && (needs.changes.outputs.engine == 'true' && needs.changes.outputs.host == 'true')
+    runs-on: windows-2022
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with: { persist-credentials: false }
+      - uses: actions/setup-dotnet@a98b56852c35b8e3190ac28c8c2271da59106c68 # v6
+        with: { dotnet-version: 10.0.x }
+      - name: "[compile] WPF-free engine library (linked OBS sources)"
+        shell: pwsh
+        run: dotnet build src/Shadowless.Engine -c Release
+      - name: "[compile] engine host"
+        shell: pwsh
+        run: dotnet build src/Shadowless.EngineHost -c Release
+      - name: "[ran] replay protocol QA against the fake engine (start/save/stop/status, one pending save, request IDs; real OBS replay NOT RUN)"
+        shell: pwsh
+        run: |
+          dotnet src/Shadowless.EngineHost/bin/Release/net10.0-windows/Shadowless.EngineHost.dll --qa-protocol
+          if ($LASTEXITCODE) { throw "replay protocol QA failed" }
+      - name: Stage the pinned OBS runtime for the real-libobs lifecycle QA (stays in the runner)
+        shell: pwsh
+        run: ./tools/ci/Stage-ObsRuntime.ps1
+      - name: "[ran] Rust Core <-> C# host IPC against a fake child (tests live with the host; see WINHOST_EXTRACTION.md step 3-4)"
+        shell: pwsh
+        run: |
+          if (Test-Path tools/EngineHostQa) { dotnet run --project tools/EngineHostQa -c Release -- --obs-runtime $env:SHADOWLESS_OBS_RUNTIME; if ($LASTEXITCODE) { throw "engine host QA failed" } }
+          else { throw "tools/EngineHostQa is required once the host exists" }
+      - name: "[ran] REAL Rust Core supervisor <-> REAL C# host (spawn, hello, kill/restart, no orphans, single instance). Skips itself if the test file does not exist yet"
+        shell: pwsh
+        run: |
+          if (-not (Test-Path crates/core/tests/host_real.rs)) { Write-Host "::notice::crates/core/tests/host_real.rs not present: NOT RUN"; exit 0 }
+          $env:SHADOWLESS_ENGINE_HOST_DLL = (Resolve-Path src/Shadowless.EngineHost/bin/Release/net10.0-windows/Shadowless.EngineHost.dll).Path
+          $env:SHADOWLESS_SETTINGS = Join-Path $env:RUNNER_TEMP "shadowless-host-real-$PID.settings"
+          cargo test -p shadowless-core-proto --test host_real -- --nocapture
+          if ($LASTEXITCODE) { throw "real host e2e failed" }
+
+  package-dev:
+    name: Dev package (first-party binaries only)
+    needs: [windows]
+    if: github.event_name == 'workflow_dispatch' && inputs.package
+    runs-on: windows-2022
+    timeout-minutes: 20
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with: { persist-credentials: false }
+      - run: cargo build --release --manifest-path apps/overlay-win/Cargo.toml
+      - run: cargo build --release -p shadowless-core-proto
+      - name: Stage first-party files only (no libmpv, OBS, FFmpeg or VC++ DLLs)
+        run: |
+          $d = "artifacts/dev-package"; New-Item -ItemType Directory -Force $d | Out-Null
+          Copy-Item apps/overlay-win/target/release/overlay-win.exe $d
+          Copy-Item target/release/shadowless-core-proto.exe $d
+          # the Core looks for game-catalog.json next to its exe (per-game folders + Discord presence)
+          Copy-Item src/Shadowless/Assets/GameCatalog.json "$d/game-catalog.json"
+          @"
+          Shadowless 0.4.0 DEV build ($env:GITHUB_SHA). Unsigned, unreleased, NOT for distribution.
+          Contains first-party binaries only. Third-party runtimes (libmpv, OBS 32.2.2, FFmpeg, VC++) are deliberately NOT included:
+          their redistribution obligations have not been reviewed yet.
+          "@ | Set-Content "$d/README-DEV.txt"
+          Get-ChildItem $d -File | Where-Object Name -ne SHA256SUMS.txt | ForEach-Object { "$((Get-FileHash $_.FullName -Algorithm SHA256).Hash.ToLower())  $($_.Name)" } | Set-Content "$d/SHA256SUMS.txt"
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
+        with:
+          name: shadowless-dev-first-party-${{ github.sha }}
+          path: artifacts/dev-package/*
+          if-no-files-found: error
+          compression-level: 6
+          retention-days: 3
+
+  package-windows-release:
+    name: Windows 0.4.0 portable + Setup
+    needs: safety
+    if: github.event_name == 'workflow_dispatch' && github.event.repository.private == true && github.ref == 'refs/heads/ci/0.4.0-unified' && (inputs.release_package || inputs.windows_smoke)
+    runs-on: windows-2022
+    timeout-minutes: 75
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - name: "[ran: checkout] Fetch the CI snapshot"
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with: { persist-credentials: false }
+      - name: "[ran: toolchain setup] Install .NET 10"
+        uses: actions/setup-dotnet@a98b56852c35b8e3190ac28c8c2271da59106c68 # v6
+        with: { dotnet-version: 10.0.x }
+      - name: "[ran: compiler setup] Install pinned Inno Setup 7.1"
+        run: |
+          $installer = Join-Path $env:RUNNER_TEMP 'innosetup-7.1.0-x64.exe'
+          $installDirectory = Join-Path $env:RUNNER_TEMP 'innosetup7'
+          Invoke-WebRequest -UseBasicParsing 'https://github.com/jrsoftware/issrc/releases/download/is-7_1_0/innosetup-7.1.0-x64.exe' -OutFile $installer
+          if ((Get-FileHash -LiteralPath $installer -Algorithm SHA256).Hash -ne '0362a383ed217d4c4239b5933866dd96d3eb2102737da92f80f6057a4b40df2f') {
+            throw 'Inno Setup SHA-256 verification failed.'
+          }
+          $signature = Get-AuthenticodeSignature -FilePath $installer
+          if ($signature.Status -ne 'Valid' -or $signature.SignerCertificate.Subject -notmatch 'Pyrsys B\.V\.') {
+            throw 'Inno Setup Authenticode verification failed.'
+          }
+          $process = Start-Process -FilePath $installer -Wait -PassThru -ArgumentList @(
+            '/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', '/CURRENTUSER', "/DIR=`"$installDirectory`""
+          )
+          if ($process.ExitCode -ne 0) { throw "Inno Setup installation failed ($($process.ExitCode))." }
+          $installDirectory >> $env:GITHUB_PATH
+      - name: "[ran: build and package] Stage Windows ZIP and Setup"
+        env:
+          SHADOWLESS_FFMPEG_URL: ${{ vars.SHADOWLESS_FFMPEG_URL }}
+        run: ./tools/release/windows/Build-Release04.ps1
+      - name: "[ran: package validation] Check the portable archive"
+        run: python -I tools/release/windows/check_package.py artifacts/release/0.4.0/windows/Shadowless-0.4.0-Portable-win-x64.zip
+      - name: "[ran: launcher import verification] Check Shadowless.exe with dumpbin"
+        run: |
+          $vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio/Installer/vswhere.exe'
+          $visualStudio = & $vswhere -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+          if ($LASTEXITCODE -ne 0 -or -not $visualStudio) { throw 'Could not locate the MSVC tools.' }
+          $versionFile = Join-Path $visualStudio 'VC/Auxiliary/Build/Microsoft.VCToolsVersion.default.txt'
+          $toolset = (Get-Content -LiteralPath $versionFile -Raw).Trim()
+          $dumpbin = Join-Path $visualStudio "VC/Tools/MSVC/$toolset/bin/Hostx64/x64/dumpbin.exe"
+          $imports = & $dumpbin /dependents artifacts/release/0.4.0/windows/stage/Shadowless.exe
+          if ($LASTEXITCODE -ne 0) { throw 'Could not read Shadowless.exe imports.' }
+          if ($imports -match '^\s*(?:vcruntime|msvcp|concrt|vccorlib)\S*\.dll\s*$') {
+            throw 'Shadowless.exe imports the VC++ runtime.'
+          }
+      - name: "[ran: runtime prerequisite verification] Check Microsoft's x64 redistributable"
+        run: |
+          $setup = Get-Content -LiteralPath 'installer/Shadowless-0.4.iss' -Raw
+          if ($setup -notmatch '(?m)^#define VcRuntimeMinimum "([0-9.]+)"\r?$') {
+            throw 'Setup is missing its VC++ runtime minimum.'
+          }
+          $minimum = [version]$Matches[1]
+          if ($setup -notmatch '(?m)^#define VcRedistUrl "(https://aka\.ms/[^"]+)"\r?$') {
+            throw 'Setup is missing its Microsoft HTTPS download URL.'
+          }
+          $url = $Matches[1]
+          $redist = Join-Path $env:RUNNER_TEMP 'vc_redist.x64.exe'
+          try {
+            curl.exe --fail --silent --show-error --location --proto '=https' --proto-redir '=https' --output $redist $url
+            if ($LASTEXITCODE -ne 0) { throw 'Visual C++ Redistributable download failed.' }
+            $signature = Get-AuthenticodeSignature -LiteralPath $redist
+            if ($signature.Status -ne 'Valid' -or
+                $signature.SignerCertificate.Subject -notmatch '(?:^|,\s*)O=Microsoft Corporation(?:,|$)') {
+              throw 'Visual C++ Redistributable Authenticode verification failed.'
+            }
+            $version = [version]([System.Diagnostics.FileVersionInfo]::GetVersionInfo($redist).ProductVersion)
+            if ($null -eq $version -or $version -lt $minimum) {
+              throw "Visual C++ Redistributable version '$version' is older than $minimum."
+            }
+            Write-Host "Verified Microsoft Visual C++ Redistributable version $version."
+          }
+          finally {
+            Remove-Item -LiteralPath $redist -ErrorAction SilentlyContinue
+          }
+      - name: "[ran: native smoke, Quick Editor, fake-engine protocol and diagnostics] Setup, launch, single Core, quit and uninstall"
+        if: inputs.windows_smoke
+        run: |
+          $quickEditor = {
+            param([string]$InstallDir, [string]$Clips, [string]$Pipe)
+            ./tools/release/windows/Test-QuickEditor04.ps1 -InstallDir $InstallDir -Clips $Clips -Pipe $Pipe
+          }
+          $diagnostics = {
+            param([string]$InstallDir, [string]$Clips)
+            $collector = (Resolve-Path -LiteralPath 'tools/windows-kit/Collect-Diagnostics.ps1').Path
+            $profileDir = Join-Path $env:APPDATA 'Shadowless'
+            $settings = Join-Path $profileDir 'core-settings'
+            $config = Join-Path $profileDir 'config.json'
+            $originalSettings = [IO.File]::ReadAllBytes($settings)
+            $originalConfig = [IO.File]::ReadAllBytes($config)
+            $logs = Join-Path $env:LOCALAPPDATA 'Shadowless/state/logs'
+            $log = Join-Path $logs 'synthetic.owner@example.invalid.log'
+            $clip = Join-Path $Clips 'synthetic.owner@example.invalid [fixture].mp4'
+            $detailedClip = Join-Path $Clips 'diagnostics-detailed.mkv'
+            $email = 'synthetic.owner@example.invalid'
+            $fakeToken = 'SYNTH-TOKEN-0000'
+            $privateValues = @($env:USERNAME, $env:COMPUTERNAME, $env:USERPROFILE, $email, $fakeToken)
+            $expected = @('audio-devices.txt', 'clip-1.txt', 'install.txt', 'processes.txt', 'profile.txt', 'system.txt', 'vc-runtime.txt')
+            $listing = @()
+            try {
+              New-Item -ItemType Directory -Force -Path $logs | Out-Null
+              [IO.File]::AppendAllText($settings, "`nowner=$email token=$fakeToken`n")
+              $choices = [Uri]::EscapeDataString('{"ChosenChat":{"game":false,"included":false},"IncludedApp":{"game":false,"included":true}}')
+              [IO.File]::AppendAllText($settings, "app_audio_disabled=Legacy%20Chat audio_app_choices=$choices`n")
+              $legacy = [Text.Encoding]::UTF8.GetString($originalConfig) | ConvertFrom-Json -AsHashtable
+              $legacy['FixtureOwner'] = $email
+              $legacy['FixtureToken'] = $fakeToken
+              [IO.File]::WriteAllText($config, ($legacy | ConvertTo-Json -Compress))
+              [IO.File]::WriteAllText($log, "diagnostics-head-marker`n" + ('x' * 2MB) +
+                "`ndiagnostics-tail-marker $email $fakeToken $env:USERPROFILE $env:USERNAME $env:COMPUTERNAME $env:APPDATA $env:LOCALAPPDATA")
+              & (Join-Path $InstallDir 'ffmpeg.exe') -nostdin -v error -f lavfi -i 'sine=duration=0.2' -c:a aac `
+                -metadata:s:a:0 "title=$email $fakeToken" -metadata "comment=$email $fakeToken" $clip
+              if ($LASTEXITCODE -ne 0) { throw 'Could not generate the synthetic diagnostics clip.' }
+              & (Join-Path $InstallDir 'ffmpeg.exe') -nostdin -v error -f lavfi -i 'sine=duration=0.2' -c:a aac `
+                -metadata:s:a:0 'title=Game' $detailedClip
+              if ($LASTEXITCODE -ne 0) { throw 'Could not generate the detailed diagnostics clip.' }
+              foreach ($shellName in 'powershell.exe', 'pwsh.exe') {
+                $out = Join-Path $env:RUNNER_TEMP "shadowless-diagnostics-$shellName"
+                & $shellName -NoProfile -NonInteractive -ExecutionPolicy Bypass -File $collector -InstallDir $InstallDir -Out $out -Clip $clip
+                if ($LASTEXITCODE -ne 0 -or -not (Test-Path -LiteralPath "$out.zip" -PathType Leaf)) {
+                  throw "$shellName did not produce a diagnostics archive."
+                }
+                $expanded = "$out-expanded"
+                Expand-Archive -LiteralPath "$out.zip" -DestinationPath $expanded
+                $entries = @(Get-ChildItem -LiteralPath $expanded -Recurse -Force)
+                if ($entries.Count -ne $expected.Count -or ($entries | Where-Object PSIsContainer) -or
+                    (Compare-Object $expected $entries.Name)) {
+                  throw 'The diagnostics archive contains unexpected entries or missing reports.'
+                }
+                foreach ($entry in $entries) {
+                  $body = [IO.File]::ReadAllText($entry.FullName)
+                  foreach ($value in $privateValues) {
+                    if ($value -and ($entry.Name.IndexOf($value, [StringComparison]::OrdinalIgnoreCase) -ge 0 -or
+                        $body.IndexOf($value, [StringComparison]::OrdinalIgnoreCase) -ge 0)) {
+                      throw 'The diagnostics archive contains private data.'
+                    }
+                  }
+                }
+                $profile = Get-Content -Raw -LiteralPath (Join-Path $expanded 'profile.txt')
+                $install = Get-Content -Raw -LiteralPath (Join-Path $expanded 'install.txt')
+                $clipReport = Get-Content -Raw -LiteralPath (Join-Path $expanded 'clip-1.txt')
+                if ($profile -notmatch 'core-settings present: True' -or $profile -notmatch 'config\.json present: True' -or
+                    $profile -notmatch 'Log files: [1-9]' -or $install -notmatch '(?m)^[a-f0-9]{64}\s+\d+\s+Shadowless\.exe\r?$' -or
+                    $clipReport -notmatch '\|codec_type=audio(?:\||\r?$)' -or $clipReport -notmatch 'Audio track 0: mean_volume') {
+                  throw 'The diagnostics archive did not describe the installed smoke fixture.'
+                }
+                $listing += $entries | Sort-Object Name | ForEach-Object { "$shellName $($_.Name) $($_.Length) bytes" }
+
+                $out = Join-Path $env:RUNNER_TEMP "shadowless-diagnostics-detailed-$shellName"
+                & $shellName -NoProfile -NonInteractive -ExecutionPolicy Bypass -File $collector -InstallDir $InstallDir -Out $out -Clip $detailedClip -Detailed
+                if ($LASTEXITCODE -ne 0 -or -not (Test-Path -LiteralPath "$out.zip" -PathType Leaf)) {
+                  throw "$shellName did not produce a detailed diagnostics archive."
+                }
+                $expanded = "$out-expanded"
+                Expand-Archive -LiteralPath "$out.zip" -DestinationPath $expanded
+                $detailedSettings = [IO.File]::ReadAllText((Join-Path $expanded 'settings.txt'))
+                foreach ($value in $email, $fakeToken) {
+                  if ($detailedSettings.IndexOf($value, [StringComparison]::OrdinalIgnoreCase) -ge 0) {
+                    throw 'Detailed settings contain a value from a non-allow-listed key.'
+                  }
+                }
+                if ($detailedSettings -notmatch 'fps=120' -or $detailedSettings -notmatch 'Excluded application: Legacy Chat' -or
+                    $detailedSettings -notmatch 'Excluded application: ChosenChat' -or $detailedSettings -match 'IncludedApp') {
+                  throw 'Detailed settings did not report the expected settings and exclusions.'
+                }
+                $detailedLogs = @(Get-ChildItem -LiteralPath (Join-Path $expanded 'logs') -File -Filter '*.log')
+                if ($detailedLogs.Count -lt 1 -or $detailedLogs.Count -gt 10 -or ($detailedLogs | Where-Object Length -gt 2MB)) {
+                  throw 'The detailed archive did not contain the expected bounded log tails.'
+                }
+                $titleReport = [IO.File]::ReadAllText((Join-Path $expanded 'clip-1.txt'))
+                if ($titleReport -notmatch 'title=Game' -or $titleReport -notmatch 'start_time=' -or $titleReport -notmatch 'duration=') {
+                  throw 'The detailed clip report did not contain the expected title and timing.'
+                }
+                $entries = @(Get-ChildItem -LiteralPath $expanded -Recurse -Force)
+                $tailSeen = $false
+                foreach ($entry in $entries) {
+                  $body = if ($entry.PSIsContainer) { '' } else { [IO.File]::ReadAllText($entry.FullName) }
+                  if ($entry.Extension -eq '.log' -and $body.Contains('diagnostics-tail-marker')) {
+                    $tailSeen = $true
+                    if ($body.Contains('diagnostics-head-marker')) { throw 'Detailed logs retained the start of an oversized log.' }
+                  }
+                  foreach ($value in $env:USERNAME, $env:COMPUTERNAME, $env:USERPROFILE, $env:APPDATA, $env:LOCALAPPDATA) {
+                    if ($value -and ($entry.Name.IndexOf($value, [StringComparison]::OrdinalIgnoreCase) -ge 0 -or
+                        $body.IndexOf($value, [StringComparison]::OrdinalIgnoreCase) -ge 0)) {
+                      throw 'The detailed diagnostics archive contains a runner identity or profile path.'
+                    }
+                  }
+                }
+                if (-not $tailSeen) { throw 'The detailed archive did not include the synthetic log tail.' }
+                $listing += $entries | Where-Object { -not $_.PSIsContainer } | Sort-Object FullName |
+                  ForEach-Object { "$shellName detailed $($_.Name) $($_.Length) bytes" }
+              }
+              $listing | Set-Content -LiteralPath (Join-Path $env:RUNNER_TEMP 'shadowless-diagnostics-listing.txt')
+            }
+            finally {
+              [IO.File]::WriteAllBytes($settings, $originalSettings)
+              [IO.File]::WriteAllBytes($config, $originalConfig)
+              Remove-Item -LiteralPath $log, $clip, $detailedClip -ErrorAction SilentlyContinue
+            }
+          }
+          ./tools/release/windows/Test-InstalledRelease04.ps1 -Setup artifacts/release/0.4.0/windows/Shadowless-0.4.0-Setup-win-x64.exe -BeforeUninstall $quickEditor -AfterQuit $diagnostics
+      - name: "[ran: private artifact upload] Retain the diagnostics listing for three days"
+        if: inputs.windows_smoke
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
+        with:
+          name: Shadowless-diagnostics-listing
+          path: ${{ runner.temp }}/shadowless-diagnostics-listing.txt
+          if-no-files-found: error
+          retention-days: 3
+      - name: "[ran: OBS load probe] Check dependencies, DLL loading and version"
+        if: inputs.windows_smoke
+        run: ./tools/ci/Test-ObsLoad.ps1
+      - name: "[ran: private artifact upload] Retain Windows packages for three days"
+        if: github.event.repository.private == true
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
+        with:
+          name: Shadowless-0.4.0-windows-test-${{ github.sha }}
+          path: |
+            artifacts/release/0.4.0/windows/Shadowless-0.4.0-Portable-win-x64.zip
+            artifacts/release/0.4.0/windows/Shadowless-0.4.0-Setup-win-x64.exe
+            artifacts/release/0.4.0/windows/SHA256SUMS.txt
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 3
+
+  linux-portal-lab:
+    name: Linux - portal restore-token lab (experimental, manual)
+    if: github.event_name == 'workflow_dispatch' && inputs.portal_lab
+    runs-on: ubuntu-24.04
+    container: archlinux:base-devel
+    timeout-minutes: 30
+    steps:
+      - name: Install lab dependencies
+        run: pacman -Syu --noconfirm --needed git python python-gobject dbus sway pipewire xdg-desktop-portal xdg-desktop-portal-hyprland util-linux glib2
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with: { persist-credentials: false }
+      - name: "[ran: REAL portal + backend, no GSR, software renderer] restore-token matrix"
+        env:
+          LAB: /tmp/pl
+          WLR_RENDERER: pixman
+          PORTAL_LAB_NO_GSR: '1'
+        run: |
+          useradd -m lab && chown -R lab . && su lab -c "cd '$PWD' && LAB=/tmp/pl WLR_RENDERER=pixman PORTAL_LAB_NO_GSR=1 python3 tools/portal-lab/matrix.py"

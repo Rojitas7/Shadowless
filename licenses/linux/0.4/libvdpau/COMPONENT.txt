@@ -1,0 +1,8 @@
+component: libvdpau
+version: 1.5-4.1
+licence: MIT
+upstream: https://www.freedesktop.org/wiki/Software/VDPAU/
+source: Arch Linux package libvdpau-1.5-4.1 (PKGBUILD/sources via the Arch package archive)
+notice-files: package
+libraries:
+  libvdpau.so.1

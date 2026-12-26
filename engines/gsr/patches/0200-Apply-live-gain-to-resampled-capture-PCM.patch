@@ -1,0 +1,264 @@
+From cacb0a7a9c6b209d72c66b9c9a66bfdabb470a71 Mon Sep 17 00:00:00 2001
+From: Shadowless <engine@shadowless.invalid>
+Date: Wed, 9 Dec 2026 22:48:55 -0500
+Subject: [PATCH 200/201] Apply live gain to resampled capture PCM
+
+---
+ include/recorder/audio_capture.h |   4 +
+ include/recorder/audio_gain.h    | 130 +++++++++++++++++++++++++++++++
+ src/cli/commands.c               |   1 +
+ src/recorder/audio_capture.c     |  32 +++++++-
+ 4 files changed, 165 insertions(+), 2 deletions(-)
+ create mode 100644 include/recorder/audio_gain.h
+
+diff --git a/include/recorder/audio_capture.h b/include/recorder/audio_capture.h
+index 300853e..31da41c 100644
+--- a/include/recorder/audio_capture.h
++++ b/include/recorder/audio_capture.h
+@@ -9,6 +9,7 @@
+ #include "recording_clock.h"
+ #include "../encoder/encoder.h"
+ #include "audio_input.h"
++#include "audio_gain.h"
+ 
+ #ifdef GSR_APP_AUDIO
+ #include "../pipewire_audio.h"
+@@ -63,6 +64,9 @@ struct gsr_audio_capture {
+ 
+     pthread_mutex_t filter_mutex;
+     bool filter_mutex_initialized;
++    pthread_mutex_t gain_mutex;
++    const char *levels_path;
++    gsr_audio_gain_cache gain_cache;
+     pthread_t amix_thread;
+     bool amix_thread_created;
+     uint8_t *empty_audio;
+diff --git a/include/recorder/audio_gain.h b/include/recorder/audio_gain.h
+new file mode 100644
+index 0000000..7735a62
+--- /dev/null
++++ b/include/recorder/audio_gain.h
+@@ -0,0 +1,130 @@
++#ifndef GSR_RECORDER_AUDIO_GAIN_H
++#define GSR_RECORDER_AUDIO_GAIN_H
++
++#include <libavutil/frame.h>
++#include <libavutil/samplefmt.h>
++#include <stdbool.h>
++#include <stdint.h>
++#include <stdio.h>
++#include <math.h>
++#include <string.h>
++#include <errno.h>
++#include <fcntl.h>
++#include <stdlib.h>
++#include <sys/stat.h>
++#include <unistd.h>
++
++typedef struct {
++    double system, microphone, game, music;
++} gsr_audio_gains;
++
++typedef struct {
++    gsr_audio_gains gains;
++    double next_refresh;
++} gsr_audio_gain_cache;
++
++static inline const char *gsr_audio_gain_skip_spaces(const char *text) {
++    while(*text == ' ' || *text == '\t')
++        ++text;
++    return text;
++}
++
++/* The first two values retain compatibility with older app/engine pairs. */
++static inline bool gsr_audio_gain_read(const char *path, gsr_audio_gains *gains) {
++    if(!path || !path[0])
++        return false;
++
++    /* Open once so an atomic replacement cannot mix data from two updates. */
++    const int fd = open(path, O_RDONLY | O_CLOEXEC | O_NONBLOCK);
++    if(fd < 0)
++        return false;
++    struct stat info;
++    char line[257];
++    size_t length = 0;
++    ssize_t bytes = -1;
++    if(fstat(fd, &info) == 0 && S_ISREG(info.st_mode) && info.st_size < (off_t)sizeof(line)) {
++        do {
++            bytes = read(fd, line + length, sizeof(line) - length);
++            if(bytes > 0)
++                length += bytes;
++        } while(bytes > 0 && length < sizeof(line));
++    }
++    close(fd);
++    if(bytes != 0 || length == 0 || memchr(line, '\0', length))
++        return false;
++    line[length] = '\0';
++    if(line[length - 1] == '\n') {
++        line[--length] = '\0';
++        if(length > 0 && line[length - 1] == '\r')
++            line[--length] = '\0';
++    }
++
++    double values[] = {1.0, 1.0, 1.0, 1.0};
++    size_t count = 0;
++    const char *token = gsr_audio_gain_skip_spaces(line);
++    while(*token && count < 4) {
++        /* strtod also accepts newlines and other whitespace. The file has one line. */
++        if(*token == '\n' || *token == '\r' || *token == '\v' || *token == '\f')
++            return false;
++        char *end = NULL;
++        errno = 0;
++        const double value = strtod(token, &end);
++        if(end == token || (*end && *end != ' ' && *end != '\t') || errno == ERANGE
++                || !isfinite(value) || value < 0.0 || value > (count == 1 ? 10.0 : 1.0))
++            return false;
++        values[count++] = value;
++        token = gsr_audio_gain_skip_spaces(end);
++    }
++    if(*token || (count != 2 && count != 4))
++        return false;
++
++    *gains = (gsr_audio_gains){values[0], values[1], values[2], values[3]};
++    return true;
++}
++
++static inline void gsr_audio_gain_refresh(gsr_audio_gain_cache *cache, const char *path, double now) {
++    if(now >= cache->next_refresh) {
++        cache->next_refresh = now + 0.060;
++        gsr_audio_gain_read(path, &cache->gains);
++    }
++}
++
++static inline double gsr_audio_role_gain(const char *track_name, bool four_tracks, bool microphone,
++        bool dynamic, bool game, const gsr_audio_gains *gains) {
++    if(microphone) return gains->microphone;
++    if(dynamic) return game ? gains->game : gains->system;
++    if(four_tracks && strcmp(track_name, "Game") == 0) return gains->game;
++    if(four_tracks && strcmp(track_name, "Music") == 0) return gains->music;
++    return gains->system;
++}
++
++/* Gain is applied to owned PCM before mixing, never to a system device or playback stream. */
++static inline void gsr_audio_gain_apply(AVFrame *frame, double gain) {
++    if(gain == 1.0) return;
++#if LIBAVUTIL_VERSION_MAJOR < 58
++    const int channels = frame->channels;
++#else
++    const int channels = frame->ch_layout.nb_channels;
++#endif
++    const bool planar = av_sample_fmt_is_planar(frame->format);
++    const int planes = planar ? channels : 1;
++    const int count = frame->nb_samples * (planar ? 1 : channels);
++    for(int plane = 0; plane < planes; ++plane) {
++        void *data = frame->extended_data[plane];
++        switch(av_get_packed_sample_fmt(frame->format)) {
++            case AV_SAMPLE_FMT_FLT:
++                for(int i = 0; i < count; ++i) ((float*)data)[i] *= gain;
++                break;
++            case AV_SAMPLE_FMT_S16:
++                for(int i = 0; i < count; ++i)
++                    ((int16_t*)data)[i] = (int16_t)fmax(-32768.0, fmin(32767.0, ((int16_t*)data)[i] * gain));
++                break;
++            case AV_SAMPLE_FMT_S32:
++                for(int i = 0; i < count; ++i)
++                    ((int32_t*)data)[i] = (int32_t)fmax(-2147483648.0, fmin(2147483647.0, ((int32_t*)data)[i] * gain));
++                break;
++            default: break;
++        }
++    }
++}
++#endif
+diff --git a/src/cli/commands.c b/src/cli/commands.c
+index 2ad887c..949b18d 100644
+--- a/src/cli/commands.c
++++ b/src/cli/commands.c
+@@ -43,6 +43,7 @@ static void list_system_info(bool wayland) {
+     /* Shadowless engine contract, see docs/ENGINE_CONTRACT.md. Absent on stock gpu-screen-recorder. */
+     printf("shadowless_engine_contract|1\n");
+     printf("shadowless_recording_position|1\n");
++    printf("shadowless_live_gain|1\n");
+ #ifdef GSR_APP_AUDIO
+     printf("shadowless_dynamic_audio|%s\n", supports_app_audio ? "1" : "0");
+     printf("shadowless_dynamic_audio_max_apps|%d\n", GSR_MAX_DYNAMIC_AUDIO_APPS);
+diff --git a/src/recorder/audio_capture.c b/src/recorder/audio_capture.c
+index 85eb1e0..e37d5c8 100644
+--- a/src/recorder/audio_capture.c
++++ b/src/recorder/audio_capture.c
+@@ -170,7 +170,7 @@ static void audio_device_send_frame(gsr_audio_capture *self, gsr_audio_track *tr
+     device->frame->pts += track->codec_context->frame_size;
+ }
+ 
+-static bool audio_device_send_resampled_frames(gsr_audio_capture *self, gsr_audio_track *track, gsr_audio_device_capture *device, gsr_audio_resampler *resampler) {
++static bool audio_device_send_resampled_frames(gsr_audio_capture *self, gsr_audio_track *track, gsr_audio_device_capture *device, gsr_audio_resampler *resampler, double gain) {
+     while(gsr_audio_resampler_has_frame(resampler)) {
+         // The frame has to be made writable again if the frame was already sent to the audio filter because the audio filter only references
+         // the frame data instead of copying it. Without this the sent frames data would be overwritten with the new audio data.
+@@ -182,6 +182,8 @@ static bool audio_device_send_resampled_frames(gsr_audio_capture *self, gsr_audi
+         if(!gsr_audio_resampler_read_frame(resampler, device->frame))
+             return false;
+ 
++        gsr_audio_gain_apply(device->frame, gain);
++
+         pthread_mutex_lock(&self->filter_mutex);
+         audio_device_send_frame(self, track, device);
+         pthread_mutex_unlock(&self->filter_mutex);
+@@ -219,6 +221,12 @@ static void* audio_device_thread(void *userdata) {
+     gsr_recording_clock *clock = self->clock;
+     const atomic_int *running = self->running;
+     const bool has_sound_device = device->sound_device.handle != NULL;
++    const char *microphone_source = getenv("SHADOWLESS_MICROPHONE_SOURCE");
++    const bool is_microphone = microphone_source && microphone_source[0]
++        && device->audio_input.type == GSR_AUDIO_INPUT_TYPE_DEVICE
++        && strcmp(device->audio_input.name, microphone_source) == 0;
++    const char *four_tracks_env = getenv("SHADOWLESS_FOUR_TRACK_AUDIO");
++    const bool four_tracks = four_tracks_env && strcmp(four_tracks_env, "1") == 0;
+ 
+     const int frame_size = track->codec_context->frame_size;
+     const int sample_rate = track->codec_context->sample_rate;
+@@ -280,7 +288,17 @@ static void* audio_device_thread(void *userdata) {
+                 break;
+         }
+ 
+-        if(!audio_device_send_resampled_frames(self, track, device, &resampler))
++        double gain = 1.0;
++        if(self->levels_path && gsr_audio_resampler_has_frame(&resampler)) {
++            pthread_mutex_lock(&self->gain_mutex);
++            gsr_audio_gain_refresh(&self->gain_cache, self->levels_path, clock_get_monotonic_seconds());
++            const gsr_audio_gains gains = self->gain_cache.gains;
++            pthread_mutex_unlock(&self->gain_mutex);
++
++            gain = gsr_audio_role_gain(track->name, four_tracks, is_microphone, track->dynamic_source,
++                track->dynamic_source && atomic_load(&track->game), &gains);
++        }
++        if(!audio_device_send_resampled_frames(self, track, device, &resampler, gain))
+             break;
+ 
+         if(!has_sound_device) {
+@@ -343,6 +361,12 @@ int gsr_audio_capture_init(gsr_audio_capture *self, gsr_encoder *encoder, gsr_re
+     }
+     self->filter_mutex_initialized = true;
+ 
++    const char *levels_path = getenv("SHADOWLESS_AUDIO_LEVELS_FILE");
++    if(levels_path && levels_path[0] && pthread_mutex_init(&self->gain_mutex, NULL) == 0) {
++        self->levels_path = levels_path;
++        self->gain_cache.gains = (gsr_audio_gains){1.0, 1.0, 1.0, 1.0};
++    }
++
+     return GSR_ERROR_OK;
+ }
+ 
+@@ -370,6 +394,10 @@ void gsr_audio_capture_deinit(gsr_audio_capture *self) {
+         pthread_mutex_destroy(&self->filter_mutex);
+         self->filter_mutex_initialized = false;
+     }
++    if(self->levels_path) {
++        pthread_mutex_destroy(&self->gain_mutex);
++        self->levels_path = NULL;
++    }
+ }
+ 
+ bool gsr_audio_capture_add_track(gsr_audio_capture *self, const gsr_audio_track *track) {
+-- 
+2.56.1
+

@@ -1,0 +1,8 @@
+component: lame
+version: 4.0-1.1
+licence: LGPL-2.0-only
+upstream: http://lame.sourceforge.net/
+source: Arch Linux package lame-4.0-1.1 (PKGBUILD/sources via the Arch package archive)
+notice-files: spdx-fallback
+libraries:
+  libmp3lame.so.0

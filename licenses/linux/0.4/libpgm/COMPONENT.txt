@@ -1,0 +1,8 @@
+component: libpgm
+version: 5.3.128-4.1
+licence: LGPL-2.1-or-later
+upstream: https://github.com/steve-o/openpgm
+source: Arch Linux package libpgm-5.3.128-4.1 (PKGBUILD/sources via the Arch package archive)
+notice-files: spdx-fallback
+libraries:
+  libpgm-5.3.so.0

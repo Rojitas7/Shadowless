@@ -1,0 +1,4 @@
+Arch package srt 1.5.7-3.1 ships no files under /usr/share/licenses/srt/.
+Declared licence: MPL-2.0
+Standard SPDX texts for the declared identifiers were copied from the Arch `licenses` package (spdx/): MPL-2.0.
+Component-specific copyright statements are NOT included; consult upstream.

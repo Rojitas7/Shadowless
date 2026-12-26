@@ -1,0 +1,4 @@
+Arch package libseccomp 2.6.2-1.1 ships no files under /usr/share/licenses/libseccomp/.
+Declared licence: LGPL-2.1-only
+Standard SPDX texts for the declared identifiers were copied from the Arch `licenses` package (spdx/): LGPL-2.1-only.
+Component-specific copyright statements are NOT included; consult upstream.

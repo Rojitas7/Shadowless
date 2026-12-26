@@ -1,0 +1,19 @@
+# page: editor:Replay_a.mp4
+# P1: clip switching in the Quick Editor must always show the selected clip (never the desktop behind the hole). Run with E2E_BG='#ff00ff' so a transparent hole is obvious.
+@H@ waitreg
+key -M alt -k z -m alt
+wait 4
+sh grim -c @SH@/P1a-first.png
+vin move 350 248 sleep 200 click 350 248
+wait 3
+sh grim -c @SH@/P1b-switched.png
+vin move 350 195 sleep 200 click 350 195
+wait 3
+sh grim -c @SH@/P1c-back.png
+vin move 350 248 sleep 200 click 350 248
+wait 1
+vin move 350 195 sleep 200 click 350 195
+wait 1
+vin move 350 248 sleep 200 click 350 248
+wait 3
+sh grim -c @SH@/P1d-rapid.png

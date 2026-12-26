@@ -1,0 +1,26 @@
+# page: editor:Replay_a.mp4
+# P4: cycle through clips of different codec/size/orientation/audio layout with PageDown/PageUp and clicks; preview must show each. Needs E2E_EXTRA_SH=tools/dev/quit-e2e/fixtures-mixed.sh
+@H@ waitreg
+key -M alt -k z -m alt
+wait 4
+vin move 350 195 sleep 200 click 350 195
+key -k Next
+wait 3
+sh grim -c @SH@/P4a-step1.png
+key -k Next
+wait 3
+sh grim -c @SH@/P4b-step2.png
+key -k Next
+wait 3
+sh grim -c @SH@/P4c-step3.png
+key -k Next
+wait 3
+sh grim -c @SH@/P4d-step4.png
+key -k Prior
+wait 3
+sh grim -c @SH@/P4e-back1.png
+key -k Prior
+key -k Prior
+key -k Prior
+wait 3
+sh grim -c @SH@/P4f-back3.png

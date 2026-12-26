@@ -1,0 +1,8 @@
+component: libxkbcommon
+version: 1.13.3-1.1
+licence: MIT
+upstream: https://xkbcommon.org/
+source: Arch Linux package libxkbcommon-1.13.3-1.1 (PKGBUILD/sources via the Arch package archive)
+notice-files: package
+libraries:
+  libxkbcommon.so.0

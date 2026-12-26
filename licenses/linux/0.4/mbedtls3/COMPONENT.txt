@@ -1,0 +1,8 @@
+component: mbedtls3
+version: 3.6.8-1.1
+licence: Apache-2.0
+upstream: https://tls.mbed.org
+source: Arch Linux package mbedtls3-3.6.8-1.1 (PKGBUILD/sources via the Arch package archive)
+notice-files: spdx-fallback
+libraries:
+  libmbedcrypto.so.16

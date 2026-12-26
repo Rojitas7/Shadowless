@@ -1,0 +1,802 @@
+From: Shadowless <engine@shadowless.invalid>
+Subject: [PATCH] Restore capture-only image and GIF overlays
+
+Port the 0.3 Linux overlay worker and aspect-fit renderer to the
+recorder's FFmpeg and OpenGL dispatch. Atomically replaced per-session
+scene files carry live edits. Reuse the RGB plugin framebuffer before
+video conversion, with the direct encoder path when the scene is empty.
+
+---
+diff --git a/extra/ffmpeg/build.sh b/extra/ffmpeg/build.sh
+index 5b8438f..98a93fe 100755
+--- a/extra/ffmpeg/build.sh
++++ b/extra/ffmpeg/build.sh
+@@ -307,6 +307,7 @@ case $library in
+                 ;;
+         esac
+ 
++        set -- "$@" --enable-decoder=png,mjpeg,bmp,webp,gif --enable-demuxer=png_pipe,jpeg_pipe,bmp_pipe,webp_pipe,gif
+         if [ "$decoding" = true ]; then
+             set -- "$@" \
+                 --enable-decoder=h264,hevc,av1,vp8,vp9,libdav1d,h264_cuvid,hevc_cuvid,av1_cuvid,vp8_cuvid,vp9_cuvid,aac,opus,flac,mp3float \
+@@ -319,8 +320,6 @@ case $library in
+                 --enable-libvpx \
+                 --enable-cuvid \
+                 --enable-nvdec
+-        else
+-            set -- "$@" --disable-swscale
+         fi
+ 
+         build() {
+diff --git a/extra/ffmpeg/meson.build b/extra/ffmpeg/meson.build
+index 004738c..bc2dd7c 100644
+--- a/extra/ffmpeg/meson.build
++++ b/extra/ffmpeg/meson.build
+@@ -3,7 +3,7 @@
+ 
+ ffmpeg_decoding = get_option('ffmpeg_decoding')
+ ffmpeg_linking = ffmpeg_shared ? 'shared' : 'static'
+-ffmpeg_libs = ['libavformat', 'libavfilter', 'libavcodec', 'libswresample', 'libavutil']
++ffmpeg_libs = ['libavformat', 'libavfilter', 'libavcodec', 'libswresample', 'libswscale', 'libavutil']
+ ffmpeg_install_dir = get_option('prefix') / get_option('libdir') / 'gpu-screen-recorder' / 'ffmpeg'
+ ffmpeg_output_dir = meson.current_build_dir() / 'install'
+ deps_prefix = meson.current_build_dir() / 'deps'
+diff --git a/include/plugins.h b/include/plugins.h
+index db10336..bb810a8 100644
+--- a/include/plugins.h
++++ b/include/plugins.h
+@@ -28,7 +28,7 @@ typedef struct {
+     gsr_color_conversion color_conversion;
+ } gsr_plugins;
+ 
+-bool gsr_plugins_init(gsr_plugins *self, gsr_plugin_init_params init_params, gsr_egl *egl);
++bool gsr_plugins_init(gsr_plugins *self, gsr_plugin_init_params init_params, gsr_egl *egl, bool external_images);
+ /* Plugins are unloaded in reverse order */
+ void gsr_plugins_deinit(gsr_plugins *self);
+ 
+diff --git a/include/shadowless_overlay.h b/include/shadowless_overlay.h
+new file mode 100644
+index 0000000..4390ea7
+--- /dev/null
++++ b/include/shadowless_overlay.h
+@@ -0,0 +1,17 @@
++#ifndef SHADOWLESS_OVERLAY_H
++#define SHADOWLESS_OVERLAY_H
++
++#include <stdbool.h>
++#include "plugins.h"
++
++typedef struct shadowless_overlay shadowless_overlay;
++
++shadowless_overlay *shadowless_overlay_create(gsr_egl *egl, const char *file);
++void shadowless_overlay_destroy(shadowless_overlay **overlay);
++bool shadowless_overlay_active(const shadowless_overlay *overlay);
++bool shadowless_overlay_is_damaged(const shadowless_overlay *overlay);
++void shadowless_overlay_clear_damage(shadowless_overlay *overlay);
++void shadowless_overlay_clear_textures(shadowless_overlay *overlay);
++void shadowless_overlay_draw(shadowless_overlay *overlay, const gsr_plugins *plugins);
++
++#endif
+diff --git a/meson.build b/meson.build
+index 064cc60..4a2209b 100644
+--- a/meson.build
++++ b/meson.build
+@@ -63,6 +63,7 @@ src = [
+     'src/kde_night_light.c',
+     'src/defs.c',
+     'src/plugins.c',
++    'src/shadowless_overlay.c',
+     'src/wayland_host_bridge.c',
+     'src/dbus.c',
+     'src/sound.c',
+@@ -106,6 +107,7 @@ dep = [
+     dependency('xdamage'),
+     dependency('libpulse'),
+     dependency('libswresample'),
++    dependency('libswscale'),
+     dependency('libavfilter'),
+     dependency('libva'),
+     dependency('libva-drm'),
+diff --git a/src/cli/commands.c b/src/cli/commands.c
+index 44bdea1..16914e9 100644
+--- a/src/cli/commands.c
++++ b/src/cli/commands.c
+@@ -54,6 +54,7 @@ static void list_system_info(bool wayland) {
+     printf("shadowless_audio_ready|1\n");
+     printf("shadowless_audio_terminal_inventory|1\n");
+     printf("shadowless_audio_commit_cleanup|1\n");
++    printf("shadowless_capture_overlays|1\n");
+ #endif
+ }
+ 
+diff --git a/src/plugins.c b/src/plugins.c
+index 5b9fd8c..8ead2f1 100644
+--- a/src/plugins.c
++++ b/src/plugins.c
+@@ -16,7 +16,7 @@ static int color_depth_to_gl_internal_format(gsr_plugin_color_depth color_depth)
+     return GL_RGBA8;
+ }
+ 
+-bool gsr_plugins_init(gsr_plugins *self, gsr_plugin_init_params init_params, gsr_egl *egl) {
++bool gsr_plugins_init(gsr_plugins *self, gsr_plugin_init_params init_params, gsr_egl *egl, bool external_images) {
+     memset(self, 0, sizeof(*self));
+     self->init_params = init_params;
+     self->egl = egl;
+@@ -35,7 +35,7 @@ bool gsr_plugins_init(gsr_plugins *self, gsr_plugin_init_params init_params, gsr
+         .destination_textures_size[0] = (vec2i){ init_params.width, init_params.height },
+         .num_destination_textures = 1,
+         .color_range = GSR_COLOR_RANGE_FULL,
+-        .load_external_image_shader = false,
++        .load_external_image_shader = external_images,
+         //.force_graphics_shader = false,
+     };
+     color_conversion_params.destination_textures[0] = self->texture;
+diff --git a/src/recorder/recorder.c b/src/recorder/recorder.c
+index 7384327..96a7ba4 100644
+--- a/src/recorder/recorder.c
++++ b/src/recorder/recorder.c
+@@ -15,6 +15,7 @@
+ #include "../../include/damage.h"
+ #include "../../include/cursor.h"
+ #include "../../include/plugins.h"
++#include "../../include/shadowless_overlay.h"
+ #include "../../include/utils.h"
+ #include "../../include/ffmpeg_utils.h"
+ #include "../../include/log.h"
+@@ -138,6 +139,7 @@ struct gsr_recorder {
+     bool color_conversion_initialized;
+     gsr_color_conversion *output_color_conversion;
+     gsr_plugins plugins;
++    shadowless_overlay *capture_overlay;
+     gsr_recording_clock *recording_clock;
+     gsr_audio_capture audio_capture;
+     bool audio_capture_initialized;
+@@ -361,6 +363,12 @@ static int recorder_setup_video_encoder(gsr_recorder *self) {
+     gsr_color_conversion_clear(&self->color_conversion);
+ 
+     self->output_color_conversion = self->plugins.num_plugins > 0 ? &self->plugins.color_conversion : &self->color_conversion;
++    const char *overlay_file = getenv("SHADOWLESS_CAPTURE_OVERLAYS_FILE");
++    if(overlay_file && *overlay_file && video_codec_to_bit_depth(self->settings.video_codec) == GSR_COLOR_DEPTH_8_BITS) {
++        self->capture_overlay = shadowless_overlay_create(self->egl, overlay_file);
++        if(!self->capture_overlay)
++            gsr_log(GSR_LOG_LEVEL_WARNING, "Capture overlays unavailable; recording will continue");
++    }
+ 
+     if(self->settings.video_encoder == GSR_VIDEO_ENCODER_HW_CPU) {
+         if(!open_video_software(self->video_codec_context, &self->settings)) {
+@@ -1519,6 +1527,7 @@ static bool recorder_tick_video_sources(gsr_recorder *self) {
+     }
+ 
+     damaged |= gsr_plugins_is_damaged(&self->plugins);
++    damaged |= shadowless_overlay_is_damaged(self->capture_overlay);
+ 
+     // TODO: Readd wayland sync warning when removing this
+     if(self->settings.framerate_mode != GSR_FRAMERATE_MODE_CONTENT)
+@@ -1612,6 +1621,32 @@ static void recorder_set_clock_paused(gsr_recorder *self, bool paused) {
+ #endif
+ }
+ 
++/* Reuse the existing RGB plugin framebuffer only while a layer needs it. */
++static void select_overlay_framebuffer(gsr_recorder *self) {
++    const bool active = shadowless_overlay_active(self->capture_overlay);
++    if(active && !self->plugins.texture) {
++        const gsr_plugin_init_params params = {
++            .width = self->video_size.x, .height = self->video_size.y, .fps = self->settings.fps,
++            .color_depth = GSR_PLUGIN_COLOR_DEPTH_8_BITS,
++            .graphics_api = self->egl->context_type == GSR_GL_CONTEXT_TYPE_GLX
++                ? GSR_PLUGIN_GRAPHICS_API_GLX : GSR_PLUGIN_GRAPHICS_API_EGL_ES,
++        };
++        if(!gsr_plugins_init(&self->plugins, params, self->egl, gsr_video_sources_uses_external_image(self->video_sources))) {
++            gsr_log(GSR_LOG_LEVEL_WARNING, "Could not allocate capture overlay framebuffer; recording will continue");
++            shadowless_overlay_destroy(&self->capture_overlay);
++        }
++    }
++    if(!active && !self->plugins.num_plugins && self->plugins.texture) {
++        shadowless_overlay_clear_textures(self->capture_overlay);
++        gsr_plugins_deinit(&self->plugins);
++    }
++    gsr_color_conversion *target = self->plugins.texture ? &self->plugins.color_conversion : &self->color_conversion;
++    if(self->output_color_conversion != target) {
++        self->output_color_conversion = target;
++        target->schedule_clear = true;
++    }
++}
++
+ static void recorder_capture_and_encode_frame(gsr_recorder *self, bool damaged) {
+     const double this_video_frame_time = gsr_recording_clock_get_time(self->recording_clock);
+     const int64_t expected_frames = floor((this_video_frame_time - self->record_start_time) / self->target_fps);
+@@ -1622,6 +1657,8 @@ static void recorder_capture_and_encode_frame(gsr_recorder *self, bool damaged)
+ 
+         gsr_damage_clear(&self->damage);
+         gsr_plugins_clear_damage(&self->plugins);
++        shadowless_overlay_clear_damage(self->capture_overlay);
++        select_overlay_framebuffer(self);
+         gsr_capture_deps_cleanup_kms_fds(self->capture_deps);
+ 
+         gsr_capture_deps_update_kms(self->capture_deps);
+@@ -1659,8 +1696,9 @@ static void recorder_capture_and_encode_frame(gsr_recorder *self, bool damaged)
+ 
+         gsr_capture_deps_cleanup_kms_fds(self->capture_deps);
+ 
+-        if(self->plugins.num_plugins > 0) {
++        if(self->plugins.texture) {
+             gsr_plugins_draw(&self->plugins);
++            shadowless_overlay_draw(self->capture_overlay, &self->plugins);
+             gsr_color_conversion_draw(&self->color_conversion, self->plugins.texture,
+             (vec2i){0, 0}, self->video_size,
+             (vec2i){0, 0}, self->video_size,
+@@ -2268,6 +2306,7 @@ static void gsr_recorder_stop_recording(gsr_recorder *self) {
+         recorder_report_replay_result(self, final_replay_save_result, final_replay_save_output_filepath, "incomplete-replay");
+     }
+ 
++    shadowless_overlay_destroy(&self->capture_overlay);
+     gsr_plugins_deinit(&self->plugins);
+ 
+     gsr_recorder_flush_video(self);
+@@ -2314,6 +2353,7 @@ void gsr_recorder_destroy(gsr_recorder *self, bool exiting) {
+         gsr_pipewire_audio_set_app_choices(self->pipewire_audio, NULL, NULL);
+     free(self->app_choices);
+ #endif
++    shadowless_overlay_destroy(&self->capture_overlay);
+     gsr_plugins_deinit(&self->plugins);
+ 
+     if(self->use_damage_tracking)
+diff --git a/src/recorder/screenshot.c b/src/recorder/screenshot.c
+index 09c0279..8cb5857 100644
+--- a/src/recorder/screenshot.c
++++ b/src/recorder/screenshot.c
+@@ -50,7 +50,7 @@ int gsr_load_plugins(gsr_plugins *plugins, const char **plugin_filepaths, int nu
+     plugin_init_params.color_depth = color_depth == GSR_COLOR_DEPTH_8_BITS ? GSR_PLUGIN_COLOR_DEPTH_8_BITS : GSR_PLUGIN_COLOR_DEPTH_10_BITS;
+     plugin_init_params.graphics_api = egl->context_type == GSR_GL_CONTEXT_TYPE_GLX ? GSR_PLUGIN_GRAPHICS_API_GLX : GSR_PLUGIN_GRAPHICS_API_EGL_ES;
+ 
+-    if(!gsr_plugins_init(plugins, plugin_init_params, egl))
++    if(!gsr_plugins_init(plugins, plugin_init_params, egl, false))
+         return GSR_ERROR_GENERIC;
+ 
+     for(int i = 0; i < num_plugin_filepaths; ++i) {
+diff --git a/src/shadowless_overlay.c b/src/shadowless_overlay.c
+new file mode 100644
+index 0000000..4b2c9eb
+--- /dev/null
++++ b/src/shadowless_overlay.c
+@@ -0,0 +1,540 @@
++/* Port of the Shadowless 0.3 Linux GSR plugin's worker, aspect fit and
++ * framebuffer draw. Uses the recorder's FFmpeg and OpenGL dispatch. */
++#include "../include/shadowless_overlay.h"
++#include "../include/egl.h"
++#include "../include/log.h"
++#include "../include/shader.h"
++
++#include <fcntl.h>
++#include <math.h>
++#include <pthread.h>
++#include <stdatomic.h>
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++#include <sys/stat.h>
++#include <unistd.h>
++
++#include <libavcodec/avcodec.h>
++#include <libavformat/avformat.h>
++#include <libavutil/time.h>
++#include <libswscale/swscale.h>
++
++#define MAX_LAYERS 16
++#define MAX_PATH_BYTES 4096
++#define MAX_DIMENSION 8192
++
++typedef struct {
++    AVFormatContext *format;
++    AVCodecContext *codec;
++    AVFrame *frame;
++    AVPacket *packet;
++    struct SwsContext *scaler;
++    int stream;
++    bool draining;
++    bool animated;
++    int64_t next_frame_us;
++    uint8_t *pixels[2];
++    int widths[2], heights[2];
++    unsigned int front;
++    uint64_t frame_id;
++} overlay_media;
++
++typedef struct {
++    char *path;
++    unsigned int x, y, width, height, opacity;
++    overlay_media *media;
++} overlay_layer;
++
++typedef struct {
++    unsigned int name;
++    uint64_t frame_id;
++} overlay_texture;
++
++struct shadowless_overlay {
++    char *file;
++    pthread_t worker;
++    pthread_mutex_t frames_lock;
++    atomic_bool stopping, active, damaged;
++    overlay_layer layers[MAX_LAYERS];
++    int count;
++    uint64_t frame_id;
++
++    gsr_egl *egl;
++    gsr_shader shader;
++    unsigned int vertex_array, vertex_buffer;
++    int opacity;
++    overlay_texture textures[MAX_LAYERS];
++};
++
++static void media_close_decoder(overlay_media *media) {
++    sws_freeContext(media->scaler);
++    media->scaler = NULL;
++    av_packet_free(&media->packet);
++    av_frame_free(&media->frame);
++    avcodec_free_context(&media->codec);
++    avformat_close_input(&media->format);
++}
++
++static void media_free(overlay_media *media) {
++    if(!media)
++        return;
++    media_close_decoder(media);
++    av_free(media->pixels[0]);
++    av_free(media->pixels[1]);
++    free(media);
++}
++
++static const char *media_demuxer(const char *path, bool *animated) {
++    const char *suffix = strrchr(path, '.');
++    if(!suffix)
++        return NULL;
++    *animated = false;
++    if(!strcasecmp(suffix, ".png")) return "png_pipe";
++    if(!strcasecmp(suffix, ".jpg") || !strcasecmp(suffix, ".jpeg")) return "jpeg_pipe";
++    if(!strcasecmp(suffix, ".bmp")) return "bmp_pipe";
++    if(!strcasecmp(suffix, ".webp")) return "webp_pipe";
++    *animated = true;
++    if(!strcasecmp(suffix, ".gif")) return "gif";
++    if(!strcasecmp(suffix, ".mp4") || !strcasecmp(suffix, ".mov")) return "mov";
++    if(!strcasecmp(suffix, ".mkv") || !strcasecmp(suffix, ".webm")) return "matroska";
++    return NULL;
++}
++
++static bool media_receive(overlay_media *media) {
++    bool looped = false;
++    for(int attempts = 0; attempts < 512; ++attempts) {
++        const int received = avcodec_receive_frame(media->codec, media->frame);
++        if(received == 0)
++            return true;
++        if(received == AVERROR_EOF) {
++            if(looped || !media->animated || av_seek_frame(media->format, media->stream, 0, AVSEEK_FLAG_BACKWARD) < 0)
++                return false;
++            avcodec_flush_buffers(media->codec);
++            media->draining = false;
++            looped = true;
++            continue;
++        }
++        if(received != AVERROR(EAGAIN) || media->draining)
++            return false;
++        if(av_read_frame(media->format, media->packet) < 0) {
++            media->draining = true;
++            if(avcodec_send_packet(media->codec, NULL) < 0)
++                return false;
++        } else {
++            const int sent = media->packet->stream_index == media->stream
++                ? avcodec_send_packet(media->codec, media->packet) : 0;
++            av_packet_unref(media->packet);
++            if(sent < 0)
++                return false;
++        }
++    }
++    return false;
++}
++
++static bool media_read(overlay_media *media, unsigned int index, int64_t *duration_us) {
++    if(!media_receive(media))
++        return false;
++    const AVFrame *frame = media->frame;
++    if(frame->width <= 0 || frame->height <= 0 || frame->width > MAX_DIMENSION || frame->height > MAX_DIMENSION)
++        return false;
++    const double scale = fmin(1.0, fmin(1920.0 / frame->width, 1080.0 / frame->height));
++    const int width = (int)fmax(1, round(frame->width * scale));
++    const int height = (int)fmax(1, round(frame->height * scale));
++    const int stride = width * 4;
++    if(width != media->widths[index] || height != media->heights[index]) {
++        av_freep(&media->pixels[index]);
++        media->pixels[index] = av_malloc((size_t)stride * height + AV_INPUT_BUFFER_PADDING_SIZE);
++        if(!media->pixels[index])
++            return false;
++        media->widths[index] = width;
++        media->heights[index] = height;
++    }
++    media->scaler = sws_getCachedContext(media->scaler, frame->width, frame->height, frame->format,
++        width, height, AV_PIX_FMT_RGBA, SWS_BILINEAR, NULL, NULL, NULL);
++    if(!media->scaler)
++        return false;
++    uint8_t *planes[] = {media->pixels[index], NULL, NULL, NULL};
++    const int strides[] = {stride, 0, 0, 0};
++    if(sws_scale(media->scaler, (const uint8_t *const *)frame->data, frame->linesize, 0, frame->height, planes, strides) != height)
++        return false;
++
++    /* Scale and blend premultiplied textures so hidden RGB cannot bleed across transparent edges. */
++    for(uint8_t *pixel = planes[0], *end = pixel + (size_t)stride * height; pixel < end; pixel += 4) {
++        if(pixel[3] == 255)
++            continue;
++        for(int channel = 0; channel < 3; ++channel)
++            pixel[channel] = (pixel[channel] * pixel[3] + 127) / 255;
++    }
++
++    const AVStream *stream = media->format->streams[media->stream];
++    int64_t duration = av_rescale_q(frame->duration, stream->time_base, AV_TIME_BASE_Q);
++    if(duration <= 0) {
++        const AVRational rate = stream->avg_frame_rate;
++        duration = rate.num > 0 && rate.den > 0 ? av_rescale_q(1, av_inv_q(rate), AV_TIME_BASE_Q) : 33333;
++    }
++    *duration_us = FFMIN(60000000, FFMAX(10000, duration));
++    return true;
++}
++
++static overlay_media *media_open(const char *path) {
++    bool animated;
++    const char *demuxer = media_demuxer(path, &animated);
++    const AVInputFormat *input = demuxer ? av_find_input_format(demuxer) : NULL;
++    if(!input)
++        return NULL;
++
++    /* Pin a regular local file so a path replacement cannot redirect FFmpeg to a pipe. */
++    const int fd = open(path, O_RDONLY | O_NONBLOCK | O_CLOEXEC);
++    if(fd < 0)
++        return NULL;
++    struct stat info;
++    if(fstat(fd, &info) < 0 || !S_ISREG(info.st_mode)) {
++        close(fd);
++        return NULL;
++    }
++    overlay_media *media = calloc(1, sizeof(*media));
++    if(!media) {
++        close(fd);
++        return NULL;
++    }
++
++    char pinned_path[64];
++    snprintf(pinned_path, sizeof(pinned_path), "/proc/self/fd/%d", fd);
++    AVDictionary *options = NULL;
++    av_dict_set(&options, "protocol_whitelist", "file", 0);
++    av_dict_set(&options, "probesize", "5000000", 0);
++    av_dict_set(&options, "analyzeduration", "1000000", 0);
++    av_dict_set(&options, "ignore_loop", "1", 0);
++    const int opened = avformat_open_input(&media->format, pinned_path, input, &options);
++    av_dict_free(&options);
++    close(fd);
++    if(opened < 0 || avformat_find_stream_info(media->format, NULL) < 0)
++        goto fail;
++    const AVCodec *decoder = NULL;
++    media->stream = av_find_best_stream(media->format, AVMEDIA_TYPE_VIDEO, -1, -1, &decoder, 0);
++    if(media->stream < 0 || !decoder)
++        goto fail;
++    const AVCodecParameters *params = media->format->streams[media->stream]->codecpar;
++    if(params->width > MAX_DIMENSION || params->height > MAX_DIMENSION)
++        goto fail;
++    media->codec = avcodec_alloc_context3(decoder);
++    media->frame = av_frame_alloc();
++    media->packet = av_packet_alloc();
++    if(!media->codec || !media->frame || !media->packet || avcodec_parameters_to_context(media->codec, params) < 0)
++        goto fail;
++    media->codec->thread_count = 1;
++    media->codec->max_pixels = MAX_DIMENSION * MAX_DIMENSION;
++    media->animated = animated;
++    int64_t duration;
++    if(avcodec_open2(media->codec, decoder, NULL) < 0 || !media_read(media, 0, &duration))
++        goto fail;
++    media->next_frame_us = av_gettime_relative() + duration;
++    if(!animated)
++        media_close_decoder(media);
++    return media;
++fail:
++    media_free(media);
++    return NULL;
++}
++
++static void layers_free(overlay_layer *layers, int count) {
++    for(int i = 0; i < count; ++i) {
++        free(layers[i].path);
++        media_free(layers[i].media);
++    }
++}
++
++/* Only the worker mutates this scene. The graphics thread reads published frames. */
++static void load_scene(shadowless_overlay *overlay, FILE *file) {
++    char line[MAX_PATH_BYTES + 128];
++    if(!fgets(line, sizeof(line), file) || strcmp(line, "SL1\n") != 0)
++        return;
++    overlay_layer layers[MAX_LAYERS] = {0};
++    bool reused[MAX_LAYERS] = {0};
++    int count = 0;
++    while(count < MAX_LAYERS && !atomic_load(&overlay->stopping) && fgets(line, sizeof(line), file)) {
++        overlay_layer layer = {0};
++        int consumed = 0;
++        if(sscanf(line, "%u\t%u\t%u\t%u\t%u%n", &layer.x, &layer.y, &layer.width, &layer.height,
++                &layer.opacity, &consumed) != 5 || line[consumed] != '\t')
++            continue;
++        char *path = line + consumed + 1;
++        const size_t length = strcspn(path, "\n");
++        if(path[0] != '/' || path[length] != '\n' || length > MAX_PATH_BYTES
++            || layer.width == 0 || layer.width > 10000 || layer.x > 10000 - layer.width
++            || layer.height == 0 || layer.height > 10000 || layer.y > 10000 - layer.height
++            || layer.opacity == 0 || layer.opacity > 100)
++            continue;
++        path[length] = '\0';
++        if(strchr(path, '\t') || strchr(path, '\r'))
++            continue;
++        layer.path = strdup(path);
++        if(!layer.path)
++            continue;
++        /* Reuse unchanged media even when a layer has moved or changed opacity. */
++        for(int i = 0; i < overlay->count; ++i) {
++            overlay_layer *previous = &overlay->layers[i];
++            if(!reused[i] && strcmp(path, previous->path) == 0) {
++                layer.media = previous->media;
++                reused[i] = true;
++                break;
++            }
++        }
++        if(!layer.media) {
++            layer.media = media_open(path);
++            if(layer.media)
++                layer.media->frame_id = ++overlay->frame_id;
++        }
++        if(layer.media) {
++            layers[count++] = layer;
++        } else {
++            free(layer.path);
++            gsr_log(GSR_LOG_LEVEL_WARNING, "Capture overlay skipped: could not read media");
++        }
++    }
++
++    pthread_mutex_lock(&overlay->frames_lock);
++    overlay_layer previous[MAX_LAYERS];
++    const int previous_count = overlay->count;
++    memcpy(previous, overlay->layers, sizeof(previous));
++    memcpy(overlay->layers, layers, sizeof(layers));
++    overlay->count = count;
++    atomic_store(&overlay->active, count > 0);
++    atomic_store(&overlay->damaged, count > 0 || previous_count > 0);
++    pthread_mutex_unlock(&overlay->frames_lock);
++    for(int i = 0; i < previous_count; ++i) {
++        if(reused[i])
++            previous[i].media = NULL;
++    }
++    layers_free(previous, previous_count);
++}
++
++static void *update_frames(void *data) {
++    shadowless_overlay *overlay = data;
++    ino_t inode = 0;
++    int64_t check_scene = 0;
++    while(!atomic_load(&overlay->stopping)) {
++        const int64_t now = av_gettime_relative();
++        if(now >= check_scene) {
++            const int fd = open(overlay->file, O_RDONLY | O_NONBLOCK | O_CLOEXEC | O_NOFOLLOW);
++            if(fd >= 0) {
++                struct stat info;
++                if(fstat(fd, &info) == 0 && S_ISREG(info.st_mode) && info.st_size <= 80 * 1024 && info.st_ino != inode) {
++                    FILE *file = fdopen(fd, "r");
++                    if(file) {
++                        inode = info.st_ino;
++                        load_scene(overlay, file);
++                        fclose(file);
++                    } else close(fd);
++                } else close(fd);
++            }
++            check_scene = now + 100000;
++        }
++        bool animated = false;
++        for(int i = 0; i < overlay->count; ++i) {
++            overlay_media *media = overlay->layers[i].media;
++            if(!media->animated)
++                continue;
++            animated = true;
++            if(now < media->next_frame_us)
++                continue;
++            const unsigned int back = 1 - media->front;
++            int64_t duration;
++            if(media_read(media, back, &duration)) {
++                pthread_mutex_lock(&overlay->frames_lock);
++                media->front = back;
++                media->frame_id = ++overlay->frame_id;
++                atomic_store(&overlay->damaged, true);
++                pthread_mutex_unlock(&overlay->frames_lock);
++                media->next_frame_us = FFMAX(now, media->next_frame_us + duration);
++            } else {
++                media->animated = false;
++                media_close_decoder(media);
++            }
++        }
++        av_usleep(animated ? 5000 : 50000);
++    }
++    return NULL;
++}
++
++static bool init_graphics(shadowless_overlay *overlay) {
++    gsr_egl *egl = overlay->egl;
++    const bool glx = egl->context_type == GSR_GL_CONTEXT_TYPE_GLX;
++    const char *version = glx ? "#version 330\n" : "#version 300 es\nprecision highp float;\n";
++    char vertex[512], fragment[512];
++    snprintf(vertex, sizeof(vertex), "%s%s", version,
++        "layout(location=0) in vec2 pos; layout(location=1) in vec2 uv; out vec2 texcoord;"
++        "void main(){texcoord=uv;gl_Position=vec4(pos,0.,1.);}");
++    snprintf(fragment, sizeof(fragment), "%s%s", version,
++        "in vec2 texcoord; uniform sampler2D image; uniform float opacity; out vec4 color;"
++        "void main(){color=texture(image,texcoord)*opacity;}");
++    if(gsr_shader_init(&overlay->shader, egl, vertex, fragment) != 0)
++        return false;
++
++    overlay->opacity = egl->glGetUniformLocation(overlay->shader.program_id, "opacity");
++    egl->glGenVertexArrays(1, &overlay->vertex_array);
++    egl->glGenBuffers(1, &overlay->vertex_buffer);
++    egl->glBindVertexArray(overlay->vertex_array);
++    egl->glBindBuffer(GL_ARRAY_BUFFER, overlay->vertex_buffer);
++    egl->glBufferData(GL_ARRAY_BUFFER, sizeof(float) * 24, NULL, GL_DYNAMIC_DRAW);
++    egl->glEnableVertexAttribArray(0);
++    egl->glEnableVertexAttribArray(1);
++    egl->glVertexAttribPointer(0, 2, GL_FLOAT, 0, 4 * sizeof(float), 0);
++    egl->glVertexAttribPointer(1, 2, GL_FLOAT, 0, 4 * sizeof(float), (void *)(2 * sizeof(float)));
++    egl->glBindVertexArray(0);
++    egl->glBindBuffer(GL_ARRAY_BUFFER, 0);
++    return overlay->vertex_array && overlay->vertex_buffer;
++}
++
++static void release_graphics(shadowless_overlay *overlay) {
++    gsr_egl *egl = overlay->egl;
++    shadowless_overlay_clear_textures(overlay);
++    egl->glDeleteBuffers(1, &overlay->vertex_buffer);
++    egl->glDeleteVertexArrays(1, &overlay->vertex_array);
++    gsr_shader_deinit(&overlay->shader);
++}
++
++shadowless_overlay *shadowless_overlay_create(gsr_egl *egl, const char *file) {
++    shadowless_overlay *overlay = calloc(1, sizeof(*overlay));
++    if(!overlay)
++        return NULL;
++    overlay->egl = egl;
++    atomic_init(&overlay->stopping, false);
++    atomic_init(&overlay->active, false);
++    atomic_init(&overlay->damaged, false);
++    overlay->file = strdup(file);
++    if(overlay->file && pthread_mutex_init(&overlay->frames_lock, NULL) == 0) {
++        if(init_graphics(overlay) && pthread_create(&overlay->worker, NULL, update_frames, overlay) == 0)
++            return overlay;
++        release_graphics(overlay);
++        pthread_mutex_destroy(&overlay->frames_lock);
++    }
++    free(overlay->file);
++    free(overlay);
++    return NULL;
++}
++
++void shadowless_overlay_destroy(shadowless_overlay **pointer) {
++    shadowless_overlay *overlay = *pointer;
++    if(!overlay)
++        return;
++    atomic_store(&overlay->stopping, true);
++    pthread_join(overlay->worker, NULL);
++    release_graphics(overlay);
++    layers_free(overlay->layers, overlay->count);
++    pthread_mutex_destroy(&overlay->frames_lock);
++    free(overlay->file);
++    free(overlay);
++    *pointer = NULL;
++}
++
++bool shadowless_overlay_active(const shadowless_overlay *overlay) {
++    return overlay && atomic_load(&overlay->active);
++}
++
++bool shadowless_overlay_is_damaged(const shadowless_overlay *overlay) {
++    return overlay && atomic_load(&overlay->damaged);
++}
++
++void shadowless_overlay_clear_damage(shadowless_overlay *overlay) {
++    if(overlay)
++        atomic_store(&overlay->damaged, false);
++}
++
++void shadowless_overlay_clear_textures(shadowless_overlay *overlay) {
++    if(!overlay)
++        return;
++    for(int i = 0; i < MAX_LAYERS; ++i) {
++        if(overlay->textures[i].name)
++            overlay->egl->glDeleteTextures(1, &overlay->textures[i].name);
++        overlay->textures[i] = (overlay_texture){0};
++    }
++}
++
++static void fit_rect(const overlay_layer *layer, int canvas_width, int canvas_height,
++        int media_width, int media_height, float rect[4]) {
++    const double box_width = canvas_width * (layer->width / 10000.0);
++    const double box_height = canvas_height * (layer->height / 10000.0);
++    const double scale = fmin(box_width / media_width, box_height / media_height);
++    const double width = media_width * scale, height = media_height * scale;
++    const double left = canvas_width * (layer->x / 10000.0) + (box_width - width) / 2;
++    const double top = canvas_height * (layer->y / 10000.0) + (box_height - height) / 2;
++    /* The recorder RGB framebuffer's row zero is the encoded top row. */
++    rect[0] = 2 * left / canvas_width - 1;
++    rect[1] = 2 * top / canvas_height - 1;
++    rect[2] = 2 * (left + width) / canvas_width - 1;
++    rect[3] = 2 * (top + height) / canvas_height - 1;
++}
++
++static void draw_layer(shadowless_overlay *overlay, int index, int width, int height) {
++    gsr_egl *egl = overlay->egl;
++    const overlay_layer *layer = &overlay->layers[index];
++    const overlay_media *media = layer->media;
++    if(!media)
++        return;
++    const unsigned int front = media->front;
++    overlay_texture *texture = &overlay->textures[index];
++    if(!texture->name) {
++        egl->glGenTextures(1, &texture->name);
++        egl->glBindTexture(GL_TEXTURE_2D, texture->name);
++        egl->glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
++        egl->glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
++        egl->glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
++        egl->glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
++    } else {
++        egl->glBindTexture(GL_TEXTURE_2D, texture->name);
++    }
++    if(texture->frame_id != media->frame_id) {
++        egl->glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, media->widths[front], media->heights[front],
++            0, GL_RGBA, GL_UNSIGNED_BYTE, media->pixels[front]);
++        texture->frame_id = media->frame_id;
++    }
++    float rect[4];
++    fit_rect(layer, width, height, media->widths[front], media->heights[front], rect);
++    const float left = rect[0], top = rect[1], right = rect[2], bottom = rect[3];
++    const float vertices[] = {left,top,0,0, left,bottom,0,1, right,top,1,0,
++                              right,top,1,0, left,bottom,0,1, right,bottom,1,1};
++    egl->glBufferSubData(GL_ARRAY_BUFFER, 0, sizeof(vertices), vertices);
++    egl->glUniform1f(overlay->opacity, layer->opacity / 100.0f);
++    egl->glDrawArrays(GL_TRIANGLES, 0, 6);
++}
++
++void shadowless_overlay_draw(shadowless_overlay *overlay, const gsr_plugins *plugins) {
++    if(!overlay)
++        return;
++    pthread_mutex_lock(&overlay->frames_lock);
++    if(overlay->count == 0) {
++        pthread_mutex_unlock(&overlay->frames_lock);
++        shadowless_overlay_clear_textures(overlay);
++        return;
++    }
++    gsr_egl *egl = overlay->egl;
++    const int width = plugins->init_params.width, height = plugins->init_params.height;
++    egl->glBindFramebuffer(GL_FRAMEBUFFER, plugins->color_conversion.framebuffers[0]);
++    egl->glViewport(0, 0, width, height);
++    egl->glActiveTexture(GL_TEXTURE0);
++    int unpack_alignment = 4;
++    egl->glGetIntegerv(GL_UNPACK_ALIGNMENT, &unpack_alignment);
++    egl->glPixelStorei(GL_UNPACK_ALIGNMENT, 4);
++    egl->glEnable(GL_BLEND);
++    egl->glBlendFunc(1, GL_ONE_MINUS_SRC_ALPHA); /* GL_ONE, premultiplied RGBA */
++    gsr_shader_use(&overlay->shader);
++    egl->glBindVertexArray(overlay->vertex_array);
++    egl->glBindBuffer(GL_ARRAY_BUFFER, overlay->vertex_buffer);
++    for(int i = overlay->count - 1; i >= 0; --i)
++        draw_layer(overlay, i, width, height);
++    for(int i = overlay->count; i < MAX_LAYERS; ++i) {
++        if(overlay->textures[i].name)
++            egl->glDeleteTextures(1, &overlay->textures[i].name);
++        overlay->textures[i] = (overlay_texture){0};
++    }
++    egl->glBindTexture(GL_TEXTURE_2D, 0);
++    egl->glBindVertexArray(0);
++    egl->glBindBuffer(GL_ARRAY_BUFFER, 0);
++    gsr_shader_use_none(&overlay->shader);
++    egl->glPixelStorei(GL_UNPACK_ALIGNMENT, unpack_alignment);
++    egl->glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
++    egl->glBindFramebuffer(GL_FRAMEBUFFER, 0);
++    pthread_mutex_unlock(&overlay->frames_lock);
++}

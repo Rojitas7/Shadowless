@@ -1,0 +1,129 @@
+msgid ""
+msgstr ""
+"Content-Type: text/plain; charset=UTF-8\n"
+"Language: en\n"
+"Plural-Forms: nplurals=2; plural=(n != 1);\n"
+
+msgid "Audio mixer"
+msgstr "Audio mixer"
+
+msgid "Chat"
+msgstr "Chat"
+
+msgid "Music"
+msgstr "Music"
+
+msgid "Game"
+msgstr "Game"
+
+msgid "Microphone"
+msgstr "Microphone"
+
+msgid "Track {0}"
+msgstr "Track {0}"
+
+msgid "Expand {0}"
+msgstr "Expand {0}"
+
+msgid "Collapse {0}"
+msgstr "Collapse {0}"
+
+msgid "Solo"
+msgstr "Solo"
+
+msgid "Raise volume"
+msgstr "Raise volume"
+
+msgid "Lower volume"
+msgstr "Lower volume"
+
+msgid "The audio mix could not be applied. Playing one track."
+msgstr "The audio mix could not be applied. Playing one track."
+
+msgid "Quick Editor"
+msgstr "Quick Editor"
+
+msgid "VIDEO RANGE"
+msgstr "VIDEO RANGE"
+
+msgid "AUDIO TRACKS"
+msgstr "AUDIO TRACKS"
+
+msgid "Audio groups"
+msgstr "Audio groups"
+
+msgid "Playback volume"
+msgstr "Playback volume"
+
+msgid "Back 5 seconds"
+msgstr "Back 5 seconds"
+
+msgid "Forward 5 seconds"
+msgstr "Forward 5 seconds"
+
+msgid "Merge selected audio tracks into one"
+msgstr "Merge selected audio tracks into one"
+
+msgid "Save trimmed copy"
+msgstr "Save trimmed copy"
+
+msgid "Video only (0 audio tracks)"
+msgstr "Video only (0 audio tracks)"
+
+msgid "Groups inferred from track names"
+msgstr "Groups inferred from track names"
+
+msgid "Shared track: {}"
+msgstr "Shared track: {}"
+
+msgid "Track {}"
+msgstr "Track {}"
+
+msgid "Video is copied. Cut points use the clip’s frames."
+msgstr "Video is copied. Cut points use the clip’s frames."
+
+msgid "This copy starts at {} (keyframe)."
+msgstr "This copy starts at {} (keyframe)."
+
+msgid "Finding the keyframe for this cut…"
+msgstr "Finding the keyframe for this cut…"
+
+msgid "Could not find a keyframe for this cut."
+msgstr "Could not find a keyframe for this cut."
+
+msgid "The selected tracks could not be played."
+msgstr "The selected tracks could not be played."
+
+msgid "This clip has no audio tracks"
+msgstr "This clip has no audio tracks"
+
+msgid "Seek"
+msgstr "Seek"
+
+msgid "{} output audio track"
+msgid_plural "{} output audio tracks"
+msgstr[0] "{} output audio track"
+msgstr[1] "{} output audio tracks"
+
+msgid "Trim clip"
+msgstr "Trim clip"
+
+msgid "Audio tracks"
+msgstr "Audio tracks"
+
+msgid "Expand groups"
+msgstr "Expand groups"
+
+msgid "Collapse groups"
+msgstr "Collapse groups"
+
+msgid "{} – {} · {} selected"
+msgstr "{} – {} · {} selected"
+
+msgid "{} track"
+msgid_plural "{} tracks"
+msgstr[0] "{} track"
+msgstr[1] "{} tracks"
+
+msgid "Record with replay"
+msgstr "Record with replay"

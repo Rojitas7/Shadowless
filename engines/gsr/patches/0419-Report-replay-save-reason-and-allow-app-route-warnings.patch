@@ -1,0 +1,536 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Shadowless <engine@shadowless.invalid>
+Date: Sun, 13 Dec 2026 22:28:16 -0500
+Subject: [PATCH] Report replay save failure reasons and keep replays on
+ per-app route warnings
+
+Port the deferred save-replay error reason reporting onto the 0.4.1
+patch series. Treat per-application route-unavailable omissions on a
+replay save as non-fatal warnings so valid video and healthy audio
+tracks are still published while the affected app stays silent for its
+uncovered span. Fatal omissions (router disconnect, fence failure,
+route history eviction, discovery pending, audio thread failure, or
+packet validation failure) still reject the replay with a specific
+reason.
+---
+ include/cli/ipc.h                  | 10 +++----
+ include/recorder/audio_inventory.h | 15 ++++++++++
+ include/recorder/muxer.h           |  1 +
+ include/recorder/recorder.h        |  2 +-
+ include/recorder/replay_save.h     |  1 +
+ src/cli/ipc.c                      | 16 +++++-----
+ src/cli/main.c                     |  4 +--
+ src/recorder/muxer.c               | 20 ++++++++-----
+ src/recorder/recorder.c            | 43 ++++++++++++++++++++++----
+ src/recorder/replay_save.c         | 48 ++++++++++++++++++++++++------
+ 10 files changed, 122 insertions(+), 38 deletions(-)
+
+diff --git a/include/cli/ipc.h b/include/cli/ipc.h
+index fbce9da..807d1d0 100644
+--- a/include/cli/ipc.h
++++ b/include/cli/ipc.h
+@@ -9,7 +9,7 @@
+ 
+ #define GSR_IPC_MAX_CLIENTS 8
+ #define GSR_IPC_MAX_REQUEST_SIZE 4096
+-#define GSR_IPC_MAX_ERROR_MESSAGE_SIZE 256
++#define GSR_IPC_MAX_ERROR_MESSAGE_SIZE 1024
+ #define GSR_IPC_MAX_ESCAPED_ERROR_MESSAGE_SIZE (GSR_IPC_MAX_ERROR_MESSAGE_SIZE*6)
+ #define GSR_IPC_MAX_ESCAPED_DATA_SIZE PATH_MAX
+ #define GSR_IPC_MAX_REPLY_SIZE (GSR_IPC_MAX_ESCAPED_ERROR_MESSAGE_SIZE + GSR_IPC_MAX_ESCAPED_DATA_SIZE + 128)
+@@ -57,8 +57,8 @@ typedef struct {
+     int client_fd;
+     int64_t request_id;
+     bool success;
+-    bool has_filepath;
+-    char filepath[PATH_MAX];
++    bool has_data;
++    char data[PATH_MAX];
+ } gsr_ipc_deferred_request;
+ 
+ typedef struct {
+@@ -99,9 +99,9 @@ void gsr_ipc_stop(gsr_ipc *self);
+ 
+ /*
+     Sends the reply to the pending request of |type|, or does nothing when there is no pending request of that type.
+-    |filepath| is the reply data, usually a saved file path. It can be NULL.
++    |data| is a saved path or other result on success, or an error message on failure. It can be NULL.
+     This is safe to call from any thread. Does nothing if |self| hasn't been initialized.
+ */
+-void gsr_ipc_complete_request(gsr_ipc *self, gsr_ipc_deferred_request_type type, bool success, const char *filepath);
++void gsr_ipc_complete_request(gsr_ipc *self, gsr_ipc_deferred_request_type type, bool success, const char *data);
+ 
+ #endif /* GSR_CLI_IPC_H */
+diff --git a/include/recorder/audio_inventory.h b/include/recorder/audio_inventory.h
+index e222775..7364f45 100644
+--- a/include/recorder/audio_inventory.h
++++ b/include/recorder/audio_inventory.h
+@@ -69,6 +69,21 @@ static inline bool gsr_audio_inventory_has_omissions(const gsr_audio_inventory *
+     return inventory->num_omitted || inventory->additional_omissions;
+ }
+ 
++static inline bool gsr_audio_inventory_omission_is_app_route_warning(const gsr_audio_inventory_row *row) {
++    return row->reason && !strcmp(row->reason, "route-unavailable") &&
++        strcmp(row->title, "PipeWire route history") != 0;
++}
++
++static inline bool gsr_audio_inventory_has_fatal_omissions(const gsr_audio_inventory *inventory) {
++    if(inventory->additional_omissions)
++        return true;
++    for(size_t i = 0; i < inventory->num_omitted; ++i) {
++        if(!gsr_audio_inventory_omission_is_app_route_warning(&inventory->omitted[i]))
++            return true;
++    }
++    return false;
++}
++
+ static inline void gsr_audio_inventory_omit(gsr_audio_inventory *inventory, const char *title, const char *reason) {
+     for(size_t i = 0; i < inventory->num_omitted; ++i) {
+         if(!strcasecmp(inventory->omitted[i].title, title))
+diff --git a/include/recorder/muxer.h b/include/recorder/muxer.h
+index e2f6f18..486b47f 100644
+--- a/include/recorder/muxer.h
++++ b/include/recorder/muxer.h
+@@ -20,6 +20,7 @@ typedef struct {
+     AVStream *video_stream;
+     gsr_recording_audio_stream *audio_streams;
+     size_t num_audio_streams;
++    char error[256];
+ } gsr_recording_output;
+ 
+ AVStream* create_stream(AVFormatContext *av_format_context, AVCodecContext *codec_context);
+diff --git a/include/recorder/recorder.h b/include/recorder/recorder.h
+index e9a23c3..bee2cff 100644
+--- a/include/recorder/recorder.h
++++ b/include/recorder/recorder.h
+@@ -16,7 +16,7 @@ typedef struct gsr_recorder gsr_recorder;
+ 
+ typedef struct {
+     /* |filepath| is NULL when the recording failed to save */
+-    void (*replay_saved)(const char *filepath, void *userdata);
++    void (*replay_saved)(const char *filepath, const char *error, void *userdata);
+     void (*recording_started)(const char *filepath, void *userdata);
+     /* |filepath| is NULL when the recording failed to save */
+     void (*recording_stopped)(const char *filepath, void *userdata);
+diff --git a/include/recorder/replay_save.h b/include/recorder/replay_save.h
+index ca51742..6da6f86 100644
+--- a/include/recorder/replay_save.h
++++ b/include/recorder/replay_save.h
+@@ -28,6 +28,7 @@ typedef struct {
+     bool thread_created;
+     atomic_int finished;
+     bool success;
++    char error[768];
+     char output_filepath[PATH_MAX];
+     char staged_filepath[PATH_MAX];
+     gsr_audio_inventory *inventory;
+diff --git a/src/cli/ipc.c b/src/cli/ipc.c
+index 37d03ab..3f1d00c 100644
+--- a/src/cli/ipc.c
++++ b/src/cli/ipc.c
+@@ -447,7 +447,7 @@ static bool ipc_set_deferred_request_pending(gsr_ipc *self, gsr_ipc_deferred_req
+         deferred_request->client_fd = client_fd;
+         deferred_request->request_id = request_id;
+         deferred_request->success = false;
+-        deferred_request->has_filepath = false;
++        deferred_request->has_data = false;
+     }
+     pthread_mutex_unlock(&self->deferred_requests_mutex);
+     return was_empty;
+@@ -643,9 +643,9 @@ static void ipc_send_completed_request_replies(gsr_ipc *self) {
+         if(client_index == -1)
+             continue;
+ 
+-        const char *error_message = deferred_request_failed_error(i);
+-        const char *filepath = deferred_request.has_filepath ? deferred_request.filepath : NULL;
+-        if(!ipc_client_send_reply(self, &self->clients[client_index], deferred_request.request_id, deferred_request.success, error_message, filepath))
++        const char *data = deferred_request.has_data ? deferred_request.data : NULL;
++        const char *error_message = !deferred_request.success && data ? data : deferred_request_failed_error(i);
++        if(!ipc_client_send_reply(self, &self->clients[client_index], deferred_request.request_id, deferred_request.success, error_message, data))
+             ipc_remove_client(self, client_index);
+     }
+ }
+@@ -951,7 +951,7 @@ void gsr_ipc_stop(gsr_ipc *self) {
+     self->thread_running = false;
+ }
+ 
+-void gsr_ipc_complete_request(gsr_ipc *self, gsr_ipc_deferred_request_type type, bool success, const char *filepath) {
++void gsr_ipc_complete_request(gsr_ipc *self, gsr_ipc_deferred_request_type type, bool success, const char *data) {
+     if(!self->initialized)
+         return;
+ 
+@@ -961,9 +961,9 @@ void gsr_ipc_complete_request(gsr_ipc *self, gsr_ipc_deferred_request_type type,
+     if(was_pending) {
+         deferred_request->state = GSR_IPC_DEFERRED_REQUEST_STATE_COMPLETED;
+         deferred_request->success = success;
+-        deferred_request->has_filepath = filepath != NULL;
+-        if(filepath)
+-            snprintf(deferred_request->filepath, sizeof(deferred_request->filepath), "%s", filepath);
++        deferred_request->has_data = data != NULL;
++        if(data)
++            snprintf(deferred_request->data, sizeof(deferred_request->data), "%s", data);
+     }
+     pthread_mutex_unlock(&self->deferred_requests_mutex);
+ 
+diff --git a/src/cli/main.c b/src/cli/main.c
+index 3fa9d50..491bf08 100644
+--- a/src/cli/main.c
++++ b/src/cli/main.c
+@@ -350,12 +350,12 @@ typedef struct {
+     gsr_ipc *ipc;
+ } recorder_callbacks_context;
+ 
+-static void replay_saved_callback(const char *filepath, void *userdata) {
++static void replay_saved_callback(const char *filepath, const char *error, void *userdata) {
+     recorder_callbacks_context *context = userdata;
+     if(!filepath) {
+         printf("gsr error: Failed to save replay\n");
+         fflush(stdout);
+-        gsr_ipc_complete_request(context->ipc, GSR_IPC_DEFERRED_REQUEST_SAVE_REPLAY, false, NULL);
++        gsr_ipc_complete_request(context->ipc, GSR_IPC_DEFERRED_REQUEST_SAVE_REPLAY, false, error);
+         return;
+     }
+ 
+diff --git a/src/recorder/muxer.c b/src/recorder/muxer.c
+index ce76659..15066e5 100644
+--- a/src/recorder/muxer.c
++++ b/src/recorder/muxer.c
+@@ -172,8 +172,9 @@ bool gsr_recording_output_start(gsr_recording_output *self, const char *filename
+         container_format = "matroska";
+ 
+     AVFormatContext *av_format_context = NULL;
+-    avformat_alloc_output_context2(&av_format_context, NULL, container_format, filename);
++    const int context_ret = avformat_alloc_output_context2(&av_format_context, NULL, container_format, filename);
+     if(!av_format_context) {
++        snprintf(self->error, sizeof(self->error), "Could not create the output context: %s", gsr_av_error_to_string(context_ret));
+         gsr_log(GSR_LOG_LEVEL_ERROR, "gsr_recording_output_start: failed to create output context for '%s'", filename);
+         return false;
+     }
+@@ -181,6 +182,7 @@ bool gsr_recording_output_start(gsr_recording_output *self, const char *filename
+ 
+     AVStream *video_stream = create_stream(av_format_context, video_codec_context);
+     if(!video_stream) {
++        strcpy(self->error, "Could not allocate the video stream");
+         avformat_free_context(av_format_context);
+         return false;
+     }
+@@ -189,6 +191,7 @@ bool gsr_recording_output_start(gsr_recording_output *self, const char *filename
+     if(audio_capture->num_tracks > 0) {
+         self->audio_streams = calloc(audio_capture->num_tracks, sizeof(gsr_recording_audio_stream));
+         if(!self->audio_streams) {
++            strcpy(self->error, "Could not allocate the audio streams");
+             gsr_log(GSR_LOG_LEVEL_ERROR, "gsr_recording_output_start: failed to allocate audio streams");
+             avformat_free_context(av_format_context);
+             return false;
+@@ -199,6 +202,7 @@ bool gsr_recording_output_start(gsr_recording_output *self, const char *filename
+         const gsr_audio_track *audio_track = audio_capture->tracks[i];
+         AVStream *audio_stream = create_stream(av_format_context, audio_track->codec_context);
+         if(!audio_stream) {
++            strcpy(self->error, "Could not allocate an audio stream");
+             gsr_recording_output_deinit(self);
+             avformat_free_context(av_format_context);
+             return false;
+@@ -217,6 +221,7 @@ bool gsr_recording_output_start(gsr_recording_output *self, const char *filename
+ 
+     const int open_ret = avio_open(&av_format_context->pb, filename, AVIO_FLAG_WRITE);
+     if(open_ret < 0) {
++        snprintf(self->error, sizeof(self->error), "Could not open the output file: %s", gsr_av_error_to_string(open_ret));
+         gsr_log(GSR_LOG_LEVEL_ERROR, "gsr_recording_output_start: could not open '%s': %s", filename, gsr_av_error_to_string(open_ret));
+         gsr_recording_output_deinit(self);
+         avformat_free_context(av_format_context);
+@@ -234,6 +239,7 @@ bool gsr_recording_output_start(gsr_recording_output *self, const char *filename
+     const int header_write_ret = avformat_write_header(av_format_context, &options);
+     av_dict_free(&options);
+     if(header_write_ret < 0) {
++        snprintf(self->error, sizeof(self->error), "Could not write the output header: %s", gsr_av_error_to_string(header_write_ret));
+         gsr_log(GSR_LOG_LEVEL_ERROR, "gsr_recording_output_start: error occurred when writing header to output file: %s", gsr_av_error_to_string(header_write_ret));
+         avio_close(av_format_context->pb);
+         gsr_recording_output_deinit(self);
+@@ -252,17 +258,17 @@ bool gsr_recording_output_start(gsr_recording_output *self, const char *filename
+ }
+ 
+ bool gsr_recording_output_stop(gsr_recording_output *self) {
+-    bool trailer_written = true;
+-    if(gsr_av_format_context_write_trailer(self->av_format_context) != 0) {
+-        trailer_written = false;
++    const int trailer_ret = gsr_av_format_context_write_trailer(self->av_format_context);
++    const int close_ret = avio_close(self->av_format_context->pb);
++    if(trailer_ret != 0 || close_ret != 0) {
++        snprintf(self->error, sizeof(self->error), "Could not finish the output file: %s",
++            gsr_av_error_to_string(trailer_ret != 0 ? trailer_ret : close_ret));
+     }
+-
+-    const bool closed = avio_close(self->av_format_context->pb) == 0;
+     avformat_free_context(self->av_format_context);
+     self->av_format_context = NULL;
+     self->video_stream = NULL;
+     gsr_recording_output_deinit(self);
+-    return trailer_written && closed;
++    return trailer_ret == 0 && close_ret == 0;
+ }
+ 
+ bool gsr_create_new_recording_filepath_from_timestamp(char *filepath, size_t filepath_size, const char *directory, const char *filename_prefix, const char *file_extension, bool date_folders) {
+diff --git a/src/recorder/recorder.c b/src/recorder/recorder.c
+index 96a7ba4..ae5ee8d 100644
+--- a/src/recorder/recorder.c
++++ b/src/recorder/recorder.c
+@@ -2063,23 +2063,54 @@ static void recorder_prepare_replay_inventory(gsr_recorder *self) {
+ #endif
+ }
+ 
+-static void recorder_report_replay_result(gsr_recorder *self, bool success, const char *path, const char *failure) {
++static const char *recorder_replay_failure(gsr_recorder *self) {
++    gsr_replay_save *save = &self->replay_save;
++    if(save->error[0])
++        return save->error;
++
++    const gsr_audio_inventory *inventory = save->inventory;
++    if(inventory) {
++        const gsr_audio_inventory_row *source = NULL;
++        for(size_t i = 0; !source && i < inventory->num_omitted; ++i) {
++            if(!gsr_audio_inventory_omission_is_app_route_warning(&inventory->omitted[i]))
++                source = &inventory->omitted[i];
++        }
++        if(!source && inventory->num_omitted)
++            source = &inventory->omitted[0];
++        for(size_t i = 0; !source && i < inventory->count; ++i) {
++            if(inventory->rows[i].reason)
++                source = &inventory->rows[i];
++        }
++        if(source) {
++            snprintf(save->error, sizeof(save->error), "Replay audio is incomplete: %s (%s)", source->title, source->reason);
++            return save->error;
++        }
++        if(inventory->additional_omissions)
++            return "Replay audio is incomplete: some sources could not be captured";
++    }
++    return "The replay did not contain a complete video and audio window";
++}
++
++static void recorder_report_replay_result(gsr_recorder *self, bool success, const char *path) {
++    const char *failure = success ? NULL : recorder_replay_failure(self);
+     if(self->dynamic_audio) {
+         char absolute[PATH_MAX];
+         const char *reported_path = path && *path && realpath(path, absolute) ? absolute : path;
+         if(!gsr_audio_inventory_report(&self->replay_inventory, reported_path, self->replay_save.output_streams,
+-                true, success ? NULL : failure))
++                true, failure) && success) {
+             success = false;
++            failure = "Could not report the replay audio inventory";
++        }
+     }
+     if(self->callbacks.replay_saved)
+-        self->callbacks.replay_saved(success && path && *path ? path : NULL, self->callbacks.userdata);
++        self->callbacks.replay_saved(success && path && *path ? path : NULL, failure, self->callbacks.userdata);
+ }
+ 
+ static void recorder_poll_replay_save(gsr_recorder *self) {
+     bool replay_save_result = false;
+     const char *replay_save_output_filepath = NULL;
+     if(gsr_replay_save_poll(&self->replay_save, &replay_save_result, &replay_save_output_filepath)) {
+-        recorder_report_replay_result(self, replay_save_result, replay_save_output_filepath, "incomplete-replay");
++        recorder_report_replay_result(self, replay_save_result, replay_save_output_filepath);
+     }
+ 
+     if(atomic_load(&self->save_replay_seconds) != 0 && !gsr_replay_save_is_running(&self->replay_save) && self->settings.is_replaying) {
+@@ -2093,7 +2124,7 @@ static void recorder_poll_replay_save(gsr_recorder *self) {
+         recorder_prepare_replay_inventory(self);
+         const bool replay_start_result = gsr_replay_save_start(&self->replay_save, self->video_codec_context, GSR_VIDEO_STREAM_INDEX, &self->audio_capture, &self->encoder, &self->settings, self->file_extension, self->hdr, self->video_sources, current_save_replay_seconds);
+         if(!replay_start_result)
+-            recorder_report_replay_result(self, false, self->replay_save.output_filepath, "replay-start");
++            recorder_report_replay_result(self, false, self->replay_save.output_filepath);
+ 
+         if(restart_replay && current_save_replay_seconds == GSR_SAVE_REPLAY_SECONDS_FULL) {
+             pthread_mutex_lock(&self->encoder.replay_mutex);
+@@ -2303,7 +2334,7 @@ static void gsr_recorder_stop_recording(gsr_recorder *self) {
+     bool final_replay_save_result = false;
+     const char *final_replay_save_output_filepath = NULL;
+     if(gsr_replay_save_join(&self->replay_save, &final_replay_save_result, &final_replay_save_output_filepath)) {
+-        recorder_report_replay_result(self, final_replay_save_result, final_replay_save_output_filepath, "incomplete-replay");
++        recorder_report_replay_result(self, final_replay_save_result, final_replay_save_output_filepath);
+     }
+ 
+     shadowless_overlay_destroy(&self->capture_overlay);
+diff --git a/src/recorder/replay_save.c b/src/recorder/replay_save.c
+index daac2f1..534778a 100644
+--- a/src/recorder/replay_save.c
++++ b/src/recorder/replay_save.c
+@@ -24,15 +24,22 @@ bool gsr_replay_save_is_running(const gsr_replay_save *self) {
+ 
+ static bool replay_stage_output(gsr_replay_save *self) {
+     const char *filename = strrchr(self->output_filepath, '/');
+-    if(!filename)
++    if(!filename) {
++        strcpy(self->error, "Invalid replay output path");
+         return false;
++    }
+ 
+     char directory[PATH_MAX];
+     const int size = snprintf(directory, sizeof(directory), "%.*s/.shadowless-replay-XXXXXX",
+         (int)(filename - self->output_filepath), self->output_filepath);
+-    if(size < 0 || size >= (int)sizeof(directory) || (size_t)size + strlen(filename) >= sizeof(self->staged_filepath)
+-            || !mkdtemp(directory))
++    if(size < 0 || size >= (int)sizeof(directory) || (size_t)size + strlen(filename) >= sizeof(self->staged_filepath)) {
++        strcpy(self->error, "Replay staging path is too long");
++        return false;
++    }
++    if(!mkdtemp(directory)) {
++        snprintf(self->error, sizeof(self->error), "Could not create replay staging directory: %s", strerror(errno));
+         return false;
++    }
+ 
+     memcpy(self->staged_filepath, directory, size);
+     strcpy(self->staged_filepath + size, filename);
+@@ -117,7 +124,7 @@ static bool replay_validate_file(gsr_replay_save *self) {
+ }
+ 
+ static bool replay_inventory_complete(gsr_replay_save *self) {
+-    bool complete = self->video_stats.packets && !gsr_audio_inventory_has_omissions(self->inventory);
++    bool complete = self->video_stats.packets && !gsr_audio_inventory_has_fatal_omissions(self->inventory);
+     for(size_t i = 0; i < self->inventory->count; ++i) {
+         gsr_audio_inventory_row *row = &self->inventory->rows[i];
+         if(!row->stats.packets)
+@@ -153,12 +160,14 @@ static void* replay_save_thread(void *userdata) {
+         pthread_mutex_unlock(&self->encoder->replay_mutex);
+ 
+         if(!have_packet) {
++            strcpy(self->error, "The replay buffer is missing a packet");
+             gsr_log(GSR_LOG_LEVEL_ERROR, "gsr_replay_save: no replay packet");
+             success = false;
+             break;
+         }
+ 
+         if(!packet.data && !replay_packet_data) {
++            strcpy(self->error, "The replay buffer is missing packet data");
+             gsr_log(GSR_LOG_LEVEL_ERROR, "gsr_replay_save: no replay packet data");
+             success = false;
+             break;
+@@ -186,6 +195,7 @@ static void* replay_save_thread(void *userdata) {
+         } else {
+             gsr_recording_audio_stream *recording_start_audio = gsr_recording_output_get_audio_stream_by_index(&self->recording_output, av_packet.stream_index);
+             if(!recording_start_audio) {
++                snprintf(self->error, sizeof(self->error), "Could not find replay audio stream %d", av_packet.stream_index);
+                 gsr_log(GSR_LOG_LEVEL_ERROR, "gsr_replay_save: failed to find audio stream by index: %d", av_packet.stream_index);
+                 free(replay_packet_data);
+                 success = false;
+@@ -203,6 +213,7 @@ static void* replay_save_thread(void *userdata) {
+                     audio_pts_offset = &self->audio_pts_offsets[i];
+             }
+             if(!audio_pts_offset) {
++                snprintf(self->error, sizeof(self->error), "Could not find replay audio timing for stream %d", av_packet.stream_index);
+                 gsr_log(GSR_LOG_LEVEL_ERROR, "gsr_replay_save: no pts offset for audio stream index: %d", av_packet.stream_index);
+                 free(replay_packet_data);
+                 success = false;
+@@ -246,6 +257,7 @@ static void* replay_save_thread(void *userdata) {
+                     success = false;
+             }
+         } else {
++            snprintf(self->error, sizeof(self->error), "Could not write replay packets: %s", gsr_av_error_to_string(ret));
+             gsr_log(GSR_LOG_LEVEL_ERROR, "Failed to write frame index %d to muxer, reason: %s (%d)", av_packet.stream_index, gsr_av_error_to_string(ret), ret);
+             success = false;
+         }
+@@ -257,22 +269,32 @@ static void* replay_save_thread(void *userdata) {
+             break;
+     }
+ 
+-    if(!gsr_recording_output_stop(&self->recording_output))
++    if(!gsr_recording_output_stop(&self->recording_output)) {
++        if(!self->error[0])
++            strcpy(self->error, self->recording_output.error);
+         success = false;
++    }
++    if(!success && !self->error[0])
++        strcpy(self->error, "Could not write or finish the replay file");
+ 
+     if(self->inventory) {
+         const bool complete = replay_inventory_complete(self);
+-        success = success && complete && replay_validate_file(self);
++        if(success && complete && !replay_validate_file(self)) {
++            strcpy(self->error, "The staged replay failed packet validation");
++            success = false;
++        }
++        success = success && complete;
+         if(self->collect_route_omissions && self->window_end > 0) {
+             self->collect_route_omissions(self->window_start, self->window_end, self->inventory, self->route_userdata);
+-            success = success && !gsr_audio_inventory_has_omissions(self->inventory);
++            success = success && !gsr_audio_inventory_has_fatal_omissions(self->inventory);
+         }
+     }
+     if(self->staged_filepath[0]) {
+         // Publish atomically without clobbering a destination created while muxing.
+         if(success && syscall(SYS_renameat2, AT_FDCWD, self->staged_filepath,
+                 AT_FDCWD, self->output_filepath, RENAME_NOREPLACE) != 0) {
+-            gsr_log(GSR_LOG_LEVEL_ERROR, "failed to publish replay: %s", strerror(errno));
++            snprintf(self->error, sizeof(self->error), "Could not publish the replay file: %s", strerror(errno));
++            gsr_log(GSR_LOG_LEVEL_ERROR, "%s", self->error);
+             success = false;
+         }
+         if(!success)
+@@ -306,6 +328,7 @@ bool gsr_replay_save_start(gsr_replay_save *self, AVCodecContext *video_codec_co
+     self->output_filepath[0] = '\0';
+     self->window_start = self->window_end = 0;
+     self->success = false;
++    self->error[0] = '\0';
+     self->output_streams = 0;
+     atomic_store(&self->finished, 0);
+ 
+@@ -313,7 +336,7 @@ bool gsr_replay_save_start(gsr_replay_save *self, AVCodecContext *video_codec_co
+     self->cloned_replay_buffer = gsr_replay_buffer_clone(encoder->replay_buffer);
+     pthread_mutex_unlock(&encoder->replay_mutex);
+     if(!self->cloned_replay_buffer) {
+-        /* TODO: Return this error to mark the replay as failed */
++        strcpy(self->error, "Could not copy the replay buffer");
+         gsr_log(GSR_LOG_LEVEL_ERROR, "failed to save replay: failed to clone replay buffer");
+         return false;
+     }
+@@ -322,6 +345,7 @@ bool gsr_replay_save_start(gsr_replay_save *self, AVCodecContext *video_codec_co
+     const gsr_replay_buffer_iterator search_start_iterator = current_save_replay_seconds == GSR_SAVE_REPLAY_SECONDS_FULL ? start_iterator : gsr_replay_buffer_find_packet_index_by_time_passed(self->cloned_replay_buffer, current_save_replay_seconds);
+     self->video_start_iterator = gsr_replay_buffer_find_keyframe(self->cloned_replay_buffer, search_start_iterator, video_stream_index, false);
+     if(self->video_start_iterator.packet_index == (size_t)-1) {
++        strcpy(self->error, "The replay buffer has no video keyframe yet");
+         gsr_log(GSR_LOG_LEVEL_ERROR, "failed to save replay: failed to find a video keyframe. perhaps replay was saved too fast, before anything has been recorded");
+         gsr_replay_save_cleanup(self);
+         return false;
+@@ -330,6 +354,7 @@ bool gsr_replay_save_start(gsr_replay_save *self, AVCodecContext *video_codec_co
+     self->video_pts_offset = gsr_replay_buffer_iterator_get_packet(self->cloned_replay_buffer, self->video_start_iterator)->dts;
+ 
+     if(self->inventory && self->inventory->count != audio_capture->num_tracks) {
++        strcpy(self->error, "The replay audio inventory does not match the active tracks");
+         gsr_replay_save_cleanup(self);
+         return false;
+     }
+@@ -337,6 +362,7 @@ bool gsr_replay_save_start(gsr_replay_save *self, AVCodecContext *video_codec_co
+     if(audio_capture->num_tracks > 0) {
+         self->audio_pts_offsets = calloc(audio_capture->num_tracks, sizeof(gsr_audio_pts_offset));
+         if(!self->audio_pts_offsets) {
++            strcpy(self->error, "Could not allocate replay audio timing data");
+             gsr_log(GSR_LOG_LEVEL_ERROR, "failed to save replay: failed to allocate audio pts offsets");
+             gsr_replay_save_cleanup(self);
+             return false;
+@@ -358,12 +384,15 @@ bool gsr_replay_save_start(gsr_replay_save *self, AVCodecContext *video_codec_co
+     }
+ 
+     if(!gsr_create_new_recording_filepath_from_timestamp(self->output_filepath, sizeof(self->output_filepath), settings->filename, "Replay", file_extension, settings->date_folders)) {
++        strcpy(self->error, "Could not choose a replay filename in the output folder");
+         gsr_replay_save_cleanup(self);
+         return false;
+     }
+ 
+     if((encoder->dynamic_audio && !replay_stage_output(self)) ||
+             !gsr_recording_output_start(&self->recording_output, replay_mux_path(self), settings, video_codec_context, audio_capture, hdr, video_sources)) {
++        if(!self->error[0])
++            strcpy(self->error, self->recording_output.error[0] ? self->recording_output.error : "Could not open or initialize the replay output file");
+         replay_remove_stage(self);
+         if(encoder->dynamic_audio)
+             self->output_filepath[0] = '\0';
+@@ -373,6 +402,7 @@ bool gsr_replay_save_start(gsr_replay_save *self, AVCodecContext *video_codec_co
+ 
+     self->output_streams = self->recording_output.av_format_context->nb_streams;
+     if(pthread_create(&self->thread, NULL, replay_save_thread, self) != 0) {
++        strcpy(self->error, "Could not create the replay save thread");
+         gsr_log(GSR_LOG_LEVEL_ERROR, "failed to save replay: failed to create thread");
+         gsr_recording_output_stop(&self->recording_output);
+         replay_remove_stage(self);
+-- 
+2.56.1
+

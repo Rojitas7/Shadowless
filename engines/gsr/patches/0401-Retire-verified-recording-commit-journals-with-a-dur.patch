@@ -1,0 +1,189 @@
+From 0161e19797d24336a5572808dac1fbd4f51d0c69 Mon Sep 17 00:00:00 2001
+From: Shadowless <engine@shadowless.invalid>
+Date: Thu, 10 Dec 2026 00:10:38 -0500
+Subject: [PATCH 401/405] Retire verified recording commit journals with a
+ durable manifest receipt
+
+---
+ include/recorder/audio_spool.h |  1 +
+ src/cli/commands.c             |  1 +
+ src/recorder/muxer.c           | 82 +++++++++++++++++++++++++++++++---
+ src/recorder/recorder.c        |  3 +-
+ 4 files changed, 79 insertions(+), 8 deletions(-)
+
+diff --git a/include/recorder/audio_spool.h b/include/recorder/audio_spool.h
+index 23c9a16..cb1b432 100644
+--- a/include/recorder/audio_spool.h
++++ b/include/recorder/audio_spool.h
+@@ -22,6 +22,7 @@ typedef struct {
+     const struct stat *base_identity;
+     const int64_t *first_audio_us;
+     int64_t end_us;
++    bool clean_on_publish;
+ } gsr_audio_spool_commit;
+ 
+ bool gsr_audio_spools_commit(const char *base_filepath, const char **spool_paths,
+diff --git a/src/cli/commands.c b/src/cli/commands.c
+index a7d82aa..94cafaa 100644
+--- a/src/cli/commands.c
++++ b/src/cli/commands.c
+@@ -52,6 +52,7 @@ static void list_system_info(bool wayland) {
+     printf("shadowless_audio_spool_commit|1\n");
+     printf("shadowless_audio_overflow|1\n");
+     printf("shadowless_audio_ready|1\n");
++    printf("shadowless_audio_commit_cleanup|1\n");
+ #endif
+ }
+ 
+diff --git a/src/recorder/muxer.c b/src/recorder/muxer.c
+index 54f981e..d18fa5e 100644
+--- a/src/recorder/muxer.c
++++ b/src/recorder/muxer.c
+@@ -429,9 +429,11 @@ static bool spool_write_commit(const gsr_audio_spool_commit *commit, const char
+         const char *stage, const struct stat *stage_identity, const char *state, int64_t end_us) {
+     char path[PATH_MAX], temp[PATH_MAX], escaped[PATH_MAX * 6 + 1];
+     if(snprintf(path, sizeof(path), "%s/commit.json", commit->directory) >= (int)sizeof(path) ||
+-            snprintf(temp, sizeof(temp), "%s/.commit-XXXXXX", commit->directory) >= (int)sizeof(temp))
++            snprintf(temp, sizeof(temp), "%s/%s", commit->directory,
++                commit->clean_on_publish ? ".commit.tmp" : ".commit-XXXXXX") >= (int)sizeof(temp))
+         return false;
+-    const int fd = mkstemp(temp);
++    const int fd = commit->clean_on_publish ?
++        open(temp, O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW | O_CLOEXEC, 0600) : mkstemp(temp);
+     if(fd < 0)
+         return false;
+     FILE *file = fdopen(fd, "w");
+@@ -456,6 +458,62 @@ static bool spool_write_commit(const gsr_audio_spool_commit *commit, const char
+     return false;
+ }
+ 
++/* Keep evidence of the replacement in the manifest Core already verifies.
++   The journal must outlive the manifest update, including its directory sync. */
++static bool spool_note_publication(const char *directory, const struct stat *published) {
++    char path[PATH_MAX], temp[PATH_MAX], receipt[128];
++    if(snprintf(path, sizeof(path), "%s/manifest.json", directory) >= (int)sizeof(path) ||
++            snprintf(temp, sizeof(temp), "%s/.manifest-published", directory) >= (int)sizeof(temp))
++        return false;
++    const int receipt_size = snprintf(receipt, sizeof(receipt), ",\"published_dev\":%ju,\"published_ino\":%ju}\n",
++        (uintmax_t)published->st_dev, (uintmax_t)published->st_ino);
++    FILE *input = fopen(path, "r");
++    if(!input)
++        return false;
++    char *line = NULL;
++    size_t capacity = 0;
++    const ssize_t length = getline(&line, &capacity, input);
++    const bool valid = length >= 2 && line[length - 2] == '}' && line[length - 1] == '\n' &&
++        fgetc(input) == EOF && !ferror(input);
++    fclose(input);
++    bool success = false;
++    if(!valid)
++        goto done;
++    if(length >= receipt_size && !memcmp(line + length - receipt_size, receipt, receipt_size)) {
++        success = (unlink(temp) == 0 || errno == ENOENT) && gsr_spool_sync_parent(path);
++        goto done;
++    }
++    if(strstr(line, ",\"published_ino\":"))
++        goto done;
++    const int fd = open(temp, O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW | O_CLOEXEC, 0600);
++    if(fd < 0)
++        goto done;
++    FILE *output = fdopen(fd, "w");
++    if(!output) {
++        close(fd);
++        goto done;
++    }
++    success = fwrite(line, 1, length - 2, output) == (size_t)length - 2 &&
++        fputs(receipt, output) >= 0 && fflush(output) == 0 && fsync(fd) == 0;
++    if(fclose(output) != 0)
++        success = false;
++    success = success && rename(temp, path) == 0 && gsr_spool_sync_parent(path);
++done:
++    free(line);
++    return success;
++}
++
++static bool spool_clean_publication(const char *directory, const char *base, const struct stat *published) {
++    char journal[PATH_MAX], temp[PATH_MAX];
++    if(snprintf(journal, sizeof(journal), "%s/commit.json", directory) >= (int)sizeof(journal) ||
++            snprintf(temp, sizeof(temp), "%s/.commit.tmp", directory) >= (int)sizeof(temp))
++        return false;
++    return spool_same_file(base, published) && gsr_spool_sync_parent(base) &&
++        spool_note_publication(directory, published) &&
++        (unlink(temp) == 0 || errno == ENOENT) &&
++        (unlink(journal) == 0 || errno == ENOENT) && gsr_spool_sync_parent(journal);
++}
++
+ static bool spool_copy_chapters(AVFormatContext *output, const AVFormatContext *input) {
+     if(!input->nb_chapters)
+         return true;
+@@ -558,7 +616,10 @@ bool gsr_audio_spools_commit(const char *base_filepath, const char **spool_paths
+     char temporary[PATH_MAX] = {0};
+     if(!inputs)
+         return false;
+-    const int written = snprintf(temporary, sizeof(temporary), "%s.dynamic-XXXXXX", base_filepath);
++    const char *spool_name = commit && commit->clean_on_publish ? strrchr(commit->directory, '/') : NULL;
++    const bool journal_stage_name = spool_name && spool_name[1];
++    const int written = snprintf(temporary, sizeof(temporary), "%s.dynamic-%s", base_filepath,
++        journal_stage_name ? spool_name + 1 : "XXXXXX");
+     if(written < 0 || (size_t)written >= sizeof(temporary))
+         goto cleanup;
+     const AVOutputFormat *format = av_guess_format(commit ? commit->format_name : NULL, base_filepath, NULL);
+@@ -630,7 +691,13 @@ bool gsr_audio_spools_commit(const char *base_filepath, const char **spool_paths
+             goto cleanup;
+     }
+ 
+-    const int fd = mkstemp(temporary);
++    /* Persist the unique name before creating it. A crash before the next
++       journal update leaves an unverified stage, never an untracked name. */
++    if(journal_stage_name && !spool_write_commit(commit, base_filepath, temporary,
++            &(struct stat){0}, "writing", inputs[0].end_us))
++        goto cleanup;
++    const int fd = journal_stage_name ?
++        open(temporary, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600) : mkstemp(temporary);
+     if(fd < 0)
+         goto cleanup;
+     temporary_created = true;
+@@ -726,14 +793,17 @@ bool gsr_audio_spools_commit(const char *base_filepath, const char **spool_paths
+     if(commit) {
+         if(!spool_same_file(temporary, &stage_identity) || !gsr_spool_sync(temporary, false) ||
+                 !spool_same_file(base_filepath, commit->base_identity) ||
+-                !spool_write_commit(commit, base_filepath, temporary, &stage_identity, "prepared", inputs[0].end_us))
++                !spool_write_commit(commit, base_filepath, temporary, &stage_identity,
++                    commit->clean_on_publish ? "staged" : "prepared", inputs[0].end_us))
+             goto cleanup;
+         prepared = true;
+     }
+     if((commit && !spool_same_file(base_filepath, commit->base_identity)) || rename(temporary, base_filepath) != 0)
+         goto cleanup;
+     if(commit && (!gsr_spool_sync_parent(base_filepath) ||
+-            !spool_write_commit(commit, base_filepath, temporary, &stage_identity, "committed", inputs[0].end_us)))
++            !spool_write_commit(commit, base_filepath, temporary, &stage_identity,
++                commit->clean_on_publish ? "published" : "committed", inputs[0].end_us) ||
++            (commit->clean_on_publish && !spool_clean_publication(commit->directory, base_filepath, &stage_identity))))
+         goto cleanup;
+     success = true;
+ 
+diff --git a/src/recorder/recorder.c b/src/recorder/recorder.c
+index 256b0d5..f69e37e 100644
+--- a/src/recorder/recorder.c
++++ b/src/recorder/recorder.c
+@@ -670,6 +670,7 @@ static void* recorder_finalize_audio_thread(void *userdata) {
+         .base_identity = &job->base_identity,
+         .first_audio_us = job->first_audio_us,
+         .end_us = job->end_us,
++        .clean_on_publish = true,
+     };
+     job->success = gsr_audio_spools_commit(job->filepath, paths, names, job->count, job->origin_us,
+         job->base_identity.st_mode ? &commit : NULL);
+@@ -681,8 +682,6 @@ static void* recorder_finalize_audio_thread(void *userdata) {
+             if(job->directory[0] && recorder_manifest_path(manifest, sizeof(manifest), job->directory, "manifest.json"))
+                 unlink(manifest);
+             if(job->directory[0]) {
+-                if(recorder_manifest_path(manifest, sizeof(manifest), job->directory, "commit.json"))
+-                    unlink(manifest);
+                 if(rmdir(job->directory) == 0)
+                     gsr_spool_sync_parent(job->directory);
+             }
+-- 
+2.56.1
+

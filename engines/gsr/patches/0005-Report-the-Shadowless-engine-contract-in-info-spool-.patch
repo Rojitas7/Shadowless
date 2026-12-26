@@ -1,0 +1,71 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Shadowless Dev <dev@localhost.invalid>
+Date: Wed, 9 Dec 2026 22:06:24 -0500
+Subject: [PATCH] Report the Shadowless engine contract in --info; spool
+ directory chosen by Core
+
+shadowless_engine_contract|1 and the shadowless_* capability lines are absent on stock gpu-screen-recorder, so
+Core can refuse to start dynamic audio on an engine that would silently ignore SHADOWLESS_DYNAMIC_AUDIO.
+SHADOWLESS_AUDIO_SPOOL_DIR moves the stem spool out of /tmp.
+
+diff --git a/src/cli/commands.c b/src/cli/commands.c
+index b5d1736..2ad887c 100644
+--- a/src/cli/commands.c
++++ b/src/cli/commands.c
+@@ -1,3 +1,4 @@
++#include "../../include/recorder/dynamic_audio.h"
+ #include "../../include/cli/commands.h"
+ #include "../../include/recorder/windowing.h"
+ #include "../../include/recorder/codec_select.h"
+@@ -39,6 +40,13 @@ static void list_system_info(bool wayland) {
+     }
+ #endif
+     printf("supports_app_audio|%s\n", supports_app_audio ? "yes" : "no");
++    /* Shadowless engine contract, see docs/ENGINE_CONTRACT.md. Absent on stock gpu-screen-recorder. */
++    printf("shadowless_engine_contract|1\n");
++    printf("shadowless_recording_position|1\n");
++#ifdef GSR_APP_AUDIO
++    printf("shadowless_dynamic_audio|%s\n", supports_app_audio ? "1" : "0");
++    printf("shadowless_dynamic_audio_max_apps|%d\n", GSR_MAX_DYNAMIC_AUDIO_APPS);
++#endif
+ }
+ 
+ static void list_gpu_info(gsr_egl *egl) {
+diff --git a/src/recorder/recorder.c b/src/recorder/recorder.c
+index 2d92e2f..ee3c457 100644
+--- a/src/recorder/recorder.c
++++ b/src/recorder/recorder.c
+@@ -52,7 +52,7 @@ typedef struct {
+     pthread_t thread;
+     atomic_int finished;
+     bool success;
+-    char filepath[PATH_MAX], directory[64];
++    char filepath[PATH_MAX], directory[PATH_MAX];
+     char paths[GSR_MAX_DYNAMIC_AUDIO_TRACKS][PATH_MAX];
+     char names[GSR_MAX_DYNAMIC_AUDIO_TRACKS][GSR_AUDIO_TRACK_NAME_MAX_SIZE];
+     size_t count;
+@@ -78,7 +78,7 @@ struct gsr_recorder {
+     bool audio_started;
+     double next_audio_discovery;
+     struct recorder_audio_discovery *audio_discovery;
+-    char spool_directory[64];
++    char spool_directory[PATH_MAX];
+     gsr_audio_finalizer *audio_finalizer;
+     struct { char path[PATH_MAX]; AVFormatContext *format; size_t destination; gsr_audio_track *track; } spools[GSR_MAX_DYNAMIC_AUDIO_TRACKS];
+     size_t num_spools;
+@@ -438,7 +438,11 @@ static bool recorder_start_audio_spool(gsr_recorder *self, gsr_audio_track *trac
+ 
+ static bool recorder_begin_audio_spools(gsr_recorder *self) {
+     if(!self->dynamic_audio) return true;
+-    snprintf(self->spool_directory, sizeof(self->spool_directory), "/tmp/shadowless-audio-XXXXXX");
++    /* Core owns the spool location (SHADOWLESS_AUDIO_SPOOL_DIR, an existing absolute directory). /tmp only when unset. */
++    const char *spool_root = getenv("SHADOWLESS_AUDIO_SPOOL_DIR");
++    if(spool_root && spool_root[0] != '/') return false;
++    const int spool_len = snprintf(self->spool_directory, sizeof(self->spool_directory), "%s/shadowless-audio-XXXXXX", spool_root && spool_root[0] ? spool_root : "/tmp");
++    if(spool_len < 0 || (size_t)spool_len >= sizeof(self->spool_directory)) return false;
+     if(!mkdtemp(self->spool_directory)) return false;
+     self->spooling = true;
+     self->spool_failed = false;
+-- 
+2.56.1
+

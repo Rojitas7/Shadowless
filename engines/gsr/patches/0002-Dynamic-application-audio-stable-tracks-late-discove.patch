@@ -1,0 +1,1280 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Shadowless Dev <dev@localhost.invalid>
+Date: Wed, 9 Dec 2026 22:05:44 -0500
+Subject: [PATCH] Dynamic application audio: stable tracks, late discovery,
+ spooled stems, finalize remux, replay mapping
+
+Applications that start playing after capture started get their own track without restarting video.
+Tracks keep a stable identity and the capture-clock offset of their first frame. Stems of a continuous
+recording are written to private spool files and remuxed into the recording when it stops; a failed
+finalize keeps the recording and the stems. Replay saves map stable stream indices to contiguous output
+streams and keep the video clock origin for late sources. Activated with SHADOWLESS_DYNAMIC_AUDIO=1.
+
+diff --git a/include/encoder/encoder.h b/include/encoder/encoder.h
+index 54b558d..a5e6dd4 100644
+--- a/include/encoder/encoder.h
++++ b/include/encoder/encoder.h
+@@ -28,6 +28,7 @@ typedef struct {
+     bool has_received_keyframe;
+     char *first_frame_ts_filepath;
+     bool first_frame_ts_written;
++    bool write_failed;
+ } gsr_encoder_recording_destination;
+ 
+ typedef struct {
+@@ -56,6 +57,7 @@ void gsr_encoder_receive_packets(gsr_encoder *self, AVCodecContext *codec_contex
+ 
+ /* Returns the id to the recording destination, or -1 on error */
+ size_t gsr_encoder_add_recording_destination(gsr_encoder *self, AVCodecContext *codec_context, AVFormatContext *format_context, AVStream *stream, int64_t first_pts);
++/* Always removes a found destination; returns false for missing IDs or any packet write failure. */
+ bool gsr_encoder_remove_recording_destination(gsr_encoder *self, size_t id);
+ bool gsr_encoder_set_recording_destination_first_frame_ts_filepath(gsr_encoder *self, size_t id, const char *filepath);
+ 
+diff --git a/include/recorder/audio_capture.h b/include/recorder/audio_capture.h
+index 1909b24..300853e 100644
+--- a/include/recorder/audio_capture.h
++++ b/include/recorder/audio_capture.h
+@@ -49,10 +49,15 @@ struct gsr_audio_track {
+     AVFilterContext *sink;
+     int stream_index;
+     int64_t pts;
++    char application_name[GSR_AUDIO_INPUT_NAME_MAX_SIZE];
++    bool dynamic_source;
++    atomic_bool game;
++    bool included;
++    int64_t initial_frames;
+ };
+ 
+ struct gsr_audio_capture {
+-    gsr_audio_track *tracks;
++    gsr_audio_track **tracks;
+     size_t num_tracks;
+     size_t capacity_tracks;
+ 
+@@ -74,6 +79,7 @@ void gsr_audio_capture_deinit(gsr_audio_capture *self);
+ bool gsr_audio_capture_add_track(gsr_audio_capture *self, const gsr_audio_track *track);
+ /* Allocates the silence buffer and starts one thread per audio device, plus the amix thread when |uses_amix| is set */
+ int gsr_audio_capture_start(gsr_audio_capture *self, int audio_max_frame_size, bool uses_amix);
++int gsr_audio_capture_start_track(gsr_audio_capture *self, gsr_audio_track *track);
+ void gsr_audio_capture_join_threads(gsr_audio_capture *self);
+ void gsr_audio_capture_flush(gsr_audio_capture *self);
+ void gsr_audio_capture_lock_filter(gsr_audio_capture *self);
+@@ -85,8 +91,8 @@ int gsr_audio_init_filter_graph(AVCodecContext *audio_codec_context, AVFilterGra
+ /* Returns a |gsr_error| value. Opens the sound devices of one audio track */
+ int gsr_audio_track_init_device_inputs(gsr_audio_track *self, const gsr_merged_audio_inputs *merged_audio_inputs, AVCodecContext *audio_codec_context, int num_channels, double num_audio_frames_shift, AVFilterContext **src_filter_ctx, bool use_amix);
+ #ifdef GSR_APP_AUDIO
+-/* Returns a |gsr_error| value. Creates a combined sink that application audio is routed to */
+-int gsr_audio_track_init_application_input(gsr_audio_track *self, const gsr_merged_audio_inputs *merged_audio_inputs, AVCodecContext *audio_codec_context, int num_channels, double num_audio_frames_shift, gsr_pipewire_audio *pipewire_audio);
++/* Returns a |gsr_error| value. Creates private recording streams; no virtual device is exposed. */
++int gsr_audio_track_init_application_input(gsr_audio_track *self, const gsr_merged_audio_inputs *merged_audio_inputs, AVCodecContext *audio_codec_context, int num_channels, double num_audio_frames_shift, gsr_pipewire_audio *pipewire_audio, AVFilterContext **src_filter_ctx, bool use_amix);
+ #endif
+ void gsr_audio_track_deinit(gsr_audio_track *self);
+ 
+diff --git a/include/recorder/audio_input.h b/include/recorder/audio_input.h
+index f6cb87e..f9fc930 100644
+--- a/include/recorder/audio_input.h
++++ b/include/recorder/audio_input.h
+@@ -57,6 +57,7 @@ bool gsr_audio_input_tracks_add(gsr_audio_input_tracks *self, const gsr_merged_a
+ void gsr_audio_input_tracks_deinit(gsr_audio_input_tracks *self);
+ 
+ bool gsr_audio_inputs_has_app_audio(const gsr_merged_audio_inputs *self);
++size_t gsr_audio_inputs_num_capture_sources(const gsr_merged_audio_inputs *self);
+ bool gsr_audio_inputs_should_use_amix(const gsr_merged_audio_inputs *self);
+ bool gsr_audio_input_tracks_has_app_audio(const gsr_audio_input_tracks *self);
+ bool gsr_audio_input_tracks_should_use_amix(const gsr_audio_input_tracks *self);
+diff --git a/include/recorder/audio_spool.h b/include/recorder/audio_spool.h
+new file mode 100644
+index 0000000..a55ab9a
+--- /dev/null
++++ b/include/recorder/audio_spool.h
+@@ -0,0 +1,10 @@
++#ifndef GSR_RECORDER_AUDIO_SPOOL_H
++#define GSR_RECORDER_AUDIO_SPOOL_H
++#include <stdbool.h>
++#include <stddef.h>
++#include <stdint.h>
++/* The caller closes all muxers first and retains spools until this succeeds.
++   Base timestamps are relative; stem timestamps use the capture clock. */
++bool gsr_audio_spools_finalize(const char *base_filepath, const char **spool_paths,
++    const char **names, size_t count, int64_t origin_us);
++#endif
+diff --git a/include/recorder/dynamic_audio.h b/include/recorder/dynamic_audio.h
+new file mode 100644
+index 0000000..850e81e
+--- /dev/null
++++ b/include/recorder/dynamic_audio.h
+@@ -0,0 +1,12 @@
++#ifndef GSR_DYNAMIC_AUDIO_H
++#define GSR_DYNAMIC_AUDIO_H
++#include <stdint.h>
++#include <libavutil/mathematics.h>
++/* Reserve PC remainder and microphone in addition to application identities. */
++#define GSR_MAX_DYNAMIC_AUDIO_APPS 64
++#define GSR_MAX_DYNAMIC_AUDIO_TRACKS (GSR_MAX_DYNAMIC_AUDIO_APPS + 2)
++/* All stems share the video origin, including applications first heard later. */
++static inline int64_t gsr_dynamic_audio_origin(int64_t video_origin, AVRational video_time_base, AVRational audio_time_base) {
++    return av_rescale_q(video_origin, video_time_base, audio_time_base);
++}
++#endif
+diff --git a/include/replay_buffer/replay_buffer_ram.h b/include/replay_buffer/replay_buffer_ram.h
+index a43d1b9..13eb4dc 100644
+--- a/include/replay_buffer/replay_buffer_ram.h
++++ b/include/replay_buffer/replay_buffer_ram.h
+@@ -15,6 +15,7 @@ typedef struct {
+     size_t capacity_num_packets;
+     size_t num_packets;
+     size_t index;
++    double max_duration;
+ } gsr_replay_buffer_ram;
+ 
+ gsr_replay_buffer* gsr_replay_buffer_ram_create(size_t replay_buffer_num_packets);
+diff --git a/src/cli/main.c b/src/cli/main.c
+index 41d709f..08a4ff1 100644
+--- a/src/cli/main.c
++++ b/src/cli/main.c
+@@ -557,7 +557,8 @@ static int run(args_parser *arg_parser) {
+         goto done;
+     }
+ 
+-    const bool uses_app_audio = gsr_audio_input_tracks_has_app_audio(&audio_input_tracks);
++    const bool uses_app_audio = gsr_audio_input_tracks_has_app_audio(&audio_input_tracks)
++        || (getenv("SHADOWLESS_DYNAMIC_AUDIO") && strcmp(getenv("SHADOWLESS_DYNAMIC_AUDIO"), "1") == 0);
+ #ifdef GSR_APP_AUDIO
+     if(uses_app_audio) {
+         const int app_audio_result = setup_app_audio(&app_audio_names);
+diff --git a/src/encoder/encoder.c b/src/encoder/encoder.c
+index 4d5a1aa..af0d834 100644
+--- a/src/encoder/encoder.c
++++ b/src/encoder/encoder.c
+@@ -136,16 +136,15 @@ void gsr_encoder_receive_packets(gsr_encoder *self, AVCodecContext *codec_contex
+             const int64_t packet_pts_timestamp = gsr_encoder_get_packet_timestamp(codec_context, av_packet->pts, pts);
+             const int64_t packet_dts_timestamp = gsr_encoder_get_packet_timestamp(codec_context, av_packet->dts, pts);
+ 
+-            if(self->first_pts == -1)
+-                self->first_pts = packet_dts_timestamp;
++            /* Codec timestamps already use the shared capture clock. */
+ 
+             /* Flushing the encoder drains several packets at once, which all have to get their own timestamp.
+                |frame_size| is 0 for video, which uses the timestamp of the packet instead */
+             pts += codec_context->frame_size;
+ 
+             av_packet->stream_index = stream_index;
+-            av_packet->pts = packet_pts_timestamp - self->first_pts;
+-            av_packet->dts = packet_dts_timestamp - self->first_pts;
++            av_packet->pts = packet_pts_timestamp;
++            av_packet->dts = packet_dts_timestamp;
+ 
+             if(self->replay_buffer) {
+                 pthread_mutex_lock(&self->replay_mutex);
+@@ -191,6 +190,7 @@ void gsr_encoder_receive_packets(gsr_encoder *self, AVCodecContext *codec_contex
+                 av_packet->pts = packet_pts;
+                 av_packet->dts = packet_dts;
+ 
++                av_packet->stream_index = recording_destination->stream->index;
+                 av_packet_rescale_ts(av_packet, codec_context->time_base, recording_destination->stream->time_base);
+                 // TODO: Is av_interleaved_write_frame needed?. Answer: might be needed for mkv but dont use it! it causes frames to be inconsistent, skipping frames and duplicating frames.
+                 // TODO: av_interleaved_write_frame might be needed for cfr, or always for flv
+@@ -198,6 +198,7 @@ void gsr_encoder_receive_packets(gsr_encoder *self, AVCodecContext *codec_contex
+                 if(ret >= 0)
+                     gsr_av_format_context_mark_packet_written(recording_destination->format_context);
+                 if(ret < 0) {
++                    recording_destination->write_failed = true;
+                     char error_buffer[AV_ERROR_MAX_STRING_SIZE];
+                     if(av_strerror(ret, error_buffer, sizeof(error_buffer)) < 0)
+                         snprintf(error_buffer, sizeof(error_buffer), "Unknown error");
+@@ -245,6 +246,7 @@ size_t gsr_encoder_add_recording_destination(gsr_encoder *self, AVCodecContext *
+     recording_destination->has_received_keyframe = false;
+     recording_destination->first_frame_ts_filepath = NULL;
+     recording_destination->first_frame_ts_written = false;
++    recording_destination->write_failed = false;
+ 
+     ++self->recording_destination_id_counter;
+     ++self->num_recording_destinations;
+@@ -258,12 +260,12 @@ bool gsr_encoder_remove_recording_destination(gsr_encoder *self, size_t id) {
+     pthread_mutex_lock(&self->file_write_mutex);
+     for(size_t i = 0; i < self->num_recording_destinations; ++i) {
+         if(self->recording_destinations[i].id == id) {
++            found = !self->recording_destinations[i].write_failed;
+             free(self->recording_destinations[i].first_frame_ts_filepath);
+             self->recording_destinations[i].first_frame_ts_filepath = NULL;
+             self->recording_destinations[i].first_frame_ts_written = false;
+             self->recording_destinations[i] = self->recording_destinations[self->num_recording_destinations - 1];
+             --self->num_recording_destinations;
+-            found = true;
+             break;
+         }
+     }
+diff --git a/src/pipewire_audio.c b/src/pipewire_audio.c
+index 105d634..d755494 100644
+--- a/src/pipewire_audio.c
++++ b/src/pipewire_audio.c
+@@ -197,10 +197,14 @@ static void gsr_pipewire_audio_create_link(gsr_pipewire_audio *self, const gsr_p
+         if(output_node->type != requested_link->output_type)
+             continue;
+ 
+-        if(requested_link->output_type == GSR_PIPEWIRE_AUDIO_NODE_TYPE_STREAM_OUTPUT && !gsr_pipewire_audio_node_is_application(output_node))
+-            continue;
++        const bool remainder = requested_link->num_outputs == 1
++            && strcmp(requested_link->outputs[0].name, "__shadowless_unassigned__") == 0;
++        if(requested_link->output_type == GSR_PIPEWIRE_AUDIO_NODE_TYPE_STREAM_OUTPUT) {
++            if(remainder ? (output_node->is_application || output_node->is_virtual) : !gsr_pipewire_audio_node_is_application(output_node))
++                continue;
++        }
+ 
+-        const bool requested_link_matches_app = requested_link_matches_name_case_insensitive_any_type(self, requested_link, output_node->name);
++        const bool requested_link_matches_app = remainder || requested_link_matches_name_case_insensitive_any_type(self, requested_link, output_node->name);
+         if(requested_link->inverted) {
+             if(requested_link_matches_app)
+                 continue;
+@@ -461,13 +465,35 @@ static void on_node_info_cb(void *data, const struct pw_node_info *info) {
+     const bool is_application = spa_dict_lookup(info->props, PW_KEY_APP_ID) != NULL
+         || spa_dict_lookup(info->props, PW_KEY_APP_NAME) != NULL
+         || spa_dict_lookup(info->props, PW_KEY_APP_PROCESS_BINARY) != NULL
+-        || (media_class && strcmp(media_class, "Stream/Output/Audio") == 0);
++        || ((!getenv("SHADOWLESS_DYNAMIC_AUDIO") || strcmp(getenv("SHADOWLESS_DYNAMIC_AUDIO"), "1") != 0)
++            && media_class && strcmp(media_class, "Stream/Output/Audio") == 0);
+ 
+     gsr_pipewire_audio_node *existing_node = gsr_pipewire_audio_get_node_by_id(self, node_binding->node_id);
+     if(existing_node) {
+-        existing_node->is_virtual = is_virtual;
+-        if(is_application)
+-            existing_node->is_application = true;
++        const bool name_changed = strcmp(existing_node->name, node_name) != 0;
++        if(name_changed || existing_node->is_virtual != is_virtual || (!existing_node->is_application && is_application)) {
++            /* Retire only our private recording links when identity/classification changes. */
++            for(size_t i = 0; i < self->num_requested_links; ++i) {
++                const gsr_pipewire_audio_requested_link *request = &self->requested_links[i];
++                const gsr_pipewire_audio_node_type type = request->input_type == GSR_PIPEWIRE_AUDIO_LINK_INPUT_TYPE_STREAM
++                    ? GSR_PIPEWIRE_AUDIO_NODE_TYPE_STREAM_INPUT : GSR_PIPEWIRE_AUDIO_NODE_TYPE_SINK_OR_SOURCE;
++                const gsr_pipewire_audio_node *input = gsr_pipewire_audio_get_node_by_name_case_insensitive(self, request->input_name, type);
++                if(!input) continue;
++                for(size_t j = 0; j < self->num_links; ++j) {
++                    if(self->links[j].output_node_id == existing_node->id && self->links[j].input_node_id == input->id)
++                        pw_registry_destroy(self->registry, self->links[j].id);
++                }
++            }
++            if(name_changed) {
++                char *name_copy = strdup(node_name);
++                if(!name_copy) return;
++                free(existing_node->name);
++                existing_node->name = name_copy;
++            }
++            existing_node->is_virtual = is_virtual;
++            if(is_application) existing_node->is_application = true;
++            gsr_pipewire_audio_create_links(self);
++        }
+     } else {
+         gsr_pipewire_audio_add_node(self, node_binding->node_id, node_name, GSR_PIPEWIRE_AUDIO_NODE_TYPE_STREAM_OUTPUT, is_virtual, is_application);
+     }
+diff --git a/src/recorder/audio_capture.c b/src/recorder/audio_capture.c
+index 378d593..85eb1e0 100644
+--- a/src/recorder/audio_capture.c
++++ b/src/recorder/audio_capture.c
+@@ -224,6 +224,9 @@ static void* audio_device_thread(void *userdata) {
+     const int sample_rate = track->codec_context->sample_rate;
+     const double frame_duration_seconds = (double)frame_size / (double)sample_rate;
+     const int64_t frame_duration_us = llround(frame_duration_seconds * 1000000.0);
++    /* A source discovered after the recording started begins at its capture-clock offset (see recorder_register_app) instead of
++       being padded with silence from the start of the recording. Its pts are shifted by the same amount. */
++    const int64_t initial_samples = track->initial_frames * (int64_t)frame_size;
+ 
+     const enum AVSampleFormat sound_device_sample_format = audio_format_to_sample_format(audio_codec_context_get_audio_format(track->codec_context));
+     gsr_audio_resampler resampler;
+@@ -264,13 +267,13 @@ static void* audio_device_thread(void *userdata) {
+         // sounds like a stutter and it's especially noticeable at the start of the recording when the audio device
+         // hasn't started to deliver audio at a stable rate yet, which repeats the first audio frame multiple times.
+         const double num_expected_samples = (this_audio_frame_time - gsr_recording_clock_get_start_time(clock)) * sample_rate;
+-        const int64_t num_missing_samples = (int64_t)floor(num_expected_samples) - gsr_audio_resampler_get_num_output_samples(&resampler);
++        const int64_t num_missing_samples = (int64_t)floor(num_expected_samples) - initial_samples - gsr_audio_resampler_get_num_output_samples(&resampler);
+         const int64_t num_missing_frames = audio_device_get_num_missing_frames(num_missing_samples, frame_size, got_audio_data, has_sound_device);
+         if(!audio_device_write_silence(&resampler, self->empty_audio, frame_size, num_missing_frames))
+             break;
+ 
+         if(got_audio_data) {
+-            const double num_excess_samples = gsr_audio_resampler_get_num_output_samples(&resampler) - num_expected_samples;
++            const double num_excess_samples = (double)(gsr_audio_resampler_get_num_output_samples(&resampler) + initial_samples) - num_expected_samples;
+             gsr_audio_resampler_compensate_drift(&resampler, num_excess_samples);
+             const bool drop_audio = num_excess_samples >= frame_size * AUDIO_MAX_EXCESS_FRAMES;
+             if(!drop_audio && !gsr_audio_resampler_write(&resampler, sound_buffer, frame_size))
+@@ -315,7 +318,7 @@ static void* amix_thread(void *userdata) {
+     while(atomic_load(self->running)) {
+         pthread_mutex_lock(&self->filter_mutex);
+         for(size_t i = 0; i < self->num_tracks; ++i) {
+-            gsr_audio_track *track = &self->tracks[i];
++            gsr_audio_track *track = self->tracks[i];
+             if(!track->sink)
+                 continue;
+ 
+@@ -347,7 +350,8 @@ void gsr_audio_capture_deinit(gsr_audio_capture *self) {
+     gsr_audio_capture_join_threads(self);
+ 
+     for(size_t i = 0; i < self->num_tracks; ++i) {
+-        gsr_audio_track_deinit(&self->tracks[i]);
++        gsr_audio_track_deinit(self->tracks[i]);
++        free(self->tracks[i]);
+     }
+ 
+     if(self->tracks) {
+@@ -369,24 +373,18 @@ void gsr_audio_capture_deinit(gsr_audio_capture *self) {
+ }
+ 
+ bool gsr_audio_capture_add_track(gsr_audio_capture *self, const gsr_audio_track *track) {
+-    if(!gsr_array_ensure_capacity((void**)&self->tracks, self->num_tracks, &self->capacity_tracks, sizeof(gsr_audio_track)))
++    if(!gsr_array_ensure_capacity((void**)&self->tracks, self->num_tracks, &self->capacity_tracks, sizeof(gsr_audio_track*)))
+         return false;
+ 
+-    self->tracks[self->num_tracks] = *track;
++    gsr_audio_track *allocated = malloc(sizeof(*allocated));
++    if(!allocated) return false;
++    *allocated = *track;
++    self->tracks[self->num_tracks] = allocated;
+     ++self->num_tracks;
+     return true;
+ }
+ 
+-int gsr_audio_capture_start(gsr_audio_capture *self, int audio_max_frame_size, bool uses_amix) {
+-    const size_t audio_buffer_size = audio_max_frame_size * 4 * 2; /* max 4 bytes/sample, 2 channels */
+-    self->empty_audio = calloc(1, audio_buffer_size);
+-    if(!self->empty_audio) {
+-        gsr_log(GSR_LOG_LEVEL_ERROR, "failed to create empty audio");
+-        return GSR_ERROR_GENERIC;
+-    }
+-
+-    for(size_t i = 0; i < self->num_tracks; ++i) {
+-        gsr_audio_track *track = &self->tracks[i];
++int gsr_audio_capture_start_track(gsr_audio_capture *self, gsr_audio_track *track) {
+         for(size_t j = 0; j < track->num_audio_devices; ++j) {
+             gsr_audio_device_capture *device = &track->audio_devices[j];
+             device->thread_userdata.audio_capture = self;
+@@ -398,6 +396,20 @@ int gsr_audio_capture_start(gsr_audio_capture *self, int audio_max_frame_size, b
+             }
+             device->thread_created = true;
+         }
++    return GSR_ERROR_OK;
++}
++
++int gsr_audio_capture_start(gsr_audio_capture *self, int audio_max_frame_size, bool uses_amix) {
++    const size_t audio_buffer_size = audio_max_frame_size * 4 * 2; /* max 4 bytes/sample, 2 channels */
++    self->empty_audio = calloc(1, audio_buffer_size);
++    if(!self->empty_audio) {
++        gsr_log(GSR_LOG_LEVEL_ERROR, "failed to create empty audio");
++        return GSR_ERROR_GENERIC;
++    }
++
++    for(size_t i = 0; i < self->num_tracks; ++i) {
++        if(gsr_audio_capture_start_track(self, self->tracks[i]) != GSR_ERROR_OK)
++            return GSR_ERROR_GENERIC;
+     }
+ 
+     if(uses_amix) {
+@@ -413,7 +425,7 @@ int gsr_audio_capture_start(gsr_audio_capture *self, int audio_max_frame_size, b
+ 
+ void gsr_audio_capture_join_threads(gsr_audio_capture *self) {
+     for(size_t i = 0; i < self->num_tracks; ++i) {
+-        gsr_audio_track *track = &self->tracks[i];
++        gsr_audio_track *track = self->tracks[i];
+         for(size_t j = 0; j < track->num_audio_devices; ++j) {
+             gsr_audio_device_capture *device = &track->audio_devices[j];
+             if(device->thread_created) {
+@@ -434,7 +446,7 @@ void gsr_audio_capture_flush(gsr_audio_capture *self) {
+ 
+     pthread_mutex_lock(&self->filter_mutex);
+     for(size_t i = 0; i < self->num_tracks; ++i) {
+-        gsr_audio_track *track = &self->tracks[i];
++        gsr_audio_track *track = self->tracks[i];
+         if(!track->codec_context)
+             continue;
+ 
+@@ -507,17 +519,24 @@ int gsr_audio_track_init_device_inputs(gsr_audio_track *self, const gsr_merged_a
+ }
+ 
+ #ifdef GSR_APP_AUDIO
+-int gsr_audio_track_init_application_input(gsr_audio_track *self, const gsr_merged_audio_inputs *merged_audio_inputs, AVCodecContext *audio_codec_context, int num_channels, double num_audio_frames_shift, gsr_pipewire_audio *pipewire_audio) {
+-    const int alloc_result = audio_track_alloc_devices(self, 1);
+-    if(alloc_result != GSR_ERROR_OK)
+-        return alloc_result;
+-
+-    gsr_audio_device_capture *device = &self->audio_devices[0];
+-    device->frame = create_audio_frame(audio_codec_context);
+-    if(!device->frame)
+-        return GSR_ERROR_GENERIC;
+-    device->frame->pts = -audio_codec_context->frame_size * num_audio_frames_shift;
+-    ++self->num_audio_devices;
++int gsr_audio_track_init_application_input(gsr_audio_track *self, const gsr_merged_audio_inputs *merged_audio_inputs, AVCodecContext *audio_codec_context, int num_channels, double num_audio_frames_shift, gsr_pipewire_audio *pipewire_audio, AVFilterContext **src_filter_ctx, bool use_amix) {
++    /* Keep devices (especially the mic) separate until PCM gain has been applied. */
++    gsr_audio_input capture_sources[GSR_MAX_AUDIO_SOURCES_PER_TRACK] = {0};
++    const size_t num_sources = gsr_audio_inputs_num_capture_sources(merged_audio_inputs);
++    if(num_sources > GSR_MAX_AUDIO_SOURCES_PER_TRACK) return GSR_ERROR_GENERIC;
++    size_t num_devices = 0;
++    for(size_t i = 0; i < merged_audio_inputs->num_items; ++i) {
++        if(merged_audio_inputs->items[i].type == GSR_AUDIO_INPUT_TYPE_DEVICE)
++            capture_sources[num_devices++] = merged_audio_inputs->items[i];
++    }
++    gsr_merged_audio_inputs sources = {0};
++    sources.items = capture_sources;
++    sources.num_items = num_sources;
++    const int init_result = gsr_audio_track_init_device_inputs(self, &sources, audio_codec_context,
++        num_channels, num_audio_frames_shift, src_filter_ctx, use_amix);
++    if(init_result != GSR_ERROR_OK) return init_result;
++    gsr_audio_device_capture *device = &self->audio_devices[num_devices];
++    device->audio_input.type = GSR_AUDIO_INPUT_TYPE_APPLICATION;
+ 
+     char random_str[8];
+     if(!generate_random_characters_standard_alphabet(random_str, sizeof(random_str))) {
+@@ -533,24 +552,17 @@ int gsr_audio_track_init_application_input(gsr_audio_track *self, const gsr_merg
+         return GSR_ERROR_GENERIC;
+     }
+ 
+-    const char **audio_devices_sources = calloc(merged_audio_inputs->num_items, sizeof(const char*));
+     const char **app_names = calloc(merged_audio_inputs->num_items, sizeof(const char*));
+-    if(!audio_devices_sources || !app_names) {
+-        free(audio_devices_sources);
+-        free(app_names);
++    if(!app_names) {
+         gsr_log(GSR_LOG_LEVEL_ERROR, "failed to allocate application audio names");
+         return GSR_ERROR_GENERIC;
+     }
+ 
+-    size_t num_audio_devices_sources = 0;
+     size_t num_app_names = 0;
+     bool app_audio_inverted = false;
+     for(size_t i = 0; i < merged_audio_inputs->num_items; ++i) {
+         const gsr_audio_input *audio_input = &merged_audio_inputs->items[i];
+-        if(audio_input->type == GSR_AUDIO_INPUT_TYPE_DEVICE) {
+-            audio_devices_sources[num_audio_devices_sources] = audio_input->name;
+-            ++num_audio_devices_sources;
+-        } else if(audio_input->type == GSR_AUDIO_INPUT_TYPE_APPLICATION) {
++        if(audio_input->type == GSR_AUDIO_INPUT_TYPE_APPLICATION) {
+             app_names[num_app_names] = audio_input->name;
+             ++num_app_names;
+             app_audio_inverted = audio_input->inverted;
+@@ -558,12 +570,6 @@ int gsr_audio_track_init_application_input(gsr_audio_track *self, const gsr_merg
+     }
+ 
+     int result = GSR_ERROR_OK;
+-    if(num_audio_devices_sources > 0) {
+-        if(!gsr_pipewire_audio_add_link_from_sources_to_stream(pipewire_audio, audio_devices_sources, num_audio_devices_sources, combined_sink_name)) {
+-            gsr_log(GSR_LOG_LEVEL_ERROR, "failed to add application audio link");
+-            result = GSR_ERROR_GENERIC;
+-        }
+-    }
+ 
+     if(result == GSR_ERROR_OK) {
+         const bool link_added = app_audio_inverted
+@@ -575,7 +581,6 @@ int gsr_audio_track_init_application_input(gsr_audio_track *self, const gsr_merg
+         }
+     }
+ 
+-    free(audio_devices_sources);
+     free(app_names);
+     return result;
+ }
+diff --git a/src/recorder/audio_input.c b/src/recorder/audio_input.c
+index bbfb9bd..73bc417 100644
+--- a/src/recorder/audio_input.c
++++ b/src/recorder/audio_input.c
+@@ -253,19 +253,19 @@ bool gsr_audio_inputs_has_app_audio(const gsr_merged_audio_inputs *self) {
+     return false;
+ }
+ 
+-/* Should use amix if more than 1 audio device and 0 application audio, merged */
+-bool gsr_audio_inputs_should_use_amix(const gsr_merged_audio_inputs *self) {
+-    int num_audio_devices = 0;
+-    int num_app_audio = 0;
+-
++/* Application nodes share one private recording stream; device inputs remain independent. */
++size_t gsr_audio_inputs_num_capture_sources(const gsr_merged_audio_inputs *self) {
++    size_t devices = 0;
++    bool applications = false;
+     for(size_t i = 0; i < self->num_items; ++i) {
+-        if(self->items[i].type == GSR_AUDIO_INPUT_TYPE_DEVICE)
+-            ++num_audio_devices;
+-        else if(self->items[i].type == GSR_AUDIO_INPUT_TYPE_APPLICATION)
+-            ++num_app_audio;
++        if(self->items[i].type == GSR_AUDIO_INPUT_TYPE_DEVICE) ++devices;
++        else applications = true;
+     }
++    return devices + (applications ? 1 : 0);
++}
+ 
+-    return num_audio_devices > 1 && num_app_audio == 0;
++bool gsr_audio_inputs_should_use_amix(const gsr_merged_audio_inputs *self) {
++    return gsr_audio_inputs_num_capture_sources(self) > 1;
+ }
+ 
+ bool gsr_audio_input_tracks_has_app_audio(const gsr_audio_input_tracks *self) {
+diff --git a/src/recorder/muxer.c b/src/recorder/muxer.c
+index b4b853e..b96c764 100644
+--- a/src/recorder/muxer.c
++++ b/src/recorder/muxer.c
+@@ -1,5 +1,7 @@
+ #include "../../include/recorder/muxer.h"
+ #include "../../include/recorder/audio_codec.h"
++#include "../../include/recorder/dynamic_audio.h"
++#include "../../include/recorder/audio_spool.h"
+ #include "../../include/recorder/video_codec.h"
+ #include "../../include/ffmpeg_utils.h"
+ #include "../../include/utils.h"
+@@ -8,8 +10,10 @@
+ #include <string.h>
+ #include <stdlib.h>
+ #include <stdio.h>
++#include <unistd.h>
+ 
+ #include <libavutil/opt.h>
++#include <libavutil/time.h>
+ #include <libavutil/mastering_display_metadata.h>
+ 
+ static void gsr_recording_output_deinit(gsr_recording_output *self) {
+@@ -188,7 +192,7 @@ bool gsr_recording_output_start(gsr_recording_output *self, const char *filename
+     }
+ 
+     for(size_t i = 0; i < audio_capture->num_tracks; ++i) {
+-        const gsr_audio_track *audio_track = &audio_capture->tracks[i];
++        const gsr_audio_track *audio_track = audio_capture->tracks[i];
+         AVStream *audio_stream = create_stream(av_format_context, audio_track->codec_context);
+         if(!audio_stream) {
+             gsr_recording_output_deinit(self);
+@@ -246,7 +250,7 @@ bool gsr_recording_output_start(gsr_recording_output *self, const char *filename
+ bool gsr_recording_output_stop(gsr_recording_output *self) {
+     bool trailer_written = true;
+     if(gsr_av_format_context_write_trailer(self->av_format_context) != 0) {
+-        //trailer_written = false;
++        trailer_written = false;
+     }
+ 
+     const bool closed = avio_close(self->av_format_context->pb) == 0;
+@@ -298,7 +302,7 @@ bool gsr_create_new_recording_filepath_from_timestamp(char *filepath, size_t fil
+ 
+ gsr_recording_audio_stream* gsr_recording_output_get_audio_stream_by_index(gsr_recording_output *self, int stream_index) {
+     for(size_t i = 0; i < self->num_audio_streams; ++i) {
+-        if(self->audio_streams[i].stream->index == stream_index)
++        if(self->audio_streams[i].audio_track->stream_index == stream_index)
+             return &self->audio_streams[i];
+     }
+     return NULL;
+diff --git a/src/recorder/recorder.c b/src/recorder/recorder.c
+index 2a146db..22f9e0c 100644
+--- a/src/recorder/recorder.c
++++ b/src/recorder/recorder.c
+@@ -18,6 +18,9 @@
+ #include "../../include/utils.h"
+ #include "../../include/ffmpeg_utils.h"
+ #include "../../include/log.h"
++#include "../../include/json.h"
++#include "../../include/recorder/dynamic_audio.h"
++#include "../../include/recorder/audio_spool.h"
+ 
+ #include <string.h>
+ #include <stdlib.h>
+@@ -45,6 +48,17 @@
+ #define GSR_REPLAY_RECORDING_REQUEST_START 2
+ #define GSR_REPLAY_RECORDING_REQUEST_STOP 3
+ 
++typedef struct {
++    pthread_t thread;
++    atomic_int finished;
++    bool success;
++    char filepath[PATH_MAX], directory[64];
++    char paths[GSR_MAX_DYNAMIC_AUDIO_TRACKS][PATH_MAX];
++    char names[GSR_MAX_DYNAMIC_AUDIO_TRACKS][GSR_AUDIO_TRACK_NAME_MAX_SIZE];
++    size_t count;
++    int64_t origin_us;
++} gsr_audio_finalizer;
++
+ struct gsr_recorder {
+     gsr_recorder_settings settings;
+     gsr_recorder_callbacks callbacks;
+@@ -60,6 +74,17 @@ struct gsr_recorder {
+     double target_fps;
+     bool uses_amix;
+     bool audio_only;
++    bool dynamic_audio;
++    bool audio_started;
++    double next_audio_discovery;
++    struct recorder_audio_discovery *audio_discovery;
++    char spool_directory[64];
++    gsr_audio_finalizer *audio_finalizer;
++    struct { char path[PATH_MAX]; AVFormatContext *format; size_t destination; gsr_audio_track *track; } spools[GSR_MAX_DYNAMIC_AUDIO_TRACKS];
++    size_t num_spools;
++    bool spooling;
++    bool spool_failed;
++    int64_t recording_origin_us;
+     bool hdr;
+     bool low_power;
+     vec2i video_size;
+@@ -324,7 +349,7 @@ static int recorder_setup_audio_track(gsr_recorder *self, const gsr_merged_audio
+         return GSR_ERROR_GENERIC;
+ 
+     AVStream *audio_stream = NULL;
+-    if(!self->settings.is_replaying) {
++    if(!self->settings.is_replaying && !(self->dynamic_audio && gsr_audio_inputs_has_app_audio(merged_audio_inputs))) {
+         audio_stream = create_stream(self->av_format_context, audio_track->codec_context);
+         if(!audio_stream)
+             return GSR_ERROR_GENERIC;
+@@ -351,14 +376,15 @@ static int recorder_setup_audio_track(gsr_recorder *self, const gsr_merged_audio
+     const int num_channels = audio_track->codec_context->ch_layout.nb_channels;
+     #endif
+ 
++    const size_t num_capture_sources = gsr_audio_inputs_num_capture_sources(merged_audio_inputs);
+     AVFilterContext *src_filter_ctx[GSR_MAX_AUDIO_SOURCES_PER_TRACK];
+     if(use_amix) {
+-        if(merged_audio_inputs->num_items > GSR_MAX_AUDIO_SOURCES_PER_TRACK) {
++        if(num_capture_sources > GSR_MAX_AUDIO_SOURCES_PER_TRACK) {
+             gsr_log(GSR_LOG_LEVEL_ERROR, "too many audio sources for one audio track, the maximum is %d", GSR_MAX_AUDIO_SOURCES_PER_TRACK);
+             return GSR_ERROR_GENERIC;
+         }
+ 
+-        if(gsr_audio_init_filter_graph(audio_track->codec_context, &audio_track->graph, &audio_track->sink, src_filter_ctx, merged_audio_inputs->num_items) < 0) {
++        if(gsr_audio_init_filter_graph(audio_track->codec_context, &audio_track->graph, &audio_track->sink, src_filter_ctx, num_capture_sources) < 0) {
+             gsr_log(GSR_LOG_LEVEL_ERROR, "failed to create audio filter");
+             return GSR_ERROR_GENERIC;
+         }
+@@ -372,9 +398,8 @@ static int recorder_setup_audio_track(gsr_recorder *self, const gsr_merged_audio
+     audio_track->pts = -audio_track->codec_context->frame_size * num_audio_frames_shift;
+ 
+     if(gsr_audio_inputs_has_app_audio(merged_audio_inputs)) {
+-        assert(!use_amix);
+ #ifdef GSR_APP_AUDIO
+-        return gsr_audio_track_init_application_input(audio_track, merged_audio_inputs, audio_track->codec_context, num_channels, num_audio_frames_shift, self->pipewire_audio);
++        return gsr_audio_track_init_application_input(audio_track, merged_audio_inputs, audio_track->codec_context, num_channels, num_audio_frames_shift, self->pipewire_audio, src_filter_ctx, use_amix);
+ #else
+         return GSR_ERROR_UNSUPPORTED;
+ #endif
+@@ -383,6 +408,288 @@ static int recorder_setup_audio_track(gsr_recorder *self, const gsr_merged_audio
+     return gsr_audio_track_init_device_inputs(audio_track, merged_audio_inputs, audio_track->codec_context, num_channels, num_audio_frames_shift, src_filter_ctx, use_amix);
+ }
+ 
++static bool recorder_start_audio_spool(gsr_recorder *self, gsr_audio_track *track) {
++    if(!track->dynamic_source || !self->spooling) return true;
++    if(self->num_spools >= GSR_MAX_DYNAMIC_AUDIO_TRACKS) return false;
++    const size_t n = self->num_spools;
++    snprintf(self->spools[n].path, sizeof(self->spools[n].path), "%s/%zu.mkv", self->spool_directory, n);
++    AVFormatContext *format = NULL;
++    avformat_alloc_output_context2(&format, NULL, "matroska", self->spools[n].path);
++    if(!format) return false;
++    format->avoid_negative_ts = AVFMT_AVOID_NEG_TS_DISABLED;
++    AVStream *stream = create_stream(format, track->codec_context);
++    if(!stream || avcodec_parameters_from_context(stream->codecpar, track->codec_context) < 0
++            || avio_open(&format->pb, self->spools[n].path, AVIO_FLAG_WRITE) < 0
++            || avformat_write_header(format, NULL) < 0) {
++        if(format->pb) avio_closep(&format->pb);
++        avformat_free_context(format);
++        return false;
++    }
++    size_t destination = gsr_encoder_add_recording_destination(&self->encoder, track->codec_context,
++        format, stream, GSR_RECORDING_FIRST_PTS_CAPTURE_START);
++    if(destination == (size_t)-1) { avio_closep(&format->pb); avformat_free_context(format); return false; }
++    self->spools[n].format = format;
++    self->spools[n].destination = destination;
++    self->spools[n].track = track;
++    ++self->num_spools;
++    return true;
++}
++
++static bool recorder_begin_audio_spools(gsr_recorder *self) {
++    if(!self->dynamic_audio) return true;
++    snprintf(self->spool_directory, sizeof(self->spool_directory), "/tmp/shadowless-audio-XXXXXX");
++    if(!mkdtemp(self->spool_directory)) return false;
++    self->spooling = true;
++    self->spool_failed = false;
++    self->num_spools = 0;
++    for(size_t i = 0; i < self->audio_capture.num_tracks; ++i)
++        if(!recorder_start_audio_spool(self, self->audio_capture.tracks[i])) { self->spool_failed = true; return false; }
++    return true;
++}
++
++static void* recorder_finalize_audio_thread(void *userdata) {
++    gsr_audio_finalizer *job = userdata;
++    const char *paths[GSR_MAX_DYNAMIC_AUDIO_TRACKS], *names[GSR_MAX_DYNAMIC_AUDIO_TRACKS];
++    for(size_t i = 0; i < job->count; ++i) { paths[i] = job->paths[i]; names[i] = job->names[i]; }
++    job->success = gsr_audio_spools_finalize(job->filepath, paths, names, job->count, job->origin_us);
++    if(job->success) {
++        for(size_t i = 0; i < job->count; ++i) unlink(paths[i]);
++        rmdir(job->directory);
++    } else {
++        gsr_log(GSR_LOG_LEVEL_ERROR, "dynamic audio finalization failed; retained recording '%s' and stems '%s'", job->filepath, job->directory);
++    }
++    atomic_store(&job->finished, 1);
++    return NULL;
++}
++
++static bool recorder_poll_audio_finalizer(gsr_recorder *self, bool wait, bool notify) {
++    gsr_audio_finalizer *job = self->audio_finalizer;
++    if(!job || (!wait && !atomic_load(&job->finished))) return true;
++    pthread_join(job->thread, NULL);
++    const bool success = job->success;
++    if(notify && self->callbacks.recording_stopped) {
++        if(success) gsr_log(GSR_LOG_LEVEL_INFO, "Stopped recording");
++        self->callbacks.recording_stopped(success ? job->filepath : NULL, self->callbacks.userdata);
++    }
++    free(job);
++    self->audio_finalizer = NULL;
++    return success;
++}
++
++static bool recorder_finish_audio_spools(gsr_recorder *self, const char *filepath) {
++    if(!self->dynamic_audio || !self->spooling) return true;
++    bool success = !self->spool_failed;
++    gsr_audio_finalizer *job = calloc(1, sizeof(*job));
++    if(!job) success = false;
++    for(size_t i = 0; i < self->num_spools; ++i) {
++        if(!gsr_encoder_remove_recording_destination(&self->encoder, self->spools[i].destination)) {
++            self->spool_failed = true;
++            success = false;
++        }
++        if(av_write_trailer(self->spools[i].format) < 0) success = false;
++        if(avio_closep(&self->spools[i].format->pb) < 0) success = false;
++        avformat_free_context(self->spools[i].format);
++        self->spools[i].format = NULL;
++        if(job) {
++            snprintf(job->paths[i], sizeof(job->paths[i]), "%s", self->spools[i].path);
++            snprintf(job->names[i], sizeof(job->names[i]), "%s", self->spools[i].track->name);
++        }
++    }
++    self->spooling = false;
++    if(job) {
++        snprintf(job->filepath, sizeof(job->filepath), "%s", filepath);
++        snprintf(job->directory, sizeof(job->directory), "%s", self->spool_directory);
++        job->count = self->num_spools;
++        job->origin_us = self->recording_origin_us;
++        atomic_init(&job->finished, 0);
++        if(success && pthread_create(&job->thread, NULL, recorder_finalize_audio_thread, job) != 0) success = false;
++    }
++    if(success) self->audio_finalizer = job;
++    else {
++        free(job);
++        gsr_log(GSR_LOG_LEVEL_ERROR, "dynamic audio finalization failed; retained recording '%s' and stems '%s'", filepath, self->spool_directory);
++    }
++    self->num_spools = 0;
++    return success;
++}
++
++#ifdef GSR_APP_AUDIO
++static void recorder_update_app_choice(gsr_audio_track *track) {
++    bool game = false, included = true;
++    const char *initial_game = getenv("SHADOWLESS_GAME_AUDIO_APP");
++    if(initial_game && strcasecmp(initial_game, track->application_name) == 0) game = true;
++    const char *path = getenv("SHADOWLESS_AUDIO_APPS_FILE");
++    FILE *file = path ? fopen(path, "rb") : NULL;
++    if(file) {
++        char data[65537];
++        const size_t len = fread(data, 1, sizeof(data)-1, file);
++        const bool complete = !ferror(file) && feof(file);
++        fclose(file);
++        if(complete) {
++            data[len] = '\0';
++            sj_Reader reader = sj_reader(data, len);
++            sj_Value root = sj_read(&reader), key, value;
++            char escaped[GSR_AUDIO_INPUT_NAME_MAX_SIZE * 6 + 1];
++            gsr_json_escape_string(escaped, sizeof(escaped), track->application_name);
++            while(root.type == SJ_OBJECT && sj_iter_object(&reader, root, &key, &value)) {
++                if(!gsr_json_string_equals(&key, escaped) || value.type != SJ_OBJECT) continue;
++                sj_Value property, setting;
++                while(sj_iter_object(&reader, value, &property, &setting)) {
++                    if(setting.type != SJ_BOOL) continue;
++                    const bool enabled = setting.end-setting.start == 4 && memcmp(setting.start, "true", 4) == 0;
++                    if(gsr_json_string_equals(&property, "game")) game = enabled;
++                    if(gsr_json_string_equals(&property, "included")) included = enabled;
++                }
++                break;
++            }
++        }
++    }
++    atomic_store(&track->game, game);
++    track->included = included;
++    if(track->application_name[0])
++        snprintf(track->name, sizeof(track->name), "%s%s: %s", game ? "Game" : "App", included ? "" : " (off)", track->application_name);
++}
++
++typedef struct { char names[GSR_MAX_DYNAMIC_AUDIO_APPS][GSR_AUDIO_INPUT_NAME_MAX_SIZE]; size_t count; bool overflow; } recorder_app_snapshot;
++static bool recorder_copy_app(const char *name, void *userdata) {
++    recorder_app_snapshot *snapshot = userdata;
++    if(snapshot->count >= GSR_MAX_DYNAMIC_AUDIO_APPS || strlen(name) >= GSR_AUDIO_INPUT_NAME_MAX_SIZE) { snapshot->overflow = true; return false; }
++    snprintf(snapshot->names[snapshot->count++], GSR_AUDIO_INPUT_NAME_MAX_SIZE, "%s", name);
++    return true;
++}
++
++/* One unpublished track at a time. The worker never touches live tracks, the
++   encoder, spools or filter_mutex, including while waiting on Pulse/PipeWire. */
++typedef struct recorder_audio_discovery {
++    pthread_t thread;
++    atomic_bool finished;
++    gsr_recorder *recorder;
++    recorder_app_snapshot known;
++    size_t num_tracks;
++    gsr_audio_track track;
++    bool prepared;
++    int result;
++} recorder_audio_discovery;
++
++static int recorder_prepare_app(gsr_recorder *self, const char *name, int stream_index, gsr_audio_track *track) {
++    gsr_audio_input input = {.type = GSR_AUDIO_INPUT_TYPE_APPLICATION};
++    snprintf(input.name, sizeof(input.name), "%s", name);
++    gsr_merged_audio_inputs merged = {.items = &input, .num_items = 1};
++    snprintf(merged.track_name, sizeof(merged.track_name), "App: %s", input.name);
++    const int result = recorder_setup_audio_track(self, &merged, stream_index, track);
++    if(result != GSR_ERROR_OK) return result;
++    track->dynamic_source = true;
++    snprintf(track->application_name, sizeof(track->application_name), "%s", input.name);
++    atomic_init(&track->game, false);
++    recorder_update_app_choice(track);
++    return GSR_ERROR_OK;
++}
++
++static int recorder_register_app(gsr_recorder *self, gsr_audio_track *track) {
++    if(self->audio_started) {
++        const double elapsed = gsr_recording_clock_get_time(self->recording_clock) - self->record_start_time;
++        track->initial_frames = (int64_t)(fmax(0.0, elapsed) * track->codec_context->sample_rate / track->codec_context->frame_size);
++        const int64_t shift = track->initial_frames * track->codec_context->frame_size;
++        track->pts += shift;
++        for(size_t j = 0; j < track->num_audio_devices; ++j) track->audio_devices[j].frame->pts += shift;
++    }
++    /* No PipeWire calls under this lock. Replay snapshots run on this same
++       capture thread and therefore only observe fully registered tracks. */
++    gsr_audio_capture_lock_filter(&self->audio_capture);
++    const bool added = gsr_audio_capture_add_track(&self->audio_capture, track);
++    gsr_audio_track *stored = added ? self->audio_capture.tracks[self->audio_capture.num_tracks-1] : NULL;
++    gsr_audio_capture_unlock_filter(&self->audio_capture);
++    if(!stored) return GSR_ERROR_GENERIC;
++    memset(track, 0, sizeof(*track)); /* ownership transferred even if startup fails */
++    if(!recorder_start_audio_spool(self, stored)) { self->spool_failed = true; return GSR_ERROR_GENERIC; }
++    if(self->audio_started && gsr_audio_capture_start_track(&self->audio_capture, stored) != GSR_ERROR_OK) return GSR_ERROR_GENERIC;
++    char escaped[GSR_AUDIO_INPUT_NAME_MAX_SIZE * 6 + 1];
++    gsr_json_escape_string(escaped, sizeof(escaped), stored->application_name);
++    gsr_log(GSR_LOG_LEVEL_INFO, "shadowless-audio-app: {\"name\":\"%s\",\"game\":%s}", escaped, atomic_load(&stored->game) ? "true" : "false");
++    return GSR_ERROR_OK;
++}
++
++static int recorder_find_app(gsr_recorder *self, const recorder_app_snapshot *known, size_t num_tracks, gsr_audio_track *track, bool *prepared) {
++    recorder_app_snapshot snapshot = {0};
++    gsr_pipewire_audio_for_each_app(self->pipewire_audio, recorder_copy_app, &snapshot);
++    if(snapshot.overflow) { gsr_log(GSR_LOG_LEVEL_ERROR, "dynamic application audio capacity exceeded"); return GSR_ERROR_GENERIC; }
++    for(size_t n = 0; n < snapshot.count; ++n) {
++        bool exists = false;
++        for(size_t i = 0; i < known->count; ++i)
++            if(strcasecmp(known->names[i], snapshot.names[n]) == 0) { exists = true; break; }
++        if(exists) continue;
++        if(known->count >= GSR_MAX_DYNAMIC_AUDIO_APPS || num_tracks >= GSR_MAX_DYNAMIC_AUDIO_TRACKS) {
++            gsr_log(GSR_LOG_LEVEL_ERROR, "dynamic application audio reached the session limit of %d applications; capture stopped to avoid losing sources", GSR_MAX_DYNAMIC_AUDIO_APPS);
++            return GSR_ERROR_GENERIC;
++        }
++        const int result = recorder_prepare_app(self, snapshot.names[n], num_tracks + 1, track);
++        *prepared = result == GSR_ERROR_OK;
++        return result;
++    }
++    return GSR_ERROR_OK;
++}
++
++static void* recorder_discover_audio_thread(void *userdata) {
++    recorder_audio_discovery *job = userdata;
++    job->result = recorder_find_app(job->recorder, &job->known, job->num_tracks, &job->track, &job->prepared);
++    atomic_store(&job->finished, true);
++    return NULL;
++}
++
++static void recorder_join_audio_discovery(gsr_recorder *self) {
++    recorder_audio_discovery *job = self->audio_discovery;
++    if(!job) return;
++    pthread_join(job->thread, NULL);
++    gsr_audio_track_deinit(&job->track);
++    free(job);
++    self->audio_discovery = NULL;
++}
++
++static int recorder_discover_audio(gsr_recorder *self) {
++    if(!self->dynamic_audio) return GSR_ERROR_OK;
++    if(self->audio_discovery) {
++        recorder_audio_discovery *job = self->audio_discovery;
++        if(!atomic_load(&job->finished)) return GSR_ERROR_OK;
++        pthread_join(job->thread, NULL);
++        int result = job->result;
++        if(result == GSR_ERROR_OK && job->prepared) result = recorder_register_app(self, &job->track);
++        gsr_audio_track_deinit(&job->track);
++        free(job);
++        self->audio_discovery = NULL;
++        if(result != GSR_ERROR_OK) return result;
++    }
++    recorder_app_snapshot known = {0};
++    for(size_t i = 0; i < self->audio_capture.num_tracks; ++i) {
++        gsr_audio_track *track = self->audio_capture.tracks[i];
++        if(track->application_name[0]) {
++            recorder_copy_app(track->application_name, &known);
++            recorder_update_app_choice(track);
++        }
++    }
++    if(self->audio_started) {
++        recorder_audio_discovery *job = calloc(1, sizeof(*job));
++        if(!job) return GSR_ERROR_GENERIC;
++        job->recorder = self;
++        job->known = known;
++        job->num_tracks = self->audio_capture.num_tracks;
++        atomic_init(&job->finished, false);
++        if(pthread_create(&job->thread, NULL, recorder_discover_audio_thread, job) != 0) { free(job); return GSR_ERROR_GENERIC; }
++        self->audio_discovery = job;
++        return GSR_ERROR_OK;
++    }
++    /* Initial devices are opened before capture begins. */
++    for(;;) {
++        gsr_audio_track track = {0};
++        bool prepared = false;
++        int result = recorder_find_app(self, &known, self->audio_capture.num_tracks, &track, &prepared);
++        if(result == GSR_ERROR_OK && prepared) result = recorder_register_app(self, &track);
++        gsr_audio_track_deinit(&track);
++        if(result != GSR_ERROR_OK || !prepared) return result;
++        recorder_copy_app(self->audio_capture.tracks[self->audio_capture.num_tracks-1]->application_name, &known);
++    }
++}
++#endif
++
+ static int recorder_setup_audio(gsr_recorder *self) {
+     if(gsr_audio_capture_init(&self->audio_capture, &self->encoder, self->recording_clock, &self->running) != GSR_ERROR_OK)
+         return GSR_ERROR_GENERIC;
+@@ -390,7 +697,16 @@ static int recorder_setup_audio(gsr_recorder *self) {
+     int audio_stream_index = self->audio_only ? 0 : GSR_VIDEO_STREAM_INDEX + 1;
+     for(size_t i = 0; i < self->audio_input_tracks->num_items; ++i) {
+         gsr_audio_track audio_track;
+-        const int audio_track_result = recorder_setup_audio_track(self, &self->audio_input_tracks->items[i], audio_stream_index, &audio_track);
++        gsr_merged_audio_inputs merged = self->audio_input_tracks->items[i];
++        gsr_audio_input remainder = {.type = GSR_AUDIO_INPUT_TYPE_APPLICATION};
++        if(self->dynamic_audio && strcmp(merged.track_name, "Microphone") != 0) {
++            snprintf(remainder.name, sizeof(remainder.name), "__shadowless_unassigned__");
++            merged.items = &remainder; merged.num_items = 1;
++            snprintf(merged.track_name, sizeof(merged.track_name), "PC (other)");
++        }
++        const int audio_track_result = recorder_setup_audio_track(self, &merged, audio_stream_index, &audio_track);
++        audio_track.dynamic_source = self->dynamic_audio && strcmp(merged.track_name, "PC (other)") == 0;
++        atomic_init(&audio_track.game, false);
+         if(audio_track_result != GSR_ERROR_OK) {
+             gsr_audio_track_deinit(&audio_track);
+             return audio_track_result;
+@@ -407,6 +723,11 @@ static int recorder_setup_audio(gsr_recorder *self) {
+             self->audio_max_frame_size = audio_track.codec_context->frame_size;
+     }
+ 
++#ifdef GSR_APP_AUDIO
++    if(self->dynamic_audio && recorder_discover_audio(self) != GSR_ERROR_OK) return GSR_ERROR_GENERIC;
++#endif
++    if(self->dynamic_audio && !self->settings.is_replaying && !recorder_begin_audio_spools(self)) return GSR_ERROR_GENERIC;
++
+     return GSR_ERROR_OK;
+ }
+ 
+@@ -447,6 +768,7 @@ gsr_recorder* gsr_recorder_create(const gsr_recorder_params *params, const gsr_r
+     self->capture_sources = params->capture_sources;
+     self->audio_input_tracks = params->audio_input_tracks;
+     self->audio_only = params->capture_sources->num_items == 0;
++    self->dynamic_audio = getenv("SHADOWLESS_DYNAMIC_AUDIO") && strcmp(getenv("SHADOWLESS_DYNAMIC_AUDIO"), "1") == 0;
+     atomic_init(&self->running, 1);
+     atomic_init(&self->toggle_pause, 0);
+     atomic_init(&self->set_paused_request, GSR_SET_PAUSED_REQUEST_NONE);
+@@ -735,6 +1057,17 @@ static void recorder_apply_pause_toggle(gsr_recorder *self) {
+     }
+ }
+ 
++static void recorder_snapshot_recording_origin(gsr_recorder *self) {
++    pthread_mutex_lock(&self->encoder.file_write_mutex);
++    for(size_t i = 0; i < self->encoder.num_recording_destinations; ++i) {
++        const gsr_encoder_recording_destination *destination = &self->encoder.recording_destinations[i];
++        if(destination->format_context == self->replay_recording_output.av_format_context
++                && destination->codec_context == self->video_codec_context && destination->first_pts >= 0)
++            self->recording_origin_us = av_rescale_q(destination->first_pts, self->video_codec_context->time_base, AV_TIME_BASE_Q);
++    }
++    pthread_mutex_unlock(&self->encoder.file_write_mutex);
++}
++
+ static void recorder_apply_replay_recording_toggle(gsr_recorder *self) {
+     const int request = atomic_exchange(&self->replay_recording_request, GSR_REPLAY_RECORDING_REQUEST_NONE);
+     if(request == GSR_REPLAY_RECORDING_REQUEST_NONE)
+@@ -755,11 +1088,24 @@ static void recorder_apply_replay_recording_toggle(gsr_recorder *self) {
+     if(new_replay_recording_state == self->replay_recording)
+         return;
+ 
++    if(new_replay_recording_state && self->audio_finalizer) {
++        if(self->callbacks.recording_started) self->callbacks.recording_started(NULL, self->callbacks.userdata);
++        return;
++    }
+     if(new_replay_recording_state) {
+         gsr_audio_capture_lock_filter(&self->audio_capture);
+         self->num_replay_recording_items = 0;
+         const bool filepath_created = gsr_create_new_recording_filepath_from_timestamp(self->replay_recording_filepath, sizeof(self->replay_recording_filepath), self->settings.replay_recording_directory, "Video", self->file_extension, self->settings.date_folders);
+-        if(filepath_created && gsr_recording_output_start(&self->replay_recording_output, self->replay_recording_filepath, &self->settings, self->video_codec_context, &self->audio_capture, self->hdr, self->video_sources)) {
++        gsr_audio_capture recording_audio = {0};
++        gsr_audio_track *fixed_tracks[GSR_MAX_DYNAMIC_AUDIO_TRACKS];
++        for(size_t i = 0; self->dynamic_audio && i < self->audio_capture.num_tracks; ++i) {
++            if(!self->audio_capture.tracks[i]->dynamic_source)
++                fixed_tracks[recording_audio.num_tracks++] = self->audio_capture.tracks[i];
++        }
++        recording_audio.tracks = self->dynamic_audio ? fixed_tracks : self->audio_capture.tracks;
++        if(!self->dynamic_audio) recording_audio.num_tracks = self->audio_capture.num_tracks;
++        self->recording_origin_us = 0;
++        if(filepath_created && recorder_begin_audio_spools(self) && gsr_recording_output_start(&self->replay_recording_output, self->replay_recording_filepath, &self->settings, self->video_codec_context, &recording_audio, self->hdr, self->video_sources)) {
+             const size_t video_recording_destination_id = gsr_encoder_add_recording_destination(&self->encoder, self->video_codec_context, self->replay_recording_output.av_format_context, self->replay_recording_output.video_stream, GSR_RECORDING_FIRST_PTS_NEXT_KEYFRAME);
+             if(self->settings.write_first_frame_ts && video_recording_destination_id != (size_t)-1) {
+                 char ts_filepath[PATH_MAX + 4];
+@@ -788,21 +1134,29 @@ static void recorder_apply_replay_recording_toggle(gsr_recorder *self) {
+             if(self->callbacks.recording_started)
+                 self->callbacks.recording_started(self->replay_recording_filepath, self->callbacks.userdata);
+         } else {
++            if(self->spooling) {
++                self->spool_failed = true;
++                recorder_finish_audio_spools(self, self->replay_recording_filepath);
++            }
+             if(self->callbacks.recording_started)
+                 self->callbacks.recording_started(NULL, self->callbacks.userdata);
+         }
+         gsr_audio_capture_unlock_filter(&self->audio_capture);
+     } else if(self->replay_recording_output.av_format_context) {
++        recorder_snapshot_recording_origin(self);
+         for(size_t i = 0; i < self->num_replay_recording_items; ++i) {
+-            gsr_encoder_remove_recording_destination(&self->encoder, self->replay_recording_items[i]);
++            if(!gsr_encoder_remove_recording_destination(&self->encoder, self->replay_recording_items[i])) self->spool_failed = true;
+         }
+         self->num_replay_recording_items = 0;
+ 
+-        if(gsr_recording_output_stop(&self->replay_recording_output)) {
++        const bool base_saved = gsr_recording_output_stop(&self->replay_recording_output);
++        if(!base_saved) self->spool_failed = true;
++        const bool stems_saved = recorder_finish_audio_spools(self, self->replay_recording_filepath);
++        if(base_saved && stems_saved && !self->audio_finalizer) {
+             gsr_log(GSR_LOG_LEVEL_INFO, "Stopped recording");
+             if(self->callbacks.recording_stopped)
+                 self->callbacks.recording_stopped(self->replay_recording_filepath, self->callbacks.userdata);
+-        } else {
++        } else if(!base_saved || !stems_saved) {
+             if(self->callbacks.recording_stopped)
+                 self->callbacks.recording_stopped(NULL, self->callbacks.userdata);
+         }
+@@ -900,6 +1254,8 @@ int gsr_recorder_run(gsr_recorder *self) {
+         return GSR_ERROR_GENERIC;
+     }
+ 
++    self->audio_started = true;
++
+     // Set update_fps to 24 to test if duplicate/delayed frames cause video/audio desync or too fast/slow video.
+     //const double update_fps = fps + 190;
+     self->should_stop_error = false;
+@@ -937,8 +1293,15 @@ int gsr_recorder_run(gsr_recorder *self) {
+     }
+ 
+     while(atomic_load(&self->running)) {
++#ifdef GSR_APP_AUDIO
++        if(self->dynamic_audio && clock_get_monotonic_seconds() >= self->next_audio_discovery) {
++            self->next_audio_discovery = clock_get_monotonic_seconds() + 0.10;
++            if(recorder_discover_audio(self) != GSR_ERROR_OK) { self->should_stop_error = true; break; }
++        }
++#endif
+         recorder_tick_video(self);
+         recorder_apply_pause_toggle(self);
++        recorder_poll_audio_finalizer(self, false, true);
+         recorder_apply_replay_recording_toggle(self);
+         recorder_poll_replay_save(self);
+         recorder_sleep_until_next_frame(self);
+@@ -958,6 +1321,9 @@ static void gsr_recorder_flush_video(gsr_recorder *self) {
+ 
+ static void gsr_recorder_stop_recording(gsr_recorder *self) {
+     atomic_store(&self->running, 0);
++#ifdef GSR_APP_AUDIO
++    recorder_join_audio_discovery(self);
++#endif
+ 
+     bool final_replay_save_result = false;
+     const char *final_replay_save_output_filepath = NULL;
+@@ -974,34 +1340,61 @@ static void gsr_recorder_stop_recording(gsr_recorder *self) {
+     gsr_audio_capture_flush(&self->audio_capture);
+ 
+     if(self->replay_recording_output.av_format_context) {
++        recorder_snapshot_recording_origin(self);
+         for(size_t i = 0; i < self->num_replay_recording_items; ++i) {
+-            gsr_encoder_remove_recording_destination(&self->encoder, self->replay_recording_items[i]);
++            if(!gsr_encoder_remove_recording_destination(&self->encoder, self->replay_recording_items[i])) self->spool_failed = true;
+         }
+         self->num_replay_recording_items = 0;
+ 
+-        if(gsr_recording_output_stop(&self->replay_recording_output)) {
++        const bool base_saved = gsr_recording_output_stop(&self->replay_recording_output);
++        if(!base_saved) self->spool_failed = true;
++        const bool stems_saved = recorder_finish_audio_spools(self, self->replay_recording_filepath);
++        if(base_saved && stems_saved && !self->audio_finalizer) {
+             gsr_log(GSR_LOG_LEVEL_INFO, "Stopped recording");
+             if(self->callbacks.recording_stopped)
+                 self->callbacks.recording_stopped(self->replay_recording_filepath, self->callbacks.userdata);
+-        } else {
++        } else if(!base_saved || !stems_saved) {
+             if(self->callbacks.recording_stopped)
+                 self->callbacks.recording_stopped(NULL, self->callbacks.userdata);
+         }
+     }
+ 
+-    // TODO: Replace this with start_recording_create_steams
+-    if(!self->settings.is_replaying && gsr_av_format_context_write_trailer(self->av_format_context) != 0) {
+-        //fprintf(stderr, "Failed to write trailer\n");
+-    }
++    recorder_poll_audio_finalizer(self, true, true);
+ 
+-    if(!self->settings.is_replaying && self->callbacks.recording_stopped)
+-        self->callbacks.recording_stopped(self->settings.filename, self->callbacks.userdata);
++    if(!self->settings.is_replaying) {
++        if(self->dynamic_audio) {
++            pthread_mutex_lock(&self->encoder.file_write_mutex);
++            for(size_t i = 0; i < self->encoder.num_recording_destinations; ++i) {
++                const gsr_encoder_recording_destination *destination = &self->encoder.recording_destinations[i];
++                if(destination->format_context == self->av_format_context && destination->write_failed)
++                    self->spool_failed = true;
++            }
++            pthread_mutex_unlock(&self->encoder.file_write_mutex);
++        }
++        bool saved = gsr_av_format_context_write_trailer(self->av_format_context) == 0;
++        if(self->dynamic_audio) {
++            if(avio_closep(&self->av_format_context->pb) < 0) saved = false;
++            if(!saved) self->spool_failed = true;
++            saved = recorder_finish_audio_spools(self, self->settings.filename) && saved;
++            saved = recorder_poll_audio_finalizer(self, true, false) && saved;
++        }
++        if(self->callbacks.recording_stopped)
++            self->callbacks.recording_stopped(saved ? self->settings.filename : NULL, self->callbacks.userdata);
++    }
+ }
+ 
+ void gsr_recorder_destroy(gsr_recorder *self, bool exiting) {
+     if(!self)
+         return;
+ 
++#ifdef GSR_APP_AUDIO
++    recorder_join_audio_discovery(self);
++#endif
++    if(self->spooling) {
++        self->spool_failed = true;
++        recorder_finish_audio_spools(self, self->settings.filename);
++    }
++    recorder_poll_audio_finalizer(self, true, false);
+     gsr_audio_capture_deinit(&self->audio_capture);
+     gsr_plugins_deinit(&self->plugins);
+ 
+diff --git a/src/recorder/replay_save.c b/src/recorder/replay_save.c
+index ce54a5d..dc7d2f7 100644
+--- a/src/recorder/replay_save.c
++++ b/src/recorder/replay_save.c
+@@ -1,6 +1,7 @@
+ #include "../../include/recorder/replay_save.h"
+ #include "../../include/ffmpeg_utils.h"
+ #include "../../include/log.h"
++#include "../../include/recorder/dynamic_audio.h"
+ 
+ #include <string.h>
+ #include <stdlib.h>
+@@ -86,13 +87,23 @@ static void* replay_save_thread(void *userdata) {
+             stream = recording_start_audio->stream;
+             codec_context = audio_track->codec_context;
+ 
+-            const gsr_audio_pts_offset *audio_pts_offset = &self->audio_pts_offsets[av_packet.stream_index - 1];
+-            assert(audio_pts_offset->stream_index == av_packet.stream_index);
++            /* Capture stream indices are sparse when sources arrive late, so look the offset up by stable stream index. */
++            const gsr_audio_pts_offset *audio_pts_offset = NULL;
++            for(size_t i = 0; i < self->num_audio_pts_offsets; ++i) {
++                if(self->audio_pts_offsets[i].stream_index == av_packet.stream_index)
++                    audio_pts_offset = &self->audio_pts_offsets[i];
++            }
++            if(!audio_pts_offset) {
++                gsr_log(GSR_LOG_LEVEL_ERROR, "gsr_replay_save: no pts offset for audio stream index: %d", av_packet.stream_index);
++                free(replay_packet_data);
++                success = false;
++                break;
++            }
+             av_packet.pts -= audio_pts_offset->pts_offset;
+             av_packet.dts -= audio_pts_offset->pts_offset;
+         }
+ 
+-        //av_packet.stream_index = stream->index;
++        av_packet.stream_index = stream->index;
+         av_packet_rescale_ts(&av_packet, codec_context->time_base, stream->time_base);
+ 
+         const int ret = av_write_frame(self->recording_output.av_format_context, &av_packet);
+@@ -160,9 +171,9 @@ bool gsr_replay_save_start(gsr_replay_save *self, AVCodecContext *video_codec_co
+     }
+ 
+     for(size_t i = 0; i < audio_capture->num_tracks; ++i) {
+-        const gsr_audio_track *audio_track = &audio_capture->tracks[i];
+-        const gsr_replay_buffer_iterator audio_start_iterator = gsr_replay_buffer_find_keyframe(self->cloned_replay_buffer, self->video_start_iterator, audio_track->stream_index, false);
+-        const int64_t audio_pts_offset = audio_start_iterator.packet_index == (size_t)-1 ? 0 : gsr_replay_buffer_iterator_get_packet(self->cloned_replay_buffer, audio_start_iterator)->pts;
++        const gsr_audio_track *audio_track = audio_capture->tracks[i];
++        const int64_t audio_pts_offset = gsr_dynamic_audio_origin(self->video_pts_offset,
++            video_codec_context->time_base, audio_track->codec_context->time_base);
+         self->audio_pts_offsets[i].pts_offset = audio_pts_offset;
+         self->audio_pts_offsets[i].stream_index = audio_track->stream_index;
+         ++self->num_audio_pts_offsets;
+diff --git a/src/replay_buffer/replay_buffer.c b/src/replay_buffer/replay_buffer.c
+index 2f7db54..0cda224 100644
+--- a/src/replay_buffer/replay_buffer.c
++++ b/src/replay_buffer/replay_buffer.c
+@@ -9,6 +9,7 @@ gsr_replay_buffer* gsr_replay_buffer_create(gsr_replay_storage replay_storage, c
+     switch(replay_storage) {
+         case GSR_REPLAY_STORAGE_RAM:
+             replay_buffer = gsr_replay_buffer_ram_create(replay_buffer_num_packets);
++            if(replay_buffer) ((gsr_replay_buffer_ram*)replay_buffer)->max_duration = replay_buffer_time;
+             break;
+         case GSR_REPLAY_STORAGE_DISK:
+             replay_buffer = gsr_replay_buffer_disk_create(replay_directory, replay_buffer_time);
+diff --git a/src/replay_buffer/replay_buffer_ram.c b/src/replay_buffer/replay_buffer_ram.c
+index a148a20..af12208 100644
+--- a/src/replay_buffer/replay_buffer_ram.c
++++ b/src/replay_buffer/replay_buffer_ram.c
+@@ -53,7 +53,7 @@ static void gsr_av_packet_ram_unref(gsr_av_packet_ram *self) {
+ 
+ static void gsr_replay_buffer_ram_destroy(gsr_replay_buffer *replay_buffer) {
+     gsr_replay_buffer_ram *self = (gsr_replay_buffer_ram*)replay_buffer;
+-    for(size_t i = 0; i < self->num_packets; ++i) {
++    for(size_t i = 0; i < self->capacity_num_packets; ++i) {
+         if(self->packets[i]) {
+             gsr_av_packet_ram_unref(self->packets[i]);
+             self->packets[i] = NULL;
+@@ -92,6 +92,14 @@ static bool gsr_replay_buffer_ram_append(gsr_replay_buffer *replay_buffer, const
+     if(self->num_packets > self->capacity_num_packets)
+         self->num_packets = self->capacity_num_packets;
+ 
++    /* Capacity covers the maximum source count; time still bounds actual retention. */
++    while(self->max_duration > 0.0 && self->num_packets > 1) {
++        const size_t oldest = (self->index + self->capacity_num_packets - self->num_packets) % self->capacity_num_packets;
++        if(self->packets[oldest]->timestamp >= timestamp - self->max_duration) break;
++        gsr_av_packet_ram_unref(self->packets[oldest]);
++        self->packets[oldest] = NULL;
++        --self->num_packets;
++    }
+     return true;
+ }
+ 
+@@ -110,12 +118,7 @@ static void gsr_replay_buffer_ram_clear(gsr_replay_buffer *replay_buffer) {
+ static gsr_av_packet_ram* gsr_replay_buffer_ram_get_packet_at_index(gsr_replay_buffer *replay_buffer, size_t index) {
+     gsr_replay_buffer_ram *self = (gsr_replay_buffer_ram*)replay_buffer;
+     assert(index < self->num_packets);
+-    size_t start_index = 0;
+-    if(self->num_packets < self->capacity_num_packets)
+-        start_index = self->num_packets - self->index;
+-    else
+-        start_index = self->index;
+-
++    const size_t start_index = (self->index + self->capacity_num_packets - self->num_packets) % self->capacity_num_packets;
+     const size_t offset = (start_index + index) % self->capacity_num_packets;
+     return self->packets[offset];
+ }
+@@ -140,6 +143,7 @@ static gsr_replay_buffer* gsr_replay_buffer_ram_clone(gsr_replay_buffer *replay_
+ 
+     destination->capacity_num_packets = self->capacity_num_packets;
+     destination->index = self->index;
++    destination->max_duration = self->max_duration;
+     destination->packets = calloc(destination->capacity_num_packets, sizeof(gsr_av_packet_ram*));
+     if(!destination->packets) {
+         free(destination);
+@@ -148,7 +152,8 @@ static gsr_replay_buffer* gsr_replay_buffer_ram_clone(gsr_replay_buffer *replay_
+ 
+     destination->num_packets = self->num_packets;
+     for(size_t i = 0; i < destination->num_packets; ++i) {
+-        destination->packets[i] = gsr_av_packet_ram_ref(self->packets[i]);
++        const size_t index = (self->index + self->capacity_num_packets - self->num_packets + i) % self->capacity_num_packets;
++        destination->packets[index] = gsr_av_packet_ram_ref(self->packets[index]);
+     }
+ 
+     return (gsr_replay_buffer*)destination;
+-- 
+2.56.1
+

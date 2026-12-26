@@ -1,0 +1,661 @@
+From 6b665f7706e1d6bab383d819ea2293217997d339 Mon Sep 17 00:00:00 2001
+From: Shadowless <engine@shadowless.invalid>
+Date: Wed, 9 Dec 2026 23:33:10 -0500
+Subject: [PATCH 300/303] Verify dynamic PipeWire links and bound audio server
+ waits
+
+---
+ include/pipewire_audio.h |   7 ++
+ src/pipewire_audio.c     | 253 ++++++++++++++++++++++++++++++++-------
+ src/sound.c              |  81 +++++++++----
+ 3 files changed, 276 insertions(+), 65 deletions(-)
+
+diff --git a/include/pipewire_audio.h b/include/pipewire_audio.h
+index 377a393..f4dbe91 100644
+--- a/include/pipewire_audio.h
++++ b/include/pipewire_audio.h
+@@ -20,6 +20,8 @@ typedef struct {
+     char *name;
+     gsr_pipewire_audio_node_type type;
+     bool is_virtual;
++    double missing_route_since;
++    bool route_failure_reported;
+     bool is_application; /* The node has application properties (application.id, application.name or application.process.binary), so it's an application and not a device or a module stream */
+ } gsr_pipewire_audio_node;
+ 
+@@ -78,6 +80,8 @@ typedef struct {
+     struct pw_registry *registry;
+     struct spa_hook registry_listener;
+     int server_version_sync;
++    bool core_failed;
++    bool core_sync_done;
+ 
+     struct pw_proxy *metadata_proxy;
+     struct spa_hook metadata_listener;
+@@ -111,6 +115,8 @@ typedef struct {
+     char **overflow_apps;
+     size_t num_overflow_apps, overflow_apps_capacity;
+     size_t num_active_stems;
++    uint64_t route_failures;
++    bool overflow_limit_reported;
+     bool dynamic_audio;
+     bool running;
+ } gsr_pipewire_audio;
+@@ -176,6 +182,7 @@ bool gsr_pipewire_audio_add_link_from_sources_to_sink(gsr_pipewire_audio *self,
+ 
+ /* A private dynamic stream is staged until the recorder can commit its track. */
+ bool gsr_pipewire_audio_stage_route(gsr_pipewire_audio *self, gsr_dynamic_audio_route route, const char *app, const char *input);
++uint64_t gsr_pipewire_audio_route_failures(gsr_pipewire_audio *self, bool check_pending);
+ void gsr_pipewire_audio_activate_route(gsr_pipewire_audio *self, const char *input);
+ void gsr_pipewire_audio_remove_route(gsr_pipewire_audio *self, const char *input);
+ 
+diff --git a/src/pipewire_audio.c b/src/pipewire_audio.c
+index 3a484cd..65bd876 100644
+--- a/src/pipewire_audio.c
++++ b/src/pipewire_audio.c
+@@ -19,14 +19,21 @@ static void on_core_info_cb(void *user_data, const struct pw_core_info *info) {
+ 
+ static void on_core_error_cb(void *user_data, uint32_t id, int seq, int res, const char *message) {
+     gsr_pipewire_audio *self = user_data;
++    if(id == PW_ID_CORE && (res == -EPIPE || res == -ECONNRESET || res == -ENOTCONN) && !self->core_failed) {
++        self->core_failed = true;
++        if(self->dynamic_audio)
++            gsr_log(GSR_LOG_LEVEL_INFO, "shadowless-audio-router-failed: PipeWire connection lost");
++    }
+     //fprintf(stderr, "gsr error: pipewire: error id:%u seq:%d res:%d: %s\n", id, seq, res, message);
+     pw_thread_loop_signal(self->thread_loop, false);
+ }
+ 
+ static void on_core_done_cb(void *user_data, uint32_t id, int seq) {
+     gsr_pipewire_audio *self = user_data;
+-    if(id == PW_ID_CORE && self->server_version_sync == seq)
++    if(id == PW_ID_CORE && self->server_version_sync == seq) {
++        self->core_sync_done = true;
+         pw_thread_loop_signal(self->thread_loop, false);
++    }
+ }
+ 
+ static const struct pw_core_events core_events = {
+@@ -165,50 +172,120 @@ static size_t gsr_pipewire_get_node_output_ports(gsr_pipewire_audio *self, const
+     return num_desired_links;
+ }
+ 
++typedef struct {
++    struct spa_hook proxy_listener, link_listener;
++    bool bound, established, rejected;
++    uint32_t id;
++} gsr_pipewire_audio_link_state;
++
++static void owned_link_bound(void *userdata, uint32_t id) {
++    gsr_pipewire_audio_link_state *state = userdata;
++    state->bound = true;
++    state->id = id;
++}
++
++static void owned_link_removed(void *userdata) {
++    gsr_pipewire_audio_link_state *state = userdata;
++    state->rejected = true;
++}
++
++static void owned_link_error(void *userdata, int seq, int res, const char *message) {
++    (void)seq;
++    (void)res;
++    (void)message;
++    owned_link_removed(userdata);
++}
++
++static void owned_link_info(void *userdata, const struct pw_link_info *info) {
++    gsr_pipewire_audio_link_state *state = userdata;
++    if(info->state <= PW_LINK_STATE_UNLINKED)
++        state->rejected = true;
++    state->established = info->state >= PW_LINK_STATE_PAUSED;
++}
++
++static const struct pw_proxy_events owned_proxy_events = {
++    PW_VERSION_PROXY_EVENTS,
++    .bound = owned_link_bound,
++    .removed = owned_link_removed,
++    .error = owned_link_error,
++};
++
++static const struct pw_link_events owned_link_events = {
++    PW_VERSION_LINK_EVENTS,
++    .info = owned_link_info,
++};
++
+ typedef struct gsr_pipewire_audio_owned_link {
+     struct pw_proxy *proxy;
+     uint32_t output_port_id, input_port_id;
+     uint32_t output_node_id, input_node_id;
++    gsr_pipewire_audio_link_state *state;
++    double attempted_at;
+ } gsr_pipewire_audio_owned_link;
+ 
+ static void gsr_pipewire_audio_remove_owned_link(gsr_pipewire_audio *self, size_t index) {
+-    pw_proxy_destroy(self->owned_links[index].proxy);
++    gsr_pipewire_audio_owned_link *link = &self->owned_links[index];
++    if(link->state) {
++        spa_hook_remove(&link->state->link_listener);
++        spa_hook_remove(&link->state->proxy_listener);
++    }
++    if(link->proxy)
++        pw_proxy_destroy(link->proxy);
+     self->owned_links[index] = self->owned_links[--self->num_owned_links];
+ }
+ 
+ static struct pw_proxy* gsr_pipewire_audio_new_link(gsr_pipewire_audio *self,
+-    const gsr_pipewire_audio_port *output_port, const gsr_pipewire_audio_port *input_port) {
++    const gsr_pipewire_audio_port *output_port, const gsr_pipewire_audio_port *input_port, size_t user_data_size) {
+     struct pw_properties *props = pw_properties_new(NULL, NULL);
+     if(!props)
+         return NULL;
+     pw_properties_setf(props, PW_KEY_LINK_OUTPUT_PORT, "%u", output_port->id);
+     pw_properties_setf(props, PW_KEY_LINK_INPUT_PORT, "%u", input_port->id);
+-    struct pw_proxy *proxy = pw_core_create_object(self->core, "link-factory", PW_TYPE_INTERFACE_Link, PW_VERSION_LINK, &props->dict, 0);
++    struct pw_proxy *proxy = pw_core_create_object(self->core, "link-factory", PW_TYPE_INTERFACE_Link, PW_VERSION_LINK, &props->dict, user_data_size);
+     pw_properties_free(props);
+     return proxy;
+ }
+ 
+ static void gsr_pipewire_audio_establish_link(gsr_pipewire_audio *self, const gsr_pipewire_audio_port *output_port,
+     const gsr_pipewire_audio_port *input_port) {
+-    gsr_pipewire_audio_new_link(self, output_port, input_port);
++    gsr_pipewire_audio_new_link(self, output_port, input_port, 0);
+ }
+ 
+-static void gsr_pipewire_audio_establish_owned_link(gsr_pipewire_audio *self, const gsr_pipewire_audio_port *output,
++static bool owned_link_ready(const gsr_pipewire_audio_link_state *state) {
++    return state && state->bound && state->established && !state->rejected;
++}
++
++static bool gsr_pipewire_audio_establish_owned_link(gsr_pipewire_audio *self, const gsr_pipewire_audio_port *output,
+     const gsr_pipewire_audio_port *input) {
+-    /* Count pending links too: registry notifications can arrive after several reconciliation calls. */
++    const double now = clock_get_monotonic_seconds();
+     for(size_t i = 0; i < self->num_owned_links; ++i) {
+-        if(self->owned_links[i].output_port_id == output->id && self->owned_links[i].input_port_id == input->id)
+-            return;
++        const gsr_pipewire_audio_owned_link *link = &self->owned_links[i];
++        if(link->output_port_id != output->id || link->input_port_id != input->id)
++            continue;
++        if(owned_link_ready(link->state))
++            return true;
++        /* Allow negotiation first. A rejected or stalled proxy must be recreated. */
++        const double retry_seconds = !link->state || link->state->rejected ? 0.5 : 2.0;
++        if(now - link->attempted_at < retry_seconds || link->attempted_at == 0.0)
++            return false;
++        gsr_pipewire_audio_remove_owned_link(self, i);
++        break;
+     }
+     if(!gsr_array_ensure_capacity((void**)&self->owned_links, self->num_owned_links, &self->owned_links_capacity, sizeof(*self->owned_links)))
+-        return;
+-    struct pw_proxy *proxy = gsr_pipewire_audio_new_link(self, output, input);
++        return false;
++    struct pw_proxy *proxy = gsr_pipewire_audio_new_link(self, output, input, sizeof(gsr_pipewire_audio_link_state));
++    gsr_pipewire_audio_link_state *state = NULL;
+     if(proxy) {
+-        self->owned_links[self->num_owned_links++] = (gsr_pipewire_audio_owned_link){
+-            .proxy = proxy, .output_port_id = output->id, .input_port_id = input->id,
+-            .output_node_id = output->node_id, .input_node_id = input->node_id
+-        };
++        state = pw_proxy_get_user_data(proxy);
++        pw_proxy_add_listener(proxy, &state->proxy_listener, &owned_proxy_events, state);
++        pw_link_add_listener((struct pw_link*)proxy, &state->link_listener, &owned_link_events, state);
+     }
++    self->owned_links[self->num_owned_links++] = (gsr_pipewire_audio_owned_link){
++        .proxy = proxy, .output_port_id = output->id, .input_port_id = input->id,
++        .output_node_id = output->node_id, .input_node_id = input->node_id,
++        .state = state, .attempted_at = now
++    };
++    return false;
+ }
+ 
+ static bool gsr_pipewire_audio_should_link(const gsr_pipewire_audio *self,
+@@ -243,6 +320,13 @@ static void gsr_pipewire_audio_report_overflow(gsr_pipewire_audio *self, const c
+         if(strcasecmp(self->overflow_apps[i], name) == 0)
+             return;
+     }
++    if(self->num_overflow_apps >= 256 || strlen(name) >= 256) {
++        if(!self->overflow_limit_reported) {
++            gsr_log(GSR_LOG_LEVEL_INFO, "shadowless-audio-overflow-limit: further identities mixed into the remainder");
++            self->overflow_limit_reported = true;
++        }
++        return;
++    }
+     if(!gsr_array_ensure_capacity((void**)&self->overflow_apps, self->num_overflow_apps, &self->overflow_apps_capacity, sizeof(char*)))
+         return;
+     char *copy = strdup(name);
+@@ -257,34 +341,72 @@ static void gsr_pipewire_audio_report_overflow(gsr_pipewire_audio *self, const c
+     free(escaped);
+ }
+ 
++static void dynamic_route_status(gsr_pipewire_audio *self, gsr_pipewire_audio_node *node, bool ready) {
++    const double now = clock_get_monotonic_seconds();
++    if(ready) {
++        node->missing_route_since = 0.0;
++        node->route_failure_reported = false;
++        return;
++    }
++    if(node->missing_route_since == 0.0)
++        node->missing_route_since = now;
++    if(!node->route_failure_reported && now - node->missing_route_since >= 0.5) {
++        char escaped[256 * 6 + 1];
++        gsr_json_escape_string(escaped, sizeof(escaped), node->name);
++        gsr_log(GSR_LOG_LEVEL_INFO, "shadowless-audio-app-failed: {\"name\":\"%s\",\"reason\":\"route-unavailable\"}", escaped);
++        node->route_failure_reported = true;
++        ++self->route_failures;
++    }
++}
++
+ static void gsr_pipewire_audio_create_link(gsr_pipewire_audio *self, const gsr_pipewire_audio_requested_link *requested_link) {
++    if(!requested_link->active)
++        return;
++    const bool dynamic = requested_link->route != GSR_DYNAMIC_AUDIO_ROUTE_NONE;
+     const gsr_pipewire_audio_node_type requested_link_node_type = requested_link->input_type == GSR_PIPEWIRE_AUDIO_LINK_INPUT_TYPE_STREAM ? GSR_PIPEWIRE_AUDIO_NODE_TYPE_STREAM_INPUT : GSR_PIPEWIRE_AUDIO_NODE_TYPE_SINK_OR_SOURCE;
+     const gsr_pipewire_audio_node *stream_input_node = gsr_pipewire_audio_get_node_by_name_case_insensitive(self, requested_link->input_name, requested_link_node_type);
+-    if(!stream_input_node)
+-        return;
+ 
+     const gsr_pipewire_audio_port *input_fl_port = NULL;
+     const gsr_pipewire_audio_port *input_fr_port = NULL;
+-    gsr_pipewire_get_node_input_port_by_type(self, stream_input_node, requested_link->input_type, &input_fl_port, &input_fr_port);
+-    if(!input_fl_port || !input_fr_port)
++    if(stream_input_node)
++        gsr_pipewire_get_node_input_port_by_type(self, stream_input_node, requested_link->input_type, &input_fl_port, &input_fr_port);
++    if(!dynamic && (!input_fl_port || !input_fr_port))
+         return;
+ 
+     gsr_pipewire_audio_desired_link desired_links[64];
+     for(size_t i = 0; i < self->num_stream_nodes; ++i) {
+-        const gsr_pipewire_audio_node *output_node = &self->stream_nodes[i];
++        gsr_pipewire_audio_node *output_node = &self->stream_nodes[i];
+         if(!gsr_pipewire_audio_should_link(self, requested_link, output_node))
+             continue;
+ 
+-        if(requested_link->route == GSR_DYNAMIC_AUDIO_ROUTE_REMAINDER && output_node->is_application)
+-            gsr_pipewire_audio_report_overflow(self, output_node->name);
+-
+-        const size_t num_desired_links = gsr_pipewire_get_node_output_ports(self, output_node, desired_links, 64, input_fl_port, input_fr_port);
++        const size_t num_desired_links = input_fl_port && input_fr_port
++            ? gsr_pipewire_get_node_output_ports(self, output_node, desired_links, 64, input_fl_port, input_fr_port) : 0;
++        bool ready = num_desired_links > 0;
+         for(size_t j = 0; j < num_desired_links; ++j) {
+-            if(requested_link->route != GSR_DYNAMIC_AUDIO_ROUTE_NONE)
+-                gsr_pipewire_audio_establish_owned_link(self, desired_links[j].output_port, desired_links[j].input_port);
++            if(dynamic)
++                ready &= gsr_pipewire_audio_establish_owned_link(self, desired_links[j].output_port, desired_links[j].input_port);
+             else
+                 gsr_pipewire_audio_establish_link(self, desired_links[j].output_port, desired_links[j].input_port);
+         }
++        if(dynamic)
++            dynamic_route_status(self, output_node, ready);
++    }
++
++    if(requested_link->route == GSR_DYNAMIC_AUDIO_ROUTE_REMAINDER) {
++        for(size_t i = 0; i < self->num_stream_nodes; ++i) {
++            const gsr_pipewire_audio_node *node = &self->stream_nodes[i];
++            if(!gsr_pipewire_audio_node_is_application(node) || !gsr_pipewire_audio_should_link(self, requested_link, node))
++                continue;
++            bool ready = true;
++            for(size_t j = 0; ready && j < self->num_stream_nodes; ++j) {
++                const gsr_pipewire_audio_node *peer = &self->stream_nodes[j];
++                if(peer->missing_route_since > 0.0 && gsr_pipewire_audio_node_is_application(peer) &&
++                        strcasecmp(peer->name, node->name) == 0)
++                    ready = false;
++            }
++            if(ready)
++                gsr_pipewire_audio_report_overflow(self, node->name);
++        }
+     }
+ }
+ 
+@@ -294,6 +416,36 @@ static void gsr_pipewire_audio_create_links(gsr_pipewire_audio *self) {
+     }
+ }
+ 
++static void reconcile_dynamic_links(gsr_pipewire_audio *self) {
++    if(!self->core_failed) {
++        for(size_t i = 0; i < self->num_requested_links; ++i) {
++            if(self->requested_links[i].route != GSR_DYNAMIC_AUDIO_ROUTE_NONE)
++                gsr_pipewire_audio_create_link(self, &self->requested_links[i]);
++        }
++    }
++}
++
++uint64_t gsr_pipewire_audio_route_failures(gsr_pipewire_audio *self, bool check_pending) {
++    pw_thread_loop_lock(self->thread_loop);
++    reconcile_dynamic_links(self);
++    uint64_t failures = self->route_failures;
++    if(check_pending) {
++        failures += self->core_failed;
++        for(size_t i = 0; i < self->num_requested_links; ++i) {
++            const gsr_pipewire_audio_requested_link *request = &self->requested_links[i];
++            if(request->route == GSR_DYNAMIC_AUDIO_ROUTE_NONE)
++                continue;
++            for(size_t j = 0; j < self->num_stream_nodes; ++j) {
++                const gsr_pipewire_audio_node *node = &self->stream_nodes[j];
++                if(node->missing_route_since > 0.0 && gsr_pipewire_audio_should_link(self, request, node))
++                    ++failures;
++            }
++        }
++    }
++    pw_thread_loop_unlock(self->thread_loop);
++    return failures;
++}
++
+ static void gsr_pipewire_audio_create_link_for_default_devices(gsr_pipewire_audio *self, const gsr_pipewire_audio_requested_link *requested_link, gsr_pipewire_audio_requested_type default_device_type) {
+     if(default_device_type == GSR_PIPEWIRE_AUDIO_REQUESTED_TYPE_STANDARD)
+         return;
+@@ -497,6 +649,7 @@ static void gsr_pipewire_audio_add_node(gsr_pipewire_audio *self, uint32_t id, c
+     if(!node_name_copy)
+         return;
+ 
++    self->stream_nodes[self->num_stream_nodes] = (gsr_pipewire_audio_node){0};
+     self->stream_nodes[self->num_stream_nodes].id = id;
+     self->stream_nodes[self->num_stream_nodes].name = node_name_copy;
+     self->stream_nodes[self->num_stream_nodes].type = type;
+@@ -757,7 +910,8 @@ static void registry_event_global_remove(void *data, uint32_t id) {
+     for(size_t i = self->num_owned_links; i-- > 0;) {
+         const gsr_pipewire_audio_owned_link *link = &self->owned_links[i];
+         if(link->output_port_id == id || link->input_port_id == id ||
+-                link->output_node_id == id || link->input_node_id == id)
++                link->output_node_id == id || link->input_node_id == id ||
++                (link->state && link->state->bound && link->state->id == id))
+             gsr_pipewire_audio_remove_owned_link(self, i);
+     }
+     if(gsr_pipewire_audio_remove_node_by_id(self, id)) {
+@@ -782,6 +936,20 @@ static const struct pw_registry_events registry_events = {
+     .global_remove = registry_event_global_remove,
+ };
+ 
++static bool pipewire_sync(gsr_pipewire_audio *self, const struct timespec *deadline) {
++    if(!self->core || self->core_failed)
++        return false;
++    self->core_sync_done = false;
++    self->server_version_sync = pw_core_sync(self->core, PW_ID_CORE, self->server_version_sync);
++    if(self->server_version_sync < 0)
++        return false;
++    while(!self->core_sync_done && !self->core_failed) {
++        if(pw_thread_loop_timed_wait_full(self->thread_loop, deadline) < 0)
++            return false;
++    }
++    return self->core_sync_done && !self->core_failed;
++}
++
+ bool gsr_pipewire_audio_init(gsr_pipewire_audio *self) {
+     memset(self, 0, sizeof(*self));
+     self->running = true;
+@@ -824,13 +992,15 @@ bool gsr_pipewire_audio_init(gsr_pipewire_audio *self) {
+     pw_core_add_listener(self->core, &self->core_listener, &core_events, self);
+ 
+     self->registry = pw_core_get_registry(self->core, PW_VERSION_REGISTRY, 0);
+-    pw_registry_add_listener(self->registry, &self->registry_listener, &registry_events, self);
+-
+-    self->server_version_sync = pw_core_sync(self->core, PW_ID_CORE, self->server_version_sync);
+-    pw_thread_loop_wait(self->thread_loop);
+-
++    if(self->registry)
++        pw_registry_add_listener(self->registry, &self->registry_listener, &registry_events, self);
++    struct timespec deadline;
++    const bool ready = self->registry && pw_thread_loop_get_time(self->thread_loop, &deadline, SPA_NSEC_PER_SEC) >= 0 &&
++        pipewire_sync(self, &deadline);
+     pw_thread_loop_unlock(self->thread_loop);
+-    return true;
++    if(!ready)
++        gsr_pipewire_audio_deinit(self);
++    return ready;
+ }
+ 
+ static gsr_pipewire_audio_link* gsr_pipewire_audio_get_first_link_to_node(gsr_pipewire_audio *self, uint32_t node_id) {
+@@ -844,13 +1014,14 @@ static gsr_pipewire_audio_link* gsr_pipewire_audio_get_first_link_to_node(gsr_pi
+ static void gsr_pipewire_audio_destroy_requested_links(gsr_pipewire_audio *self) {
+     pw_thread_loop_lock(self->thread_loop);
+ 
+-    self->server_version_sync = pw_core_sync(self->core, PW_ID_CORE, self->server_version_sync);
+-    pw_thread_loop_wait(self->thread_loop);
++    struct timespec deadline;
++    const bool ready = self->registry && pw_thread_loop_get_time(self->thread_loop, &deadline, SPA_NSEC_PER_SEC) >= 0 &&
++        pipewire_sync(self, &deadline);
+ 
+     while(self->num_owned_links > 0)
+         gsr_pipewire_audio_remove_owned_link(self, self->num_owned_links - 1);
+ 
+-    for(size_t requested_link_index = 0; requested_link_index < self->num_requested_links; ++requested_link_index) {
++    for(size_t requested_link_index = 0; ready && requested_link_index < self->num_requested_links; ++requested_link_index) {
+         if(self->requested_links[requested_link_index].route != GSR_DYNAMIC_AUDIO_ROUTE_NONE)
+             continue;
+         const gsr_pipewire_audio_node_type requested_link_node_type = self->requested_links[requested_link_index].input_type == GSR_PIPEWIRE_AUDIO_LINK_INPUT_TYPE_STREAM ? GSR_PIPEWIRE_AUDIO_NODE_TYPE_STREAM_INPUT : GSR_PIPEWIRE_AUDIO_NODE_TYPE_SINK_OR_SOURCE;
+@@ -865,10 +1036,10 @@ static void gsr_pipewire_audio_destroy_requested_links(gsr_pipewire_audio *self)
+ 
+             pw_registry_destroy(self->registry, link->id);
+ 
+-            self->server_version_sync = pw_core_sync(self->core, PW_ID_CORE, self->server_version_sync);
+-            pw_thread_loop_wait(self->thread_loop);
+-
+-            usleep(10 * 1000);
++            if(!pipewire_sync(self, &deadline)) {
++                pw_thread_loop_unlock(self->thread_loop);
++                return;
++            }
+         }
+     }
+ 
+@@ -880,7 +1051,7 @@ void gsr_pipewire_audio_deinit(gsr_pipewire_audio *self) {
+ 
+     if(self->thread_loop) {
+         /* We need to manually destroy links first, otherwise the linked audio sources will be paused when closing the program */
+-        gsr_pipewire_audio_destroy_requested_links(self);
++        if(self->core) gsr_pipewire_audio_destroy_requested_links(self);
+         //pw_thread_loop_wait(self->thread_loop);
+         pw_thread_loop_stop(self->thread_loop);
+     }
+diff --git a/src/sound.c b/src/sound.c
+index b552303..d792c08 100644
+--- a/src/sound.c
++++ b/src/sound.c
+@@ -7,6 +7,7 @@
+ #include <string.h>
+ #include <assert.h>
+ #include <pthread.h>
++#include <unistd.h>
+ 
+ #include <pulse/pulseaudio.h>
+ #include <pulse/mainloop.h>
+@@ -156,7 +157,15 @@ static void store_default_devices(pa_context *ctx, const pa_server_info *server_
+         snprintf(handle->default_input_device_name, sizeof(handle->default_input_device_name), "%s", server_info->default_source_name);
+ }
+ 
+-static bool startup_get_default_devices(pa_handle *p, const char *device_name) {
++/* One nonblocking poll, with a monotonic deadline for a silent server. */
++static bool pulse_poll_until(pa_mainloop *loop, double deadline) {
++    if(clock_get_monotonic_seconds() >= deadline || pa_mainloop_iterate(loop, 0, NULL) < 0)
++        return false;
++    usleep(1000);
++    return true;
++}
++
++static bool startup_get_default_devices(pa_handle *p, const char *device_name, double deadline) {
+     pa_operation *pa = pa_context_get_server_info(p->context, store_default_devices, p);
+     while(pa) {
+         pa_operation_state_t state = pa_operation_get_state(pa);
+@@ -167,7 +176,11 @@ static bool startup_get_default_devices(pa_handle *p, const char *device_name) {
+             pa_operation_unref(pa);
+             return false;
+         }
+-        pa_mainloop_iterate(p->mainloop, 1, NULL);
++        if(!pulse_poll_until(p->mainloop, deadline)) {
++            pa_operation_cancel(pa);
++            pa_operation_unref(pa);
++            return false;
++        }
+     }
+ 
+     if(p->default_output_device_name[0] == '\0') {
+@@ -246,7 +259,9 @@ static pa_handle* pa_sound_device_new(const char *server,
+     if (!(p->context = pa_context_new_with_proplist(pa_mainloop_get_api(p->mainloop), p->node_name, p->proplist)))
+         goto fail;
+ 
+-    if (pa_context_connect(p->context, server, PA_CONTEXT_NOFLAGS, NULL) < 0) {
++    const double deadline = clock_get_monotonic_seconds() + 1.0;
++    const pa_context_flags_t flags = device_name[0] ? PA_CONTEXT_NOFLAGS : PA_CONTEXT_NOAUTOSPAWN;
++    if (pa_context_connect(p->context, server, flags, NULL) < 0) {
+         error = pa_context_errno(p->context);
+         goto fail;
+     }
+@@ -262,10 +277,13 @@ static pa_handle* pa_sound_device_new(const char *server,
+             goto fail;
+         }
+ 
+-        pa_mainloop_iterate(p->mainloop, 1, NULL);
++        if(!pulse_poll_until(p->mainloop, deadline)) {
++            error = PA_ERR_TIMEOUT;
++            goto fail;
++        }
+     }
+ 
+-    if(!startup_get_default_devices(p, device_name))
++    if(!startup_get_default_devices(p, device_name, deadline))
+         goto fail;
+ 
+     pa_context_set_subscribe_callback(p->context, subscribe_cb, p);
+@@ -557,10 +575,10 @@ void sound_device_flush(SoundDevice *device) {
+         return;
+ 
+     /* The flush operation should finish immediately, the timeout is to not freeze if pulseaudio is in a bad state */
+-    const double start_time = clock_get_monotonic_seconds();
+-    while(pa_operation_get_state(op) == PA_OPERATION_RUNNING && clock_get_monotonic_seconds() - start_time < 0.1) {
+-        pa_mainloop_iterate(p->mainloop, 1, NULL);
+-    }
++    const double deadline = clock_get_monotonic_seconds() + 0.1;
++    while(pa_operation_get_state(op) == PA_OPERATION_RUNNING && pulse_poll_until(p->mainloop, deadline)) {}
++    if(pa_operation_get_state(op) == PA_OPERATION_RUNNING)
++        pa_operation_cancel(op);
+     pa_operation_unref(op);
+ }
+ 
+@@ -637,15 +655,17 @@ static void get_pulseaudio_default_inputs(gsr_audio_devices *audio_devices) {
+         return;
+ 
+     pa_context *ctx = pa_context_new(pa_mainloop_get_api(main_loop), "gpu-screen-recorder");
+-    if(pa_context_connect(ctx, NULL, PA_CONTEXT_NOFLAGS, NULL) < 0)
++    if(!ctx || pa_context_connect(ctx, NULL, PA_CONTEXT_NOFLAGS, NULL) < 0)
+         goto done;
+ 
+     pa_context_set_state_callback(ctx, pa_state_cb, &pa_ready);
+ 
++    const double deadline = clock_get_monotonic_seconds() + 1.0;
+     for(;;) {
+         // Not ready
+         if(pa_ready == 0) {
+-            pa_mainloop_iterate(main_loop, 1, NULL);
++            if(!pulse_poll_until(main_loop, deadline))
++                break;
+             continue;
+         }
+ 
+@@ -661,14 +681,17 @@ static void get_pulseaudio_default_inputs(gsr_audio_devices *audio_devices) {
+         if(pa_ready == 2 || (state == 1 && pa_op && pa_operation_get_state(pa_op) == PA_OPERATION_DONE))
+             break;
+ 
+-        pa_mainloop_iterate(main_loop, 1, NULL);
++        if(!pulse_poll_until(main_loop, deadline))
++            break;
+     }
+ 
+     done:
+     if(pa_op)
+         pa_operation_unref(pa_op);
+-    pa_context_disconnect(ctx);
+-    pa_context_unref(ctx);
++    if(ctx) {
++        pa_context_disconnect(ctx);
++        pa_context_unref(ctx);
++    }
+     pa_mainloop_free(main_loop);
+ }
+ 
+@@ -687,15 +710,17 @@ void get_pulseaudio_inputs(gsr_audio_devices *audio_devices) {
+         return;
+ 
+     pa_context *ctx = pa_context_new(pa_mainloop_get_api(main_loop), "gpu-screen-recorder");
+-    if(pa_context_connect(ctx, NULL, PA_CONTEXT_NOFLAGS, NULL) < 0)
++    if(!ctx || pa_context_connect(ctx, NULL, PA_CONTEXT_NOFLAGS, NULL) < 0)
+         goto done;
+ 
+     pa_context_set_state_callback(ctx, pa_state_cb, &pa_ready);
+ 
++    const double deadline = clock_get_monotonic_seconds() + 1.0;
+     for(;;) {
+         // Not ready
+         if(pa_ready == 0) {
+-            pa_mainloop_iterate(main_loop, 1, NULL);
++            if(!pulse_poll_until(main_loop, deadline))
++                break;
+             continue;
+         }
+ 
+@@ -711,14 +736,17 @@ void get_pulseaudio_inputs(gsr_audio_devices *audio_devices) {
+         if(pa_ready == 2 || (state == 1 && pa_op && pa_operation_get_state(pa_op) == PA_OPERATION_DONE))
+             break;
+ 
+-        pa_mainloop_iterate(main_loop, 1, NULL);
++        if(!pulse_poll_until(main_loop, deadline))
++            break;
+     }
+ 
+     done:
+     if(pa_op)
+         pa_operation_unref(pa_op);
+-    pa_context_disconnect(ctx);
+-    pa_context_unref(ctx);
++    if(ctx) {
++        pa_context_disconnect(ctx);
++        pa_context_unref(ctx);
++    }
+     pa_mainloop_free(main_loop);
+ }
+ 
+@@ -744,15 +772,17 @@ bool pulseaudio_server_is_pipewire(void) {
+         return is_server_pipewire;
+ 
+     pa_context *ctx = pa_context_new(pa_mainloop_get_api(main_loop), "gpu-screen-recorder");
+-    if(pa_context_connect(ctx, NULL, PA_CONTEXT_NOFLAGS, NULL) < 0)
++    if(!ctx || pa_context_connect(ctx, NULL, PA_CONTEXT_NOFLAGS, NULL) < 0)
+         goto done;
+ 
+     pa_context_set_state_callback(ctx, pa_state_cb, &pa_ready);
+ 
++    const double deadline = clock_get_monotonic_seconds() + 1.0;
+     for(;;) {
+         // Not ready
+         if(pa_ready == 0) {
+-            pa_mainloop_iterate(main_loop, 1, NULL);
++            if(!pulse_poll_until(main_loop, deadline))
++                break;
+             continue;
+         }
+ 
+@@ -768,14 +798,17 @@ bool pulseaudio_server_is_pipewire(void) {
+         if(pa_ready == 2 || (state == 1 && pa_op && pa_operation_get_state(pa_op) == PA_OPERATION_DONE))
+             break;
+ 
+-        pa_mainloop_iterate(main_loop, 1, NULL);
++        if(!pulse_poll_until(main_loop, deadline))
++            break;
+     }
+ 
+     done:
+     if(pa_op)
+         pa_operation_unref(pa_op);
+-    pa_context_disconnect(ctx);
+-    pa_context_unref(ctx);
++    if(ctx) {
++        pa_context_disconnect(ctx);
++        pa_context_unref(ctx);
++    }
+     pa_mainloop_free(main_loop);
+     return is_server_pipewire;
+ }
+-- 
+2.56.1
+

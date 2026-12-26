@@ -1,0 +1,11 @@
+sh mpv --no-config --no-audio --loop=inf "av://lavfi:testsrc2=size=1100x700:rate=30" >/dev/null 2>&1 &
+wait 6
+key -M alt -k z -m alt
+wait 6
+shot rc3-dash2
+vin move 700 170 sleep 300 click 700 170
+wait 4
+shot rc3-player
+key -k e
+wait 5
+shot rc3-editor

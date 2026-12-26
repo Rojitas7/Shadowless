@@ -1,0 +1,29 @@
+# page: editor-export:Replay_desktop.mp4
+# C: Cancel pending quit. After "Quit when finished" the banner's cancel returns to normal: the export completes, the app keeps
+# running and new work can start again.
+@H@ waitreg
+@H@ waitstarted
+key -M alt -k z -m alt
+wait 1
+@H@ cmd "event 5"
+wait 1.5
+vin move 1006 598 sleep 200 click 1006 598
+wait 1
+sh grim -c @SH@/C1-pending.png
+vin move 1101 34 sleep 200 click 1101 34
+wait 1
+sh grim -c @SH@/C2-cancelled.png
+@H@ running after-cancel-quit
+@H@ gate_open
+@H@ waitout
+wait 3
+@H@ running after-export
+key -k Escape
+wait 1
+vin move 828 520 sleep 200 click 828 520
+wait 1
+vin move 803 644 sleep 200 click 803 644
+wait 3
+sh grim -c @SH@/C3-new-work-ok.png
+@H@ note "recording started after cancelled quit: $(ls @W@/clips | grep -c '^recording-')"
+@H@ verify C

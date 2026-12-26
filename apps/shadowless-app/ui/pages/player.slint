@@ -1,0 +1,319 @@
+import { Theme } from "../theme.slint";
+import { PlayerMixRow } from "../types.slint";
+import { Tr } from "../tr.slint";
+import { Icon, Icons } from "../icons.slint";
+import { SubtleButton, IconButton, AccentSlider, FitButton, AccentCheck } from "../controls.slint";
+import { InputHud } from "../input-hud.slint";
+import { HudKey } from "../types.slint";
+import { ScrollView } from "std-widgets.slint";
+import { PlayerHelpPopup, SpeedFeedback } from "../player-parts.slint";
+import { AudioMixer, SharedMixerRow } from "../mixer.slint";
+import { Transport } from "../editor/transport.slint";
+
+// Player page = original PreviewModePanel: video area (libmpv draws underneath, transparent),
+// unified solid bottom Transport (shared with Quick Editor) and AudioMixer drawer.
+export component PlayerPage inherits Rectangle {
+    // Rounded panel with a surface margin around the picture. Full screen is edge to edge (no radius, no margin, no top bar).
+    property <length> pad: root.fullscreen ? 0px : 12px;
+    property <length> header-h: root.fullscreen ? 0px : 44px;
+    property <length> bar-space: root.fullscreen ? 0px : 68px;
+    property <length> pic-radius: root.fullscreen ? 0px : 8px;
+    border-radius: root.fullscreen ? 0px : Theme.radius-panel;
+    clip: true;
+    in property <string> current-name;
+    in property <string> prev-page: "dashboard";
+    // The transparent video hole (window logical px) libmpv draws under; the page colour is painted around it.
+    callback video-rect(length, length, length, length);
+    in property <float> video-aspect;
+    in property <string> preview-state: "ready";
+    
+    in property <float> duration;
+    in-out property <string> page;
+    in property <bool> paused;
+    in property <string> player-audio-info;
+    in property <string> player-error;
+    in property <bool> player-muted;
+    in property <bool> player-overlap;
+    in property <[PlayerMixRow]> player-mix-rows;
+    in property <bool> player-mix-error;
+    // 0.4.1 Shared Audio Mixer contract (same component as Quick Editor).
+    in property <[SharedMixerRow]> shared-mixer-rows;
+    in-out property <float> shared-mixer-master-volume: 1.0;
+    in property <bool> shared-mixer-master-muted: false;
+    in property <bool> shared-mixer-limiter-active: false;
+    callback shared-mixer-toggle-expand(int);
+    callback shared-mixer-toggle-mute(int);
+    callback shared-mixer-set-volume(int, float);
+    callback shared-mixer-toggle-master-mute();
+    callback shared-mixer-set-master-volume(float);
+    in-out property <float> player-volume;
+    in property <float> position;
+    // Recorded input (`<clip>.inputs.json`) replayed in sync with the picture; empty keys = no sidecar for this clip.
+    in property <[HudKey]> player-input-keys;
+    in property <float> player-input-w: 1;
+    in property <float> player-input-h: 1;
+    in-out property <bool> player-input-shown: true;
+    in property <string> speed-text: "1x";
+    in property <bool> speed-shown;
+    in property <bool> has-previous;
+    in property <bool> has-next;
+    in-out property <bool> fullscreen: false;
+    // Controls auto-hide in fullscreen after 2.5 s of pointer inactivity; never while paused or interacting.
+    property <bool> idle: false;
+    property <int> idle-ticks: 0;
+    property <length> transport-height: 60px;
+    property <bool> pinned: root.paused || tr-bar.bar-hover || tr-bar.scrubbing || root.mixer-open || root.player-error != "";
+    property <bool> shown: !root.fullscreen || root.pinned || !root.idle;
+    function activity() { root.idle = false; root.idle-ticks = 0; }
+    Timer { interval: 500ms; running: root.fullscreen && !root.pinned && !root.idle; triggered => { root.idle-ticks += 1; if (root.idle-ticks >= 5) { root.idle = true; } } }
+    callback leave-player();
+    callback open-editor(string);
+    callback seek(float);
+    callback set-player-volume(float);
+    callback toggle-pause();
+    callback toggle-player-mute();
+    callback player-mix-action(int, string);
+    callback previous-replay();
+    callback next-replay();
+    callback change-speed(int);        // -1 slower, +1 faster
+
+    function clock(s: float) -> string {
+        Math.floor(s / 60) + ":" + (Math.mod(Math.floor(s), 60) < 10 ? "0" : "") + Math.mod(Math.floor(s), 60)
+    }
+
+    property <bool> mixer-open: false;
+
+    // Panel surface: header band & bottom bar area are opaque in normal mode; zero-sized in fullscreen.
+    if !root.fullscreen : Rectangle { x: 0px; y: 0px; width: parent.width; height: root.header-h; background: Theme.surface-panel; }
+    Rectangle { x: 0px; y: root.header-h; width: root.pad; height: parent.height - root.header-h; background: Theme.surface-panel; }
+    Rectangle { x: parent.width - root.pad; y: root.header-h; width: root.pad; height: parent.height - root.header-h; background: Theme.surface-panel; }
+    if !root.fullscreen : Rectangle { x: root.pad; y: parent.height - root.bar-space - root.pad; width: parent.width - 2 * root.pad; height: root.bar-space + root.pad; background: Theme.surface-panel; }
+    hole := Rectangle {
+        x: root.pad; y: root.header-h; width: parent.width - 2 * root.pad; height: max(60px, parent.height - root.header-h - root.bar-space - root.pad);
+        clip: true;
+
+        // Letterbox: libmpv's own background is transparent (so the dimmed game shows around the panel); the bars inside the
+        // hole are black Slint slabs around the aspect-fitted picture rectangle `vid`, which stays see-through.
+        property <float> asp: root.video-aspect;
+        vid := Rectangle {
+            width: asp > 0 ? (parent.width / max(1px, parent.height) > asp ? parent.height * asp : parent.width) : parent.width;
+            height: asp > 0 ? (parent.width / max(1px, parent.height) > asp ? parent.height : parent.width / asp) : parent.height;
+            x: (parent.width - self.width) / 2; y: (parent.height - self.height) / 2;
+            init => { root.video-rect(self.absolute-position.x, self.absolute-position.y, self.width, self.height); }
+            changed width => { root.video-rect(self.absolute-position.x, self.absolute-position.y, self.width, self.height); }
+            changed height => { root.video-rect(self.absolute-position.x, self.absolute-position.y, self.width, self.height); }
+            changed absolute-position => { root.video-rect(self.absolute-position.x, self.absolute-position.y, self.width, self.height); }
+            // The first reports can carry pre-layout geometry (opening the editor from the player kept the player's hole: zoomed
+            // preview). Re-report while the page lives; the app ignores an unchanged rectangle.
+            Timer { interval: 100ms; running: true; triggered => { root.video-rect(vid.absolute-position.x, vid.absolute-position.y, vid.width, vid.height); } }
+        }
+        Rectangle { x: 0px; y: 0px; width: vid.x; height: parent.height; background: #000000; }
+        Rectangle { x: vid.x + vid.width; y: 0px; width: parent.width - vid.x - vid.width; height: parent.height; background: #000000; }
+        Rectangle { x: vid.x; y: 0px; width: vid.width; height: vid.y; background: #000000; }
+        Rectangle { x: vid.x; y: vid.y + vid.height; width: vid.width; height: parent.height - vid.y - vid.height; background: #000000; }
+        if root.player-input-shown && root.player-input-keys.length > 0 && root.preview-state == "ready" : InputHud {
+            property <length> fit-w: min(vid.width * 0.32, vid.height * 0.30 * root.player-input-w / max(0.01, root.player-input-h));
+            width: self.fit-w; height: self.fit-w * root.player-input-h / max(0.01, root.player-input-w);
+            unit: self.fit-w / max(0.01, root.player-input-w);
+            x: vid.x + 16px;
+            // Above the transport while the controls are visible, back to the picture corner when they hide.
+            y: root.shown ? min(vid.y + vid.height - self.height - 16px, parent.height - root.transport-height - self.height) : vid.y + vid.height - self.height - 16px;
+            animate y { duration: 160ms; easing: ease-out; }
+            keys: root.player-input-keys;
+        }
+        // Never see-through: until the CURRENT clip has produced video (or when it cannot), an opaque cover hides whatever is behind the overlay.
+        if root.preview-state != "ready" : Rectangle {
+        background: #000000;
+        Text { text: root.preview-state == "failed" ? @tr("This clip's preview could not be loaded.") : @tr("Loading preview…"); color: #9aa0a6; font-size: 13px; horizontal-alignment: center; vertical-alignment: center; width: parent.width - 24px; x: 12px; wrap: word-wrap; }
+        }
+        // Rounded picture corners without touching the video path: libmpv draws a plain rectangle UNDER the UI, so the corners
+        // are covered by a ring in the panel colour (inner radius = pic-radius). Nothing is read back or masked in the renderer.
+        Rectangle {
+            x: -root.pic-radius; y: -root.pic-radius; width: parent.width + 2 * root.pic-radius; height: parent.height + 2 * root.pic-radius;
+            background: transparent; border-width: root.pic-radius; border-radius: 2 * root.pic-radius; border-color: Theme.surface-panel;
+        }
+    }
+
+    // Keyboard: Space play/pause, Left/Right 5 s, Up/Down volume, E Quick Edit (Escape stays with the overlay).
+    // Zero-sized and before interactive layers so it never overlaps header/video hit-testing.
+    FocusScope {
+        width: 0px;
+        height: 0px;
+        init => { self.focus(); }
+        key-pressed(e) => {
+            root.activity();
+            if (e.text == Key.Escape && root.mixer-open) { root.mixer-open = false; return accept; }
+            if (e.text == Key.Escape && root.fullscreen) { root.fullscreen = false; return accept; }
+            if (e.text == "f" || e.text == "F") { root.fullscreen = !root.fullscreen; return accept; }
+            if (e.text == " ") { root.toggle-pause(); return accept; }
+            if (e.text == Key.LeftArrow && root.duration > 0) { root.seek(max(0, root.position - 5) / root.duration); return accept; }
+            if (e.text == Key.RightArrow && root.duration > 0) { root.seek(min(root.duration, root.position + 5) / root.duration); return accept; }
+            if (e.text == Key.UpArrow) { root.player-volume = min(100, root.player-volume + 5); root.set-player-volume(root.player-volume); return accept; }
+            if (e.text == Key.DownArrow) { root.player-volume = max(0, root.player-volume - 5); root.set-player-volume(root.player-volume); return accept; }
+            if (e.text == "e" || e.text == "E") { root.open-editor(root.current-name); return accept; }
+            reject
+        }
+    }
+
+    // video surface: pointer activity wakes the controls, a click toggles playback
+    vta := TouchArea {
+        x: root.pad; y: root.header-h; width: parent.width - 2 * root.pad; height: parent.height - root.header-h - root.bar-space - root.pad;
+        mouse-cursor: root.fullscreen && !root.shown && !root.paused ? MouseCursor.none : MouseCursor.default;
+        changed mouse-x => { root.activity(); }
+        changed mouse-y => { root.activity(); }
+        clicked => { root.activity(); root.toggle-pause(); }
+    }
+    // header (normal mode only — omitted in fullscreen so video fills 100% of the screen; z: 5 stays above overlays)
+    if !root.fullscreen : Rectangle {
+        x: 0px;
+        y: 0px;
+        width: parent.width;
+        height: 44px;
+        z: 5;
+        HorizontalLayout {
+            padding-left: 20px;
+            padding-right: 20px;
+            spacing: 12px;
+            Rectangle { width: bk.natural-width; bk := SubtleButton { y: (parent.height - 32px) / 2; text: @tr("Back"); clicked => { root.mixer-open = false; root.fullscreen = false; root.leave-player(); root.page = root.prev-page == "library" ? "library" : "dashboard"; } } }
+            Text { text: root.current-name; font-size: 14px; font-weight: 700; color: Theme.text; vertical-alignment: center; overflow: elide; horizontal-stretch: 1; }
+            // Preview (this page) vs Quick Edit (trim, audio, export): the editor opens on the clip that is playing.
+            Rectangle { width: qe.natural-width; qe := SubtleButton { y: (parent.height - 32px) / 2; text: @tr("Quick Edit"); clicked => { root.open-editor(root.current-name); } } }
+            Rectangle {
+                width: 28px;
+                Rectangle {
+                    y: (parent.height - 28px) / 2; height: 28px; border-radius: 14px; border-width: 1px;
+                    border-color: hp.has-hover ? Theme.accent-dim : Theme.border-control;
+                    Text { text: "?"; font-weight: 700; color: hp.has-hover ? Theme.accent : Theme.text-secondary; horizontal-alignment: center; vertical-alignment: center; }
+                    hp := TouchArea { clicked => { help.show(); } }
+                }
+            }
+        }
+    }
+    if root.player-error != "" : Text { y: root.fullscreen ? 16px : 52px; x: 40px; width: parent.width - 80px; text: root.player-error; color: Theme.error; font-size: 12px; wrap: word-wrap; }
+    SpeedFeedback { x: (parent.width - self.width) / 2; y: root.fullscreen ? 24px : 64px; text: root.speed-text; shown: root.speed-shown; }
+
+    // Unified solid bottom transport (shared with Quick Editor; truly centered playback cluster).
+    tr-bar := Transport {
+        x: root.fullscreen ? 24px : root.pad;
+        width: root.fullscreen ? max(320px, parent.width - 48px) : parent.width - 2 * root.pad;
+        y: root.fullscreen
+            ? (root.shown ? parent.height - self.height - 20px : parent.height + 8px)
+            : parent.height - root.pad - self.height;
+        opacity: root.fullscreen ? (root.shown ? 1 : 0) : 1;
+        visible: !root.fullscreen || root.shown || self.opacity > 0.01;
+        animate y { duration: root.fullscreen ? (root.shown ? 180ms : 140ms) : 0ms; easing: ease-out; }
+        animate opacity { duration: root.fullscreen ? (root.shown ? 180ms : 140ms) : 0ms; easing: ease-out; }
+        time-text: root.clock(root.position) + " / " + root.clock(root.duration);
+        paused: root.paused;
+        speed-text: root.speed-text;
+        duration-ms: root.duration * 1000;
+        position-ms: root.position * 1000;
+        volume <=> root.player-volume;
+        muted: root.player-muted;
+        fullscreen-active: root.fullscreen;
+        center-playback: true;
+        show-prev-next: true;
+        has-previous: root.has-previous;
+        has-next: root.has-next;
+        show-mixer-button: root.shared-mixer-rows.length > 0 || root.player-mix-rows.length > 0;
+        mixer-open: root.mixer-open;
+        show-input-hud-button: root.player-input-keys.length > 0;
+        input-hud-shown: root.player-input-shown;
+        seek(ms) => { root.activity(); if (root.duration > 0) { root.seek(ms / (root.duration * 1000)); } }
+        toggle-play() => { root.activity(); root.toggle-pause(); }
+        step-seek(ms) => { root.activity(); if (root.duration > 0) { root.seek(max(0, min(root.duration, root.position + ms / 1000)) / root.duration); } }
+        previous-replay() => { root.activity(); root.previous-replay(); }
+        next-replay() => { root.activity(); root.next-replay(); }
+        change-speed(d) => { root.activity(); root.change-speed(d); }
+        set-volume(v) => { root.activity(); root.player-volume = v; root.set-player-volume(v); }
+        toggle-mute() => { root.activity(); root.toggle-player-mute(); }
+        toggle-mixer() => { root.activity(); root.mixer-open = !root.mixer-open; }
+        toggle-input-hud() => { root.activity(); root.player-input-shown = !root.player-input-shown; }
+        toggle-fullscreen() => { root.fullscreen = !root.fullscreen; }
+    }
+    if root.player-overlap || root.player-mix-error : Text {
+        x: root.pad + 12px;
+        y: root.height - root.pad - root.transport-height - (root.fullscreen ? 28px : 20px);
+        width: parent.width - 2 * root.pad - 24px;
+        text: root.player-mix-error
+            ? @tr("The audio mix could not be applied. Playing one track.")
+            : @tr("Track “all audio” already contains the app tracks: they will sound louder");
+        font-size: 11px; color: Theme.error; overflow: elide;
+    }
+
+    if root.mixer-open && root.shared-mixer-rows.length > 0 : AudioMixer {
+        width: min(300px, max(220px, root.width - 2 * root.pad - 24px));
+        x: max(root.pad + 12px, root.width - root.pad - 16px - self.width);
+        y: root.height - root.pad - root.transport-height - self.height;
+        height: min(360px, max(180px, root.height - root.transport-height - 60px));
+        rows: root.shared-mixer-rows;
+        master-volume <=> root.shared-mixer-master-volume;
+        master-muted: root.shared-mixer-master-muted;
+        limiter-active: root.shared-mixer-limiter-active;
+        toggle-expand(i) => { root.shared-mixer-toggle-expand(i); }
+        toggle-mute(i) => { root.shared-mixer-toggle-mute(i); }
+        set-volume(i, v) => { root.shared-mixer-set-volume(i, v); }
+        toggle-master-mute() => { root.shared-mixer-toggle-master-mute(); }
+        set-master-volume(v) => { root.shared-mixer-set-master-volume(v); }
+    }
+    if root.mixer-open && root.shared-mixer-rows.length == 0 && root.player-mix-rows.length > 0 : Rectangle {
+        width: max(0px, min(500px, root.width - 2 * root.pad - 24px));
+        // Centred on the mixer button (right of the volume slider), kept inside the panel.
+        x: max(root.pad + 12px, min(root.width - root.pad - 12px - self.width, root.width - 159px - self.width / 2));
+        y: root.height - root.pad - root.transport-height - self.height;
+        height: min(320px, max(0px, root.height - root.transport-height - 60px), root.player-mix-rows.length * 36px + 16px);
+        background: Theme.card;
+        border-color: Theme.border-control;
+        border-width: 1px;
+        border-radius: 10px;
+        TouchArea { }
+        mix-scroll := ScrollView {
+            x: 8px; y: 8px; width: max(0px, parent.width - 16px); height: max(0px, parent.height - 16px);
+            content-width: self.visible-width;
+            content-height: root.player-mix-rows.length * 36px;
+            VerticalLayout {
+                width: max(0px, mix-scroll.content-width - 14px);
+                for row[i] in root.player-mix-rows : HorizontalLayout {
+                    height: 36px; spacing: 6px;
+                    Rectangle { width: row.grouped && !row.group ? 18px : 0px; }
+                    if row.group : IconButton {
+                        width: 28px; height: 30px; enabled: row.enabled;
+                        icon: row.open ? "M6 9l6 6 6-6" : "M9 6l6 6-6 6";
+                        tip: row.open ? @tr("Collapse {}", Tr.audio-group(row.label)) : @tr("Expand {}", Tr.audio-group(row.label));
+                        clicked => { root.player-mix-action(i, "open"); }
+                    }
+                    Text {
+                        text: row.group ? Tr.audio-group(row.label) : row.label == "" ? @tr("Track {}", row.ordinal) : row.ordinal + " · " + row.label;
+                        color: row.enabled ? Theme.text : Theme.text-muted;
+                        vertical-alignment: center; overflow: elide; horizontal-stretch: 1; min-width: 40px;
+                    }
+                    IconButton {
+                        width: 30px; height: 30px; enabled: row.enabled;
+                        icon: row.muted ? Icons.volume-off : Icons.speaker;
+                        tip: row.muted ? @tr("Unmute") : @tr("Mute");
+                        clicked => { root.player-mix-action(i, "mute"); }
+                    }
+                    // Fixed width: the label alone absorbs the spare room, so every row's controls line up.
+                    AccentCheck { width: 72px; text: @tr("Solo"); checked: row.solo; enabled: row.enabled; toggled(_) => { root.player-mix-action(i, "solo"); } }
+                    IconButton {
+                        width: 28px; height: 30px; enabled: row.enabled && row.gain > -300;
+                        icon: "M7 12h10"; tip: @tr("Lower volume"); clicked => { root.player-mix-action(i, "gain-"); }
+                    }
+                    Text {
+                        width: 51px; text: (row.gain > 0 ? "+" : "") + Math.round(row.gain / 10) + " dB";
+                        color: Theme.text-secondary; font-size: 11px;
+                        vertical-alignment: center; horizontal-alignment: center;
+                    }
+                    IconButton {
+                        width: 28px; height: 30px; enabled: row.enabled && row.gain < 120;
+                        icon: "M7 12h10M12 7v10"; tip: @tr("Raise volume"); clicked => { root.player-mix-action(i, "gain+"); }
+                    }
+                }
+            }
+        }
+    }
+    if !root.fullscreen : Rectangle {
+        background: transparent; border-width: 1px; border-color: Theme.border-control; border-radius: Theme.radius-panel;
+    }
+    help := PlayerHelpPopup { x: parent.width - 340px; y: 48px; }
+}

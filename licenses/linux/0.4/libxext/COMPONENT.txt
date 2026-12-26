@@ -1,0 +1,8 @@
+component: libxext
+version: 1.3.7-1.1
+licence: LicenseRef-libxext
+upstream: https://gitlab.freedesktop.org/xorg/lib/libxext
+source: Arch Linux package libxext-1.3.7-1.1 (PKGBUILD/sources via the Arch package archive)
+notice-files: package
+libraries:
+  libXext.so.6

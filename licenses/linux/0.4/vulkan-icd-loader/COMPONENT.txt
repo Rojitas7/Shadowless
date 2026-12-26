@@ -1,0 +1,8 @@
+component: vulkan-icd-loader
+version: 1.4.363.0-1.1
+licence: Apache-2.0
+upstream: https://www.vulkan.org/
+source: Arch Linux package vulkan-icd-loader-1.4.363.0-1.1 (PKGBUILD/sources via the Arch package archive)
+notice-files: spdx-fallback
+libraries:
+  libvulkan.so.1

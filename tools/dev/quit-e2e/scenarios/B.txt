@@ -1,0 +1,13 @@
+# page: editor-export:Replay_desktop.mp4
+# B: Cancel export and quit. The export is cancelled, no output or temporary artefact remains, the original is unchanged, the app exits.
+@H@ waitreg
+@H@ waitstarted
+key -M alt -k z -m alt
+wait 1
+@H@ cmd "event 5"
+wait 1.5
+sh grim -c @SH@/B1-dialog.png
+@H@ mark
+vin move 857 598 sleep 200 click 857 598
+@H@ waitexit
+@H@ verify B

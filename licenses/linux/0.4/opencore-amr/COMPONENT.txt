@@ -1,0 +1,9 @@
+component: opencore-amr
+version: 0.1.6-2.1
+licence: Apache
+upstream: https://sourceforge.net/projects/opencore-amr/
+source: Arch Linux package opencore-amr-0.1.6-2.1 (PKGBUILD/sources via the Arch package archive)
+notice-files: spdx-fallback
+libraries:
+  libopencore-amrnb.so.0
+  libopencore-amrwb.so.0

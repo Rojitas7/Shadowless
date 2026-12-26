@@ -1,0 +1,384 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Shadowless Dev <dev@localhost.invalid>
+Date: Wed, 9 Dec 2026 22:05:58 -0500
+Subject: [PATCH] Recording position IPC request and collision-free recording
+ names
+
+shadowless-recording-position reports the media-clock position of the active recording, so Core can place
+markers on the recording timeline. New recording names also avoid an existing marker sidecar.
+
+diff --git a/include/cli/ipc.h b/include/cli/ipc.h
+index 0c4c076..fbce9da 100644
+--- a/include/cli/ipc.h
++++ b/include/cli/ipc.h
+@@ -33,14 +33,16 @@ typedef struct {
+         |restart_replay| overrides the -restart-replay-on-save option for this save when |has_restart_replay| is set.
+     */
+     bool (*save_replay)(int seconds, bool has_restart_replay, bool restart_replay, char *error_message, size_t error_message_size, void *userdata);
++    bool (*recording_position)(char *error_message, size_t error_message_size, void *userdata);
+     void *userdata;
+ } gsr_ipc_handlers;
+ 
+-/* Requests that are replied to when the file they save has been saved (see gsr_ipc_complete_request) */
++/* Requests that are completed by the recorder loop (see gsr_ipc_complete_request). */
+ typedef enum {
+     GSR_IPC_DEFERRED_REQUEST_STOP,
+     GSR_IPC_DEFERRED_REQUEST_SAVE_REPLAY,
+     GSR_IPC_DEFERRED_REQUEST_STOP_REPLAY_RECORDING,
++    GSR_IPC_DEFERRED_REQUEST_RECORDING_POSITION,
+     GSR_IPC_DEFERRED_REQUEST_TYPE_COUNT
+ } gsr_ipc_deferred_request_type;
+ 
+@@ -97,7 +99,7 @@ void gsr_ipc_stop(gsr_ipc *self);
+ 
+ /*
+     Sends the reply to the pending request of |type|, or does nothing when there is no pending request of that type.
+-    |filepath| is the path of the saved file and it can be NULL when nothing was saved.
++    |filepath| is the reply data, usually a saved file path. It can be NULL.
+     This is safe to call from any thread. Does nothing if |self| hasn't been initialized.
+ */
+ void gsr_ipc_complete_request(gsr_ipc *self, gsr_ipc_deferred_request_type type, bool success, const char *filepath);
+diff --git a/include/recorder/recorder.h b/include/recorder/recorder.h
+index 9ff13bd..e9a23c3 100644
+--- a/include/recorder/recorder.h
++++ b/include/recorder/recorder.h
+@@ -20,6 +20,8 @@ typedef struct {
+     void (*recording_started)(const char *filepath, void *userdata);
+     /* |filepath| is NULL when the recording failed to save */
+     void (*recording_stopped)(const char *filepath, void *userdata);
++    /* Called on the recorder thread. NULL filepath means no file is active. */
++    void (*recording_position)(const char *filepath, double seconds, void *userdata);
+     void (*paused_changed)(bool paused, void *userdata);
+     void *userdata;
+ } gsr_recorder_callbacks;
+@@ -47,6 +49,7 @@ int gsr_recorder_run(gsr_recorder *self);
+ 
+ /* These are safe to call from a signal handler or from another thread */
+ void gsr_recorder_stop(gsr_recorder *self);
++void gsr_recorder_request_recording_position(gsr_recorder *self);
+ void gsr_recorder_toggle_pause(gsr_recorder *self);
+ /* Does nothing when the recording is already paused/unpaused */
+ void gsr_recorder_set_paused(gsr_recorder *self, bool paused);
+diff --git a/include/recorder/recording_clock.h b/include/recorder/recording_clock.h
+index b99e936..7f87432 100644
+--- a/include/recorder/recording_clock.h
++++ b/include/recorder/recording_clock.h
+@@ -15,6 +15,9 @@ double gsr_recording_clock_get_start_time(const gsr_recording_clock *self);
+ /* Returns the current time, excluding the time the recording has been paused */
+ double gsr_recording_clock_get_time(const gsr_recording_clock *self);
+ 
++/* Recorder thread only. The media timeline stays at the pause boundary while paused. */
++double gsr_recording_clock_get_media_time(const gsr_recording_clock *self);
++
+ void gsr_recording_clock_set_paused(gsr_recording_clock *self, bool paused);
+ bool gsr_recording_clock_is_paused(const gsr_recording_clock *self);
+ 
+diff --git a/src/cli/ipc.c b/src/cli/ipc.c
+index 2fb3000..37d03ab 100644
+--- a/src/cli/ipc.c
++++ b/src/cli/ipc.c
+@@ -408,6 +408,11 @@ static bool ipc_request_name_to_deferred_request_type(const char *name, gsr_ipc_
+         return true;
+     }
+ 
++    if(strcmp(name, "shadowless-recording-position") == 0) {
++        *type = GSR_IPC_DEFERRED_REQUEST_RECORDING_POSITION;
++        return true;
++    }
++
+     return false;
+ }
+ 
+@@ -416,6 +421,7 @@ static const char* deferred_request_already_pending_error(gsr_ipc_deferred_reque
+         case GSR_IPC_DEFERRED_REQUEST_STOP:                  return "GPU Screen Recorder is already stopping";
+         case GSR_IPC_DEFERRED_REQUEST_SAVE_REPLAY:           return "a replay is already being saved";
+         case GSR_IPC_DEFERRED_REQUEST_STOP_REPLAY_RECORDING: return "the recording is already being stopped";
++        case GSR_IPC_DEFERRED_REQUEST_RECORDING_POSITION:   return "a recording position request is pending";
+         case GSR_IPC_DEFERRED_REQUEST_TYPE_COUNT:            break;
+     }
+     return "the request is already being handled";
+@@ -426,6 +432,7 @@ static const char* deferred_request_failed_error(gsr_ipc_deferred_request_type t
+         case GSR_IPC_DEFERRED_REQUEST_STOP:                  return "failed to save the recording";
+         case GSR_IPC_DEFERRED_REQUEST_SAVE_REPLAY:           return "failed to save the replay";
+         case GSR_IPC_DEFERRED_REQUEST_STOP_REPLAY_RECORDING: return "failed to save the recording";
++        case GSR_IPC_DEFERRED_REQUEST_RECORDING_POSITION:   return "could not read the recording position";
+         case GSR_IPC_DEFERRED_REQUEST_TYPE_COUNT:            break;
+     }
+     return "the request failed";
+@@ -486,6 +493,9 @@ static bool ipc_handle_request(gsr_ipc *self, const gsr_ipc_request *request, ch
+         return self->handlers.save_replay(seconds, has_restart_replay, restart_replay, error_message, error_message_size, self->handlers.userdata);
+     }
+ 
++    if(strcmp(request->name, "shadowless-recording-position") == 0 && self->handlers.recording_position)
++        return self->handlers.recording_position(error_message, error_message_size, self->handlers.userdata);
++
+     snprintf(error_message, error_message_size, "unknown request name '%s'", request->name);
+     return false;
+ }
+diff --git a/src/cli/main.c b/src/cli/main.c
+index 08a4ff1..6e397c9 100644
+--- a/src/cli/main.c
++++ b/src/cli/main.c
+@@ -201,6 +201,14 @@ static bool ipc_save_replay_handler(int seconds, bool has_restart_replay, bool r
+     return true;
+ }
+ 
++static bool ipc_recording_position_handler(char *error_message, size_t error_message_size, void *userdata) {
++    (void)error_message;
++    (void)error_message_size;
++    (void)userdata;
++    gsr_recorder_request_recording_position(recorder);
++    return true;
++}
++
+ static void install_signal_handlers(void) {
+     signal(SIGINT, stop_handler);
+     signal(SIGTERM, stop_handler);
+@@ -359,6 +367,20 @@ static void replay_saved_callback(const char *filepath, void *userdata) {
+     gsr_ipc_complete_request(context->ipc, GSR_IPC_DEFERRED_REQUEST_SAVE_REPLAY, true, filepath);
+ }
+ 
++static void recording_position_callback(const char *filepath, double seconds, void *userdata) {
++    recorder_callbacks_context *context = userdata;
++    char data[PATH_MAX];
++    bool success = true;
++    if(filepath) {
++        // Integer microseconds keep the IPC independent of the locale's decimal separator.
++        const int len = snprintf(data, sizeof(data), "%lld %s", (long long)(seconds * 1000000.0), filepath);
++        success = len > 0 && (size_t)len < sizeof(data);
++    } else {
++        snprintf(data, sizeof(data), "idle");
++    }
++    gsr_ipc_complete_request(context->ipc, GSR_IPC_DEFERRED_REQUEST_RECORDING_POSITION, success, success ? data : NULL);
++}
++
+ static void recording_started_callback(const char *filepath, void *userdata) {
+     (void)userdata;
+     if(!filepath) {
+@@ -471,6 +493,7 @@ static int record(args_parser *arg_parser, gsr_windowing *windowing, gsr_capture
+     memset(&callbacks, 0, sizeof(callbacks));
+     callbacks.replay_saved = replay_saved_callback;
+     callbacks.recording_started = recording_started_callback;
++    callbacks.recording_position = recording_position_callback;
+     callbacks.recording_stopped = recording_stopped_callback;
+     callbacks.userdata = &callbacks_context;
+ 
+@@ -492,6 +515,7 @@ static int record(args_parser *arg_parser, gsr_windowing *windowing, gsr_capture
+     ipc_handlers.start_replay_recording = ipc_start_replay_recording_handler;
+     ipc_handlers.stop_replay_recording = ipc_stop_replay_recording_handler;
+     ipc_handlers.save_replay = ipc_save_replay_handler;
++    ipc_handlers.recording_position = ipc_recording_position_handler;
+     ipc_handlers.userdata = &arg_parser->settings;
+ 
+     int run_result = gsr_ipc_start(ipc, &ipc_handlers);
+@@ -499,6 +523,7 @@ static int record(args_parser *arg_parser, gsr_windowing *windowing, gsr_capture
+         run_result = gsr_recorder_run(recorder);
+ 
+     gsr_ipc_complete_request(ipc, GSR_IPC_DEFERRED_REQUEST_STOP, true, arg_parser->settings.is_replaying ? NULL : arg_parser->settings.filename);
++    gsr_ipc_complete_request(ipc, GSR_IPC_DEFERRED_REQUEST_RECORDING_POSITION, true, "idle");
+     gsr_ipc_stop(ipc);
+     gsr_recorder_destroy(recorder, true);
+     recorder = NULL;
+diff --git a/src/recorder/muxer.c b/src/recorder/muxer.c
+index b96c764..68a1798 100644
+--- a/src/recorder/muxer.c
++++ b/src/recorder/muxer.c
+@@ -11,6 +11,8 @@
+ #include <stdlib.h>
+ #include <stdio.h>
+ #include <unistd.h>
++#include <errno.h>
++#include <sys/stat.h>
+ 
+ #include <libavutil/opt.h>
+ #include <libavutil/time.h>
+@@ -291,13 +293,30 @@ bool gsr_create_new_recording_filepath_from_timestamp(char *filepath, size_t fil
+         gsr_get_date_str(date_str, sizeof(date_str));
+     }
+ 
+-    written = snprintf(filepath, filepath_size, "%s/%s_%s.%s", output_folder, filename_prefix, date_str, file_extension);
+-    if(written < 0 || written >= (int)filepath_size) {
+-        gsr_log(GSR_LOG_LEVEL_ERROR, "the output filepath is too long");
+-        return false;
+-    }
++    for(unsigned int index = 0;; ++index) {
++        if(index == 0)
++            written = snprintf(filepath, filepath_size, "%s/%s_%s.%s", output_folder, filename_prefix, date_str, file_extension);
++        else
++            written = snprintf(filepath, filepath_size, "%s/%s_%s-%u.%s", output_folder, filename_prefix, date_str, index, file_extension);
+ 
+-    return true;
++        if(written < 0 || (size_t)written >= filepath_size) {
++            gsr_log(GSR_LOG_LEVEL_ERROR, "the output filepath is too long");
++            return false;
++        }
++
++        struct stat info;
++        if(lstat(filepath, &info) == 0)
++            continue;
++        if(errno != ENOENT)
++            return false;
++
++        char sidecar[PATH_MAX + sizeof(".markers.json")];
++        written = snprintf(sidecar, sizeof(sidecar), "%s.markers.json", filepath);
++        if(written < 0 || (size_t)written >= sizeof(sidecar))
++            return false;
++        if(lstat(sidecar, &info) != 0)
++            return errno == ENOENT;
++    }
+ }
+ 
+ gsr_recording_audio_stream* gsr_recording_output_get_audio_stream_by_index(gsr_recording_output *self, int stream_index) {
+diff --git a/src/recorder/recorder.c b/src/recorder/recorder.c
+index 22f9e0c..2d92e2f 100644
+--- a/src/recorder/recorder.c
++++ b/src/recorder/recorder.c
+@@ -127,6 +127,7 @@ struct gsr_recorder {
+     atomic_int set_paused_request;
+     atomic_int replay_recording_request;
+     atomic_int replay_recording_state;
++    atomic_bool recording_position_requested;
+     atomic_int save_replay_seconds;
+     atomic_int save_replay_restart_replay;
+     bool should_stop_error;
+@@ -467,10 +468,8 @@ static bool recorder_poll_audio_finalizer(gsr_recorder *self, bool wait, bool no
+     if(!job || (!wait && !atomic_load(&job->finished))) return true;
+     pthread_join(job->thread, NULL);
+     const bool success = job->success;
+-    if(notify && self->callbacks.recording_stopped) {
+-        if(success) gsr_log(GSR_LOG_LEVEL_INFO, "Stopped recording");
++    if(notify && self->callbacks.recording_stopped)
+         self->callbacks.recording_stopped(success ? job->filepath : NULL, self->callbacks.userdata);
+-    }
+     free(job);
+     self->audio_finalizer = NULL;
+     return success;
+@@ -774,6 +773,7 @@ gsr_recorder* gsr_recorder_create(const gsr_recorder_params *params, const gsr_r
+     atomic_init(&self->set_paused_request, GSR_SET_PAUSED_REQUEST_NONE);
+     atomic_init(&self->replay_recording_request, GSR_REPLAY_RECORDING_REQUEST_NONE);
+     atomic_init(&self->replay_recording_state, 0);
++    atomic_init(&self->recording_position_requested, false);
+     atomic_init(&self->save_replay_seconds, 0);
+     atomic_init(&self->save_replay_restart_replay, GSR_RESTART_REPLAY_USE_OPTION);
+     self->audio_max_frame_size = 1024;
+@@ -1057,15 +1057,39 @@ static void recorder_apply_pause_toggle(gsr_recorder *self) {
+     }
+ }
+ 
+-static void recorder_snapshot_recording_origin(gsr_recorder *self) {
++static bool recorder_snapshot_recording_origin(gsr_recorder *self) {
++    bool ready = false;
+     pthread_mutex_lock(&self->encoder.file_write_mutex);
+     for(size_t i = 0; i < self->encoder.num_recording_destinations; ++i) {
+         const gsr_encoder_recording_destination *destination = &self->encoder.recording_destinations[i];
+         if(destination->format_context == self->replay_recording_output.av_format_context
+-                && destination->codec_context == self->video_codec_context && destination->first_pts >= 0)
++                && destination->codec_context == self->video_codec_context && destination->first_pts >= 0) {
+             self->recording_origin_us = av_rescale_q(destination->first_pts, self->video_codec_context->time_base, AV_TIME_BASE_Q);
++            ready = true;
++            break;
++        }
+     }
+     pthread_mutex_unlock(&self->encoder.file_write_mutex);
++    return ready;
++}
++
++static void recorder_reply_with_recording_position(gsr_recorder *self) {
++    if(!atomic_exchange(&self->recording_position_requested, false) || !self->callbacks.recording_position)
++        return;
++
++    const char *filepath = NULL;
++    double seconds = 0.0;
++    const double elapsed = gsr_recording_clock_get_media_time(self->recording_clock) - self->record_start_time;
++    if(!self->settings.is_replaying && self->av_format_context) {
++        filepath = self->settings.filename;
++        seconds = elapsed;
++    } else if(self->replay_recording) {
++        filepath = self->replay_recording_filepath;
++        if(recorder_snapshot_recording_origin(self))
++            seconds = elapsed - (double)self->recording_origin_us / AV_TIME_BASE;
++    }
++
++    self->callbacks.recording_position(filepath, fmax(0.0, seconds), self->callbacks.userdata);
+ }
+ 
+ static void recorder_apply_replay_recording_toggle(gsr_recorder *self) {
+@@ -1148,12 +1172,14 @@ static void recorder_apply_replay_recording_toggle(gsr_recorder *self) {
+             if(!gsr_encoder_remove_recording_destination(&self->encoder, self->replay_recording_items[i])) self->spool_failed = true;
+         }
+         self->num_replay_recording_items = 0;
++        self->replay_recording = false;
++        atomic_store(&self->replay_recording_state, 0);
++        gsr_log(GSR_LOG_LEVEL_INFO, "Stopped recording");
+ 
+         const bool base_saved = gsr_recording_output_stop(&self->replay_recording_output);
+         if(!base_saved) self->spool_failed = true;
+         const bool stems_saved = recorder_finish_audio_spools(self, self->replay_recording_filepath);
+         if(base_saved && stems_saved && !self->audio_finalizer) {
+-            gsr_log(GSR_LOG_LEVEL_INFO, "Stopped recording");
+             if(self->callbacks.recording_stopped)
+                 self->callbacks.recording_stopped(self->replay_recording_filepath, self->callbacks.userdata);
+         } else if(!base_saved || !stems_saved) {
+@@ -1161,8 +1187,6 @@ static void recorder_apply_replay_recording_toggle(gsr_recorder *self) {
+                 self->callbacks.recording_stopped(NULL, self->callbacks.userdata);
+         }
+ 
+-        self->replay_recording = false;
+-        atomic_store(&self->replay_recording_state, 0);
+         self->replay_recording_filepath[0] = '\0';
+     }
+ }
+@@ -1303,6 +1327,7 @@ int gsr_recorder_run(gsr_recorder *self) {
+         recorder_apply_pause_toggle(self);
+         recorder_poll_audio_finalizer(self, false, true);
+         recorder_apply_replay_recording_toggle(self);
++        recorder_reply_with_recording_position(self);
+         recorder_poll_replay_save(self);
+         recorder_sleep_until_next_frame(self);
+     }
+@@ -1345,12 +1370,14 @@ static void gsr_recorder_stop_recording(gsr_recorder *self) {
+             if(!gsr_encoder_remove_recording_destination(&self->encoder, self->replay_recording_items[i])) self->spool_failed = true;
+         }
+         self->num_replay_recording_items = 0;
++        self->replay_recording = false;
++        atomic_store(&self->replay_recording_state, 0);
++        gsr_log(GSR_LOG_LEVEL_INFO, "Stopped recording");
+ 
+         const bool base_saved = gsr_recording_output_stop(&self->replay_recording_output);
+         if(!base_saved) self->spool_failed = true;
+         const bool stems_saved = recorder_finish_audio_spools(self, self->replay_recording_filepath);
+         if(base_saved && stems_saved && !self->audio_finalizer) {
+-            gsr_log(GSR_LOG_LEVEL_INFO, "Stopped recording");
+             if(self->callbacks.recording_stopped)
+                 self->callbacks.recording_stopped(self->replay_recording_filepath, self->callbacks.userdata);
+         } else if(!base_saved || !stems_saved) {
+@@ -1456,6 +1483,10 @@ bool gsr_recorder_is_replay_recording(const gsr_recorder *self) {
+     return atomic_load(&self->replay_recording_state) == 1;
+ }
+ 
++void gsr_recorder_request_recording_position(gsr_recorder *self) {
++    atomic_store(&self->recording_position_requested, true);
++}
++
+ void gsr_recorder_save_replay(gsr_recorder *self, int seconds, int restart_replay) {
+     atomic_store(&self->save_replay_restart_replay, restart_replay);
+     atomic_store(&self->save_replay_seconds, seconds);
+diff --git a/src/recorder/recording_clock.c b/src/recorder/recording_clock.c
+index 5c9aabb..07cd458 100644
+--- a/src/recorder/recording_clock.c
++++ b/src/recorder/recording_clock.c
+@@ -42,6 +42,11 @@ double gsr_recording_clock_get_time(const gsr_recording_clock *self) {
+     return clock_get_monotonic_seconds() - atomic_load(&self->paused_time_offset);
+ }
+ 
++double gsr_recording_clock_get_media_time(const gsr_recording_clock *self) {
++    const double now = atomic_load(&self->paused) ? self->paused_time_start : clock_get_monotonic_seconds();
++    return now - atomic_load(&self->paused_time_offset);
++}
++
+ void gsr_recording_clock_set_paused(gsr_recording_clock *self, bool paused) {
+     if(paused == atomic_load(&self->paused))
+         return;
+-- 
+2.56.1
+

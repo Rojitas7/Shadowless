@@ -1,0 +1,8 @@
+component: libsamplerate
+version: 0.2.2-3.1
+licence: BSD
+upstream: https://libsndfile.github.io/libsamplerate/
+source: Arch Linux package libsamplerate-0.2.2-3.1 (PKGBUILD/sources via the Arch package archive)
+notice-files: package
+libraries:
+  libsamplerate.so.0

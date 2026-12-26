@@ -1,0 +1,8 @@
+component: libass
+version: 0.17.5-1.1
+licence: BSD
+upstream: https://github.com/libass/libass/
+source: Arch Linux package libass-0.17.5-1.1 (PKGBUILD/sources via the Arch package archive)
+notice-files: package
+libraries:
+  libass.so.9

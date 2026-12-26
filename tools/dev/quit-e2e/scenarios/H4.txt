@@ -1,0 +1,14 @@
+# page: editor:Replay_desktop.mp4
+# H4: switching to another clip with pending edits asks first; Keep editing stays on the same clip with the edit intact.
+@H@ gate_open
+wait 2
+key -M alt -k z -m alt
+wait 4
+vin drag 370 928 532 928
+wait 1
+vin move 300 183 sleep 200 click 300 183
+wait 1
+sh grim -c @SH@/H4a-switch-clip-asks.png
+vin move 1040 605 sleep 200 click 1040 605
+wait 2
+sh grim -c @SH@/H4b-kept-same-clip-and-edit.png

@@ -1,0 +1,8 @@
+component: libasyncns
+version: 1:0.8+r3+g68cd5af-3.2
+licence: LGPL
+upstream: https://0pointer.net/lennart/projects/libasyncns/
+source: Arch Linux package libasyncns-1:0.8+r3+g68cd5af-3.2 (PKGBUILD/sources via the Arch package archive)
+notice-files: spdx-fallback
+libraries:
+  libasyncns.so.0

@@ -1,0 +1,8 @@
+component: libpng
+version: 1.6.59-1.1
+licence: libpng-2.0
+upstream: http://www.libpng.org/pub/png/libpng.html
+source: Arch Linux package libpng-1.6.59-1.1 (PKGBUILD/sources via the Arch package archive)
+notice-files: package
+libraries:
+  libpng16.so.16

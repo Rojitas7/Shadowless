@@ -1,0 +1,97 @@
+Shadowless 0.4.0 | Prueba privada para Windows
+
+Preparación
+
+1. Extrae todo el ZIP en una carpeta normal, por ejemplo Descargas. Evita
+   Archivos de programa (Program Files) y las carpetas de OneDrive.
+2. Si ya tienes Shadowless abierto, haz clic derecho en su icono de la
+   bandeja de Windows y elige «Salir».
+3. Haz doble clic en «Iniciar Shadowless.cmd». Si Shadowless pide el
+   entorno de ejecución, instala Microsoft Visual C++ 2015-2022
+   Redistributable x64 (14.51 o posterior) y vuelve a abrir el mismo archivo.
+   https://aka.ms/vc14/vc_redist.x64.exe
+4. Deja desactivado «Comience con Windows» en «Configuración».
+
+Pruebas (en orden)
+
+1. Captura de juego. Con «Fuente» en «Escritorio», activa la «Repetición
+   instantánea». Juega unos segundos con movimiento y sonido en un juego
+   a pantalla completa y en un juego en modo ventana sin bordes. Pulsa
+   «Guardar clip» tras cada prueba y abre ambos vídeos en Shadowless.
+   Correcto: los dos muestran el juego en movimiento y se oye el juego.
+   Anota OK/FALLO y una línea con los juegos, sus modos y lo que viste.
+
+2. Repetición instantánea. Con la repetición activa, haz una acción fácil
+   de reconocer y pulsa «Guardar clip» justo después. Abre el clip nuevo.
+   Correcto: se puede reproducir y contiene la acción anterior al guardado.
+   Anota OK/FALLO y una línea con el nombre, la duración y la acción.
+
+3. Atajos. En «Configuración» → «Atajos», asigna F8 a «Guardar repetición»
+   y pulsa «Hecho». Pulsa F8 mientras juegas. Luego vuelve a editar el
+   atajo, pulsa Esc y prueba a asignar F8 también a otra acción.
+   Correcto: F8 guarda un clip, Esc conserva el atajo y el duplicado
+   muestra un aviso.
+   Anota OK/FALLO y una línea con el resultado de F8, Esc y el conflicto.
+
+4. Cuatro modos de audio. En «Configuración» → «Audio», activa el
+   micrófono y reproduce sonidos de dos aplicaciones. Guarda un clip por
+   modo tras aplicar el cambio y volver a iniciar la captura. Escucha las
+   pistas por separado con «Solo» en el «Mezclador de audio» del reproductor
+   integrado. Comprueba lo siguiente:
+   - Una pista («Single track»): todo se oye en una pista.
+   - Dos pistas («Dual track»): PC y micrófono se oyen por separado.
+   - Grupos («Groups»): los grupos con pista separada se oyen aparte del PC.
+   - «Pistas individuales»: cada aplicación que suena tiene su pista
+     hasta el límite indicado por Shadowless.
+   En Windows 10, si se indica que no hay captura por aplicación, comprueba
+   que el sonido de las apps sigue en PC y que el micrófono se oye aparte.
+   Anota OK/FALLO y una línea con las pistas de cada modo y cualquier aviso.
+
+5. Voz de Discord. En Grupos, activa «Separate track» para «Chat». Entra
+   en una llamada de prueba, haz que la otra persona hable mientras suena
+   el juego y guarda un clip.
+   Correcto: en Windows 11 con captura por aplicación, la voz de Discord
+   se oye al escuchar «Chat» y desaparece al silenciar esa pista. En
+   Windows 10, si se indica la limitación, la voz sigue audible en PC.
+   Anota OK/FALLO y una línea con la pista donde se oyó la voz.
+
+6. Micrófono. En Grupos, activa el micrófono y su pista separada. Mientras
+   grabas, habla, usa «Silenciar» en el control de micrófono de la pantalla
+   principal y después «Reactivar sonido». Guarda el clip. Desactiva solo
+   la separación, inicia otra captura y guarda un segundo clip hablando.
+   Correcto: el primer clip conserva la pista de micrófono, con silencio
+   solo durante el tramo silenciado. En el segundo se oye tu voz en PC.
+   Anota OK/FALLO y una línea con lo que se oye en cada tramo y pista.
+
+7. Grabación continua. Activa la «Repetición instantánea» y pulsa «Grabar
+   con repetición». Cambia algo visible en el juego antes de «Pausar
+   grabación», durante la pausa y tras «Reanudar grabación». Ya reanudada,
+   usa F8 y luego pulsa «Detener grabación». Abre los dos vídeos.
+   Correcto: la grabación incluye los tramos activos y omite la pausa.
+   También hay un clip de repetición guardado durante la grabación.
+   Anota OK/FALLO y una línea con los nombres de los vídeos y los tramos.
+
+8. Editor rápido. Abre un clip con varias pistas en «Editor rápido».
+   Ajusta los dos extremos del intervalo y usa «Guardar cambios» →
+   «Guardar como vídeo nuevo». Después activa «Combinar las pistas de
+   audio seleccionadas en una» y guarda otro vídeo nuevo.
+   Correcto: las copias tienen el tramo elegido, la segunda tiene una
+   sola pista con el audio seleccionado y el original sigue intacto.
+   Anota OK/FALLO y una línea con la duración y las pistas de las copias.
+
+9. Excluir una aplicación (solo Windows 11). Reproduce audio reconocible
+   en dos aplicaciones. En «Configuración» → «Audio», abre «Excluded
+   applications» con «Manage», excluye una de ellas y guarda un clip.
+   Correcto: se oye la otra aplicación y la excluida queda fuera del clip.
+   Anota OK/FALLO y una línea con la aplicación excluida y lo que se oye.
+   Si usas Windows 10, anota «No aplica: Windows 10».
+
+Al terminar
+
+1. Haz doble clic en «Diagnostico.cmd» y envía el ZIP que aparece en el
+   Escritorio junto con tus notas. Si quieres añadir datos técnicos de un
+   clip, arrástralo sobre «Diagnostico.cmd». Los clips están en Clips\.
+2. Cuando hayas enviado todo y guardado los clips que quieras conservar,
+   elige «Salir» en la bandeja y borra la carpeta del kit.
+3. Si no tenías otra copia de Shadowless 0.4, puedes borrar también
+   %LOCALAPPDATA%\Shadowless\EngineHost, donde se guardan datos de OBS.

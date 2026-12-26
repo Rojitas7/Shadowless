@@ -1,0 +1,14 @@
+# page: editor:Replay_desktop.mp4
+# E: explicit discard. Trim edited, Escape asks, "Discard changes" leaves the original byte-identical and the folder unchanged.
+wait 2
+key -M alt -k z -m alt
+wait 3
+vin drag 358 940 520 940
+wait 1
+key -k Escape
+wait 1
+sh grim -c @SH@/E1-discard-dialog.png
+vin move 912 598 sleep 200 click 912 598
+wait 2
+sh grim -c @SH@/E2-after-discard.png
+@H@ verify E

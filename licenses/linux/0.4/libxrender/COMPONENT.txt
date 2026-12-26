@@ -1,0 +1,8 @@
+component: libxrender
+version: 0.9.13-1.1
+licence: HPND-sell-variant
+upstream: https://xorg.freedesktop.org/
+source: Arch Linux package libxrender-0.9.13-1.1 (PKGBUILD/sources via the Arch package archive)
+notice-files: package
+libraries:
+  libXrender.so.1

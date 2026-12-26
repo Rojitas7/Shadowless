@@ -1,0 +1,8 @@
+component: srt
+version: 1.5.7-3.1
+licence: MPL-2.0
+upstream: https://www.srtalliance.org/
+source: Arch Linux package srt-1.5.7-3.1 (PKGBUILD/sources via the Arch package archive)
+notice-files: spdx-fallback
+libraries:
+  libsrt.so.1.5

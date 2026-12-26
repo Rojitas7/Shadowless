@@ -1,0 +1,78 @@
+import { Theme } from "../../theme.slint";
+import { Icon, Icons } from "../../icons.slint";
+import { ToggleSwitch } from "../../controls.slint";
+
+// Groups mode: the four automatic categories with a "Separate track" switch each, and PC, which always exists and
+// receives everything else. Switching a category off MERGES it into PC; nothing is muted or excluded here.
+// Applications are sorted automatically; there is nothing to assign.
+export component AudioCategories inherits VerticalLayout {
+    // game, chat, music, mic (same order as `ids`)
+    in property <[bool]> separate;
+    in property <bool> mic-on;
+    in property <bool> enabled: true;
+    callback toggled(string, bool);
+    spacing: 6px;
+
+    property <[string]> ids: ["game", "chat", "music", "mic"];
+    property <[string]> names: [@tr("Game"), @tr("Chat"), @tr("Music"), @tr("Microphone")];
+    property <[string]> captions: [@tr("Detected games"), @tr("Discord and other voice apps, including calls"),
+        @tr("Spotify and other music players"), @tr("Your microphone")];
+    property <[string]> icons: [Icons.gamepad, Icons.headphones, Icons.music, Icons.mic];
+
+    for id[i] in root.ids : Rectangle {
+        property <bool> off-device: id == "mic" && !root.mic-on;
+        property <bool> on: root.separate[i];
+        height: 50px;
+        border-radius: 10px;
+        background: Theme.card;
+        border-width: 1px;
+        border-color: Theme.border;
+        opacity: off-device ? 0.55 : 1.0;
+        HorizontalLayout {
+            padding-left: 12px;
+            padding-right: 10px;
+            spacing: 10px;
+            alignment: stretch;
+            VerticalLayout { alignment: center; Icon { d: root.icons[i]; size: 18px; tint: on && !off-device ? Theme.accent : Theme.text-muted; } }
+            VerticalLayout {
+                horizontal-stretch: 1;
+                alignment: center;
+                Text { text: root.names[i]; font-size: 13px; font-weight: 700; color: Theme.text; overflow: elide; }
+                Text { text: off-device ? @tr("Microphone is off") : root.captions[i]; font-size: 11.5px; color: Theme.text-secondary; overflow: elide; }
+            }
+            Text {
+                text: off-device ? "" : on ? @tr("Separate track") : @tr("Included in PC");
+                font-size: 11.5px; font-weight: 600; vertical-alignment: center;
+                color: on ? Theme.accent : Theme.text-secondary;
+            }
+            VerticalLayout {
+                alignment: center;
+                ToggleSwitch {
+                    checked: on;
+                    label: @tr("Separate track for {}", root.names[i]);
+                    toggled(v) => { if root.enabled && !off-device { root.toggled(id, v); } }
+                }
+            }
+        }
+    }
+    Rectangle {
+        height: 50px;
+        border-radius: 10px;
+        background: Theme.card;
+        border-width: 1px;
+        border-color: Theme.border;
+        HorizontalLayout {
+            padding-left: 12px;
+            padding-right: 12px;
+            spacing: 10px;
+            VerticalLayout { alignment: center; Icon { d: Icons.desktop; size: 18px; tint: Theme.accent; } }
+            VerticalLayout {
+                horizontal-stretch: 1;
+                alignment: center;
+                Text { text: "PC"; font-size: 13px; font-weight: 700; color: Theme.text; }
+                Text { text: @tr("Everything else, plus every category included in PC"); font-size: 11.5px; color: Theme.text-secondary; overflow: elide; }
+            }
+            Text { text: @tr("Always recorded"); font-size: 11.5px; font-weight: 600; color: Theme.text-secondary; vertical-alignment: center; }
+        }
+    }
+}

@@ -1,0 +1,175 @@
+From 932916ff69ad5e767a59376afbd6ae333c8958e1 Mon Sep 17 00:00:00 2001
+From: Shadowless <engine@shadowless.invalid>
+Date: Thu, 10 Dec 2026 07:00:35 -0500
+Subject: [PATCH 403/405] Preserve v1 summaries and verify saved packet counts
+
+---
+ include/recorder/audio_inventory.h |  2 +-
+ src/recorder/muxer.c               | 30 ++++++++++++++++++++++--------
+ src/recorder/recorder.c            | 13 +++++++------
+ src/recorder/replay_save.c         | 15 ++++++++++++++-
+ 4 files changed, 44 insertions(+), 16 deletions(-)
+
+diff --git a/include/recorder/audio_inventory.h b/include/recorder/audio_inventory.h
+index be01a41..48d20ff 100644
+--- a/include/recorder/audio_inventory.h
++++ b/include/recorder/audio_inventory.h
+@@ -131,7 +131,7 @@ static inline bool gsr_audio_inventory_report(const gsr_audio_inventory *invento
+     const bool closed = fclose(out) == 0;
+     if(success && closed)
+         gsr_log(GSR_LOG_LEVEL_INFO, "shadowless-audio-%s: %s",
+-            replay ? "replay-finalized" : failure ? "recording-result" : "finalized", json);
++            replay ? "replay-finalized" : "recording-result", json);
+     free(json);
+     return success && closed;
+ }
+diff --git a/src/recorder/muxer.c b/src/recorder/muxer.c
+index 8b9a4c0..ce76659 100644
+--- a/src/recorder/muxer.c
++++ b/src/recorder/muxer.c
+@@ -368,7 +368,8 @@ static bool spool_is_chapter_track(const AVFormatContext *context, const AVStrea
+         stream->codecpar->codec_tag == MKTAG('t', 'e', 'x', 't') && stream->nb_frames == context->nb_chapters;
+ }
+ 
+-static bool spool_validate_stage(AVFormatContext *stage, const gsr_audio_packet_stats *written, unsigned expected_streams) {
++static bool spool_validate_stage(AVFormatContext *stage, const gsr_audio_packet_stats *written,
++        unsigned expected_streams, gsr_audio_inventory *inventory) {
+     gsr_audio_packet_stats *read = calloc(stage->nb_streams, sizeof(*read));
+     AVPacket *packet = av_packet_alloc();
+     bool valid = read && packet;
+@@ -387,6 +388,18 @@ static bool spool_validate_stage(AVFormatContext *stage, const gsr_audio_packet_
+         valid = mapped < expected_streams && read[i].packets == written[mapped].packets &&
+             llabs(read[i].first_us - written[mapped].first_us) <= GSR_AUDIO_COVERAGE_TOLERANCE_US &&
+             llabs(read[i].end_us - written[mapped].end_us) <= GSR_AUDIO_COVERAGE_TOLERANCE_US;
++        if(inventory) {
++            for(size_t j = 0; j < inventory->count; ++j) {
++                gsr_audio_inventory_row *row = &inventory->rows[j];
++                if(row->index != (int)mapped)
++                    continue;
++                valid = valid && i == mapped && stage->streams[i]->codecpar->codec_type == AVMEDIA_TYPE_AUDIO;
++                row->stats = read[i];
++                if(!valid)
++                    row->reason = "muxed-packet-mismatch";
++                break;
++            }
++        }
+         ++mapped;
+     }
+     free(read);
+@@ -492,11 +505,12 @@ static bool spool_clean_publication(const char *directory, const char *base, con
+ /* Shared by normal publication and a retry supplied with validated journal identities. */
+ static bool spool_publish_stage(const gsr_audio_spool_commit *commit, const char *base, const char *stage,
+         const struct stat *published, int64_t end_us) {
+-    if(!spool_same_file(base, published)) {
+-        if(!spool_same_file(base, commit->base_identity) || !spool_same_file(stage, published) ||
+-                rename(stage, base) != 0)
+-            return false;
+-    }
++    if(spool_same_file(base, published))
++        return spool_clean_publication(commit->directory, base, published);
++
++    if(!spool_same_file(base, commit->base_identity) || !spool_same_file(stage, published) ||
++            rename(stage, base) != 0)
++        return false;
+     return gsr_spool_sync_parent(base) &&
+         spool_write_commit(commit, base, stage, published, "published", end_us) &&
+         spool_clean_publication(commit->directory, base, published);
+@@ -778,7 +792,7 @@ bool gsr_audio_spools_commit(const char *base_filepath, const char **spool_paths
+             const gsr_audio_packet_stats *track = &coverage[i];
+             if(!track->packets || track->first_us > start_us + GSR_AUDIO_COVERAGE_TOLERANCE_US ||
+                     track->end_us < end_us - GSR_AUDIO_COVERAGE_TOLERANCE_US ||
+-                    (stem && track->max_gap_us > GSR_AUDIO_COVERAGE_TOLERANCE_US)) {
++                    (type == AVMEDIA_TYPE_AUDIO && track->max_gap_us > GSR_AUDIO_COVERAGE_TOLERANCE_US)) {
+                 gsr_log(GSR_LOG_LEVEL_ERROR, "dynamic audio incomplete packet coverage for stream %u", i);
+                 if(commit->inventory) {
+                     for(size_t j = 0; j < commit->inventory->count; ++j) {
+@@ -798,7 +812,7 @@ bool gsr_audio_spools_commit(const char *base_filepath, const char **spool_paths
+             || avformat_find_stream_info(validation, NULL) < 0
+             || validation->duration <= 0 || validation->duration == AV_NOPTS_VALUE
+             || validation->nb_chapters != output->nb_chapters
+-            || !spool_validate_stage(validation, coverage, output->nb_streams)
++            || !spool_validate_stage(validation, coverage, output->nb_streams, commit ? commit->inventory : NULL)
+             || (commit && llabs(validation->duration - (inputs[0].end_us - origin_us)) > GSR_AUDIO_COVERAGE_TOLERANCE_US))
+         goto cleanup;
+     avformat_close_input(&validation);
+diff --git a/src/recorder/recorder.c b/src/recorder/recorder.c
+index 92abc4b..04ea421 100644
+--- a/src/recorder/recorder.c
++++ b/src/recorder/recorder.c
+@@ -624,6 +624,7 @@ static bool recorder_begin_audio_spools(gsr_recorder *self) {
+     self->keep_spools = spool_root != NULL;
+     self->recording_audio_incomplete = false;
+     memset(&self->recording_inventory, 0, sizeof(self->recording_inventory));
++    self->recording_inventory.additional_omissions = self->app_failure_untracked;
+     self->recording_format_name = NULL;
+     memset(&self->reserved_base_identity, 0, sizeof(self->reserved_base_identity));
+     self->recording_end_us = 0;
+@@ -685,12 +686,10 @@ static void* recorder_finalize_audio_thread(void *userdata) {
+             false, job->success ? NULL : "remux-or-publish"))
+         job->success = false;
+     if(job->success) {
+-        if(!job->format_name) {
+-            char escaped[PATH_MAX * 6 + 1];
+-            gsr_json_escape_string(escaped, sizeof(escaped), job->filepath);
+-            gsr_log(GSR_LOG_LEVEL_INFO, "shadowless-audio-finalized: {\"path\":\"%s\",\"streams\":%zu}",
+-                escaped, job->base_streams + job->count);
+-        }
++        char escaped[PATH_MAX * 6 + 1];
++        gsr_json_escape_string(escaped, sizeof(escaped), job->filepath);
++        gsr_log(GSR_LOG_LEVEL_INFO, "shadowless-audio-finalized: {\"path\":\"%s\",\"streams\":%zu}",
++            escaped, job->base_streams + job->count);
+         if(!job->keep_spools) {
+             for(size_t i = 0; i < job->count; ++i)
+                 unlink(paths[i]);
+@@ -2017,6 +2016,8 @@ int gsr_recorder_run(gsr_recorder *self) {
+     if(atomic_load(&self->running) && !recorder_report_audio_ready(self)) {
+         gsr_log(GSR_LOG_LEVEL_ERROR, "dynamic audio failed to initialize its router or spool");
+         self->should_stop_error = true;
++        if(self->spooling)
++            self->spool_failed = true;
+         gsr_recorder_stop_recording(self);
+         return GSR_ERROR_CAPTURE_FAILED;
+     }
+diff --git a/src/recorder/replay_save.c b/src/recorder/replay_save.c
+index 703d5e4..90a9573 100644
+--- a/src/recorder/replay_save.c
++++ b/src/recorder/replay_save.c
+@@ -2,6 +2,7 @@
+ #include "../../include/ffmpeg_utils.h"
+ #include "../../include/log.h"
+ #include "../../include/recorder/dynamic_audio.h"
++#include "../../include/recorder/audio_spool.h"
+ 
+ #include <string.h>
+ #include <stdlib.h>
+@@ -46,7 +47,7 @@ static bool replay_validate_file(gsr_replay_save *self) {
+         }
+         av_packet_unref(packet);
+     }
+-    valid = valid && result == AVERROR_EOF;
++    valid = valid && result == AVERROR_EOF && context->pb && context->pb->error >= 0;
+     if(valid) {
+         for(size_t i = 0; i < self->inventory->count; ++i) {
+             gsr_audio_inventory_row *row = &self->inventory->rows[i];
+@@ -283,6 +284,18 @@ bool gsr_replay_save_start(gsr_replay_save *self, AVCodecContext *video_codec_co
+         return false;
+     }
+ 
++    if(encoder->dynamic_audio) {
++        const int fd = open(self->output_filepath, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0666);
++        if(fd < 0) {
++            gsr_replay_save_cleanup(self);
++            return false;
++        }
++        if(close(fd) != 0) {
++            gsr_replay_save_cleanup(self);
++            return false;
++        }
++    }
++
+     if(!gsr_recording_output_start(&self->recording_output, self->output_filepath, settings, video_codec_context, audio_capture, hdr, video_sources)) {
+         gsr_replay_save_cleanup(self);
+         return false;
+-- 
+2.56.1
+

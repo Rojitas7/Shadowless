@@ -1,0 +1,16 @@
+# page: editor:Replay_desktop.mp4
+# H1: playback, seeking, zoom and the markers panel never make the editor dirty: Escape goes straight to the Dashboard.
+@H@ gate_open
+wait 2
+key -M alt -k z -m alt
+wait 4
+vin move 900 928 sleep 200 click 900 928
+wait 1
+vin move 262 938 sleep 200 click 262 938
+wait 1
+key -k p
+wait 1
+sh grim -c @SH@/H1a-after-seek-zoom-panel.png
+key -k Escape
+wait 2
+sh grim -c @SH@/H1b-escape-went-straight-to-dashboard.png

@@ -1,0 +1,11 @@
+component: libva
+version: 2.24.1-1.1
+licence: MIT
+upstream: https://intel.github.io/libva/
+source: Arch Linux package libva-2.24.1-1.1 (PKGBUILD/sources via the Arch package archive)
+notice-files: package
+libraries:
+  libva-drm.so.2
+  libva-wayland.so.2
+  libva-x11.so.2
+  libva.so.2

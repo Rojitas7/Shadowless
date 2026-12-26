@@ -1,0 +1,4 @@
+Arch package systemd-libs 262.2-1 ships no files under /usr/share/licenses/systemd-libs/.
+Declared licence: LGPL-2.1-or-later  CC0-1.0  GPL-2.0-or-later WITH Linux-syscall-note
+Standard SPDX texts for the declared identifiers were copied from the Arch `licenses` package (spdx/): CC0-1.0, GPL-2.0-or-later, LGPL-2.1-or-later.
+Component-specific copyright statements are NOT included; consult upstream.

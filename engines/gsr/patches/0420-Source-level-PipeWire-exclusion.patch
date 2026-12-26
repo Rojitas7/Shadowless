@@ -1,0 +1,112 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Shadowless <engine@shadowless.invalid>
+Date: Sun, 13 Dec 2026 23:00:14 -0500
+Subject: [PATCH] Exclude applications at the PipeWire routing source
+
+Never link an excluded application's PipeWire output nodes into any
+capture route (dedicated stem, PC remainder, or static/inverted route)
+and skip allocating a new stem for an already-excluded application.
+Live exclusion immediately tears down owned stem and remainder links
+without opening a route-unavailable outage; patch 0414 remains as
+defense-in-depth while any buffered stem PCM drains.
+---
+ src/pipewire_audio.c    | 29 ++++++++++++++++-------------
+ src/recorder/recorder.c |  2 ++
+ 2 files changed, 18 insertions(+), 13 deletions(-)
+
+diff --git a/src/pipewire_audio.c b/src/pipewire_audio.c
+index 2fa10e7..235960f 100644
+--- a/src/pipewire_audio.c
++++ b/src/pipewire_audio.c
+@@ -364,7 +364,7 @@ static bool has_active_stem(const gsr_pipewire_audio *self, const gsr_pipewire_a
+     return false;
+ }
+ 
+-static bool remainder_excluded(const gsr_pipewire_audio *self, const gsr_pipewire_audio_node *node) {
++static bool app_is_excluded(const gsr_pipewire_audio *self, const gsr_pipewire_audio_node *node) {
+     return self->app_choices && gsr_pipewire_audio_node_is_application(node) && node->name[0] &&
+         self->app_excluded(self->app_choices, node->name);
+ }
+@@ -373,6 +373,8 @@ static bool gsr_pipewire_audio_should_link(const gsr_pipewire_audio *self,
+     const gsr_pipewire_audio_requested_link *request, const gsr_pipewire_audio_node *node) {
+     if(!request->active || node->type != request->output_type)
+         return false;
++    if(app_is_excluded(self, node))
++        return false;
+ 
+     const bool app = gsr_pipewire_audio_node_is_application(node);
+     if(request->route == GSR_DYNAMIC_AUDIO_ROUTE_REMAINDER) {
+@@ -380,8 +382,7 @@ static bool gsr_pipewire_audio_should_link(const gsr_pipewire_audio *self,
+             return false;
+         if(!app || !node->name[0])
+             return true;
+-        return self->num_active_stems >= GSR_MAX_DYNAMIC_AUDIO_APPS &&
+-            !has_active_stem(self, node) && !remainder_excluded(self, node);
++        return self->num_active_stems >= GSR_MAX_DYNAMIC_AUDIO_APPS && !has_active_stem(self, node);
+     }
+ 
+     if(request->output_type == GSR_PIPEWIRE_AUDIO_NODE_TYPE_STREAM_OUTPUT && !app)
+@@ -662,17 +663,19 @@ static void note_owned_link_ready(gsr_pipewire_audio_link_state *state) {
+     reconcile_owned_route(self, output, left, right, false);
+ }
+ 
+-static void remove_excluded_remainder_route(gsr_pipewire_audio *self, gsr_pipewire_audio_node *node,
+-        const gsr_pipewire_audio_node *input) {
++static void remove_excluded_route(gsr_pipewire_audio *self, gsr_pipewire_audio_node *node,
++        const gsr_pipewire_audio_node *input, bool is_remainder) {
+     for(size_t i = self->num_owned_links; input && i-- > 0;) {
+         const gsr_pipewire_audio_owned_link *link = &self->owned_links[i];
+         if(link->output_node_id == node->id && link->input_node_id == input->id)
+             gsr_pipewire_audio_remove_owned_link(self, i);
+     }
+-    if(has_active_stem(self, node))
+-        return;
+-    if(self->num_active_stems >= GSR_MAX_DYNAMIC_AUDIO_APPS)
+-        gsr_pipewire_audio_report_overflow(self, node->name, true);
++    if(is_remainder) {
++        if(has_active_stem(self, node))
++            return;
++        if(self->num_active_stems >= GSR_MAX_DYNAMIC_AUDIO_APPS)
++            gsr_pipewire_audio_report_overflow(self, node->name, true);
++    }
+     if(node->missing_route_since > 0.0)
+         remember_replay_route_failure(self, node, clock_get_monotonic_seconds());
+     node->route_loss_sync = 0;
+@@ -701,8 +704,9 @@ static void gsr_pipewire_audio_create_link(gsr_pipewire_audio *self, const gsr_p
+     for(size_t i = 0; i < self->num_stream_nodes; ++i) {
+         gsr_pipewire_audio_node *output_node = &self->stream_nodes[i];
+         if(!gsr_pipewire_audio_should_link(self, requested_link, output_node)) {
+-            if(requested_link->route == GSR_DYNAMIC_AUDIO_ROUTE_REMAINDER && remainder_excluded(self, output_node))
+-                remove_excluded_remainder_route(self, output_node, stream_input_node);
++            if(dynamic && app_is_excluded(self, output_node))
++                remove_excluded_route(self, output_node, stream_input_node,
++                    requested_link->route == GSR_DYNAMIC_AUDIO_ROUTE_REMAINDER);
+             continue;
+         }
+         if(dynamic && output_node->route_loss_sync) {
+@@ -1229,8 +1233,7 @@ static void on_node_info_cb(void *data, const struct pw_node_info *info) {
+                 }
+             }
+             if(gsr_pipewire_audio_source_eligible(existing_node)) {
+-                if(detached && existing_node->ever_routed &&
+-                        (!remainder_excluded(self, existing_node) || has_active_stem(self, existing_node))) {
++                if(detached && existing_node->ever_routed && !app_is_excluded(self, existing_node)) {
+                     existing_node->route_loss_sync = 0;
+                     dynamic_route_status(self, existing_node, false);
+                 }
+diff --git a/src/recorder/recorder.c b/src/recorder/recorder.c
+index ae5ee8d..e2767f1 100644
+--- a/src/recorder/recorder.c
++++ b/src/recorder/recorder.c
+@@ -1162,6 +1162,8 @@ static bool recorder_select_app(const char *name, void *userdata) {
+     if(scan->known->count >= GSR_MAX_DYNAMIC_AUDIO_APPS ||
+             scan->recorder->num_failed_apps >= GSR_MAX_DYNAMIC_AUDIO_APPS || recorder_app_failed(scan->recorder, name))
+         return true;
++    if(scan->recorder->app_choices && recorder_app_excluded(scan->recorder->app_choices, name))
++        return true;
+     for(size_t i = 0; i < scan->known->count; ++i) {
+         if(strcasecmp(scan->known->names[i], name) == 0)
+             return true;
+-- 
+2.56.1
+

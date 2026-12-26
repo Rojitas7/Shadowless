@@ -1,0 +1,4 @@
+Arch package nettle 4.0-1.1 ships no files under /usr/share/licenses/nettle/.
+Declared licence: LGPL-3.0-or-later OR GPL-2.0-or-later
+Standard SPDX texts for the declared identifiers were copied from the Arch `licenses` package (spdx/): GPL-2.0-or-later, LGPL-3.0-or-later.
+Component-specific copyright statements are NOT included; consult upstream.

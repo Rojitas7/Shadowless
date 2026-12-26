@@ -1,0 +1,8 @@
+component: libtasn1
+version: 4.21.0-1.1
+licence: GPL-3.0-or-later  LGPL-2.1-or-later  GFDL-1.3-or-later
+upstream: https://www.gnu.org/software/libtasn1/
+source: Arch Linux package libtasn1-4.21.0-1.1 (PKGBUILD/sources via the Arch package archive)
+notice-files: package
+libraries:
+  libtasn1.so.6

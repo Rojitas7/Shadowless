@@ -1,0 +1,9 @@
+component: libtheora
+version: 1.2.0-1.1
+licence: BSD-3-Clause
+upstream: https://www.theora.org/
+source: Arch Linux package libtheora-1.2.0-1.1 (PKGBUILD/sources via the Arch package archive)
+notice-files: package
+libraries:
+  libtheoradec.so.2
+  libtheoraenc.so.2

@@ -1,0 +1,27 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Shadowless <engine@shadowless.invalid>
+Date: Sun, 13 Dec 2026 04:07:45 -0500
+Subject: [PATCH] Keep the dynamic remainder audible
+
+Patch 0414 encodes silence for any dynamic track whose included flag is false. The remainder track
+("PC (other)") is dynamic but never received a choice, so its zero-initialised flag silenced it:
+unnamed playback streams and applications past the stem cap were lost. Initialise included for every
+track set up at start; application stems still take theirs from the live choices.
+---
+ src/recorder/recorder.c | 3 +++
+ 1 file changed, 3 insertions(+)
+
+diff --git a/src/recorder/recorder.c b/src/recorder/recorder.c
+index 50a482a..7384327 100644
+--- a/src/recorder/recorder.c
++++ b/src/recorder/recorder.c
+@@ -1322,6 +1322,9 @@ static int recorder_setup_audio(gsr_recorder *self) {
+         const int audio_track_result = recorder_setup_audio_track(self, &merged, audio_stream_index, &audio_track);
+         audio_track.dynamic_source = merged.route == GSR_DYNAMIC_AUDIO_ROUTE_REMAINDER;
+         atomic_init(&audio_track.game, false);
++        /* Only application stems follow the user's exclusions. The remainder ("PC (other)") and the device
++           tracks are always encoded; the router keeps excluded applications out of the remainder. */
++        atomic_init(&audio_track.included, true);
+         if(audio_track_result != GSR_ERROR_OK) {
+             gsr_audio_track_deinit(&audio_track);
+             return audio_track_result;

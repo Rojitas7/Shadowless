@@ -1,0 +1,23 @@
+# page: dashboard
+# N4: Settings WITH an unapplied change: Alt+Z and the Hide button must not hide; message; session intact; Cancel then allows hiding.
+@H@ waitreg
+key -M alt -k z -m alt
+wait 3
+vin move 1779 40 sleep 200 click 1779 40
+wait 2
+vin move 1137 485 sleep 200 click 1137 485
+wait 1
+key -M alt -k z -m alt
+wait 2
+sh grim -c @SH@/N4a-alt-z-refused.png
+vin move 1841 40 sleep 200 click 1841 40
+wait 2
+sh grim -c @SH@/N4b-hide-button-refused.png
+vin move 1337 895 sleep 200 click 1337 895
+wait 2
+key -M alt -k z -m alt
+wait 2
+sh grim -c @SH@/N4c-hidden-after-cancel.png
+key -M alt -k z -m alt
+wait 3
+sh grim -c @SH@/N4d-reopened-dashboard.png

@@ -1,0 +1,9 @@
+component: util-linux-libs
+version: 2.42.4-1.1
+licence: BSD-2-Clause  BSD-3-Clause  BSD-4-Clause-UC  GPL-2.0-only  GPL-2.0-or-later  GPL-3.0-or-later  ISC  LGPL-2.1-or-later  LicenseRef-PublicDomain
+upstream: https://github.com/util-linux/util-linux
+source: Arch Linux package util-linux-libs-2.42.4-1.1 (PKGBUILD/sources via the Arch package archive)
+notice-files: package
+libraries:
+  libblkid.so.1
+  libmount.so.1

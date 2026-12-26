@@ -1,0 +1,45 @@
+# Footprint (binaries, direct NEEDED, resolved ldd closure) 2026-12-11T01:29:13-05:00
+2755864 bytes  NEEDED=22  ldd=230  <scratch>/20261211-legacy-build/build/app/shadowless
+139608 bytes  NEEDED=13  ldd=155  <scratch>/20261211-legacy-build/build/plugins/libshadowless-overlay.so.1.0.0
+639296 bytes  NEEDED=21  ldd=171  <scratch>/20261211-legacy-build/build/engine/gpu-screen-recorder.bin
+54186096 bytes  NEEDED=7  ldd=208  <evidence-root>/e2e-bundle-2fa7fc5+0412/bin/shadowless-app
+9441288 bytes  NEEDED=4  ldd=5  <evidence-root>/e2e-bundle-2fa7fc5+0412/bin/shadowless-core
+728048 bytes  NEEDED=21  ldd=171  <evidence-root>/e2e-bundle-2fa7fc5+0412/engine/gpu-screen-recorder
+## legacy app NEEDED
+[libLayerShellQtInterface.so.6]
+[libavformat.so.63]
+[libavcodec.so.63]
+[libavutil.so.61]
+[libswscale.so.10]
+[libmpv.so.2]
+[libQt6MultimediaWidgets.so.6]
+[libQt6Multimedia.so.6]
+[libQt6OpenGLWidgets.so.6]
+[libQt6Widgets.so.6]
+[libQt6OpenGL.so.6]
+[libQt6Gui.so.6]
+[libGLX.so.0]
+[libOpenGL.so.0]
+[libQt6Network.so.6]
+[libQt6DBus.so.6]
+[libQt6Concurrent.so.6]
+[libQt6Core.so.6]
+[libstdc++.so.6]
+[libm.so.6]
+[libgcc_s.so.1]
+[libc.so.6]
+## unified app NEEDED
+[libmpv.so.2]
+[libxkbcommon.so.0]
+[libfontconfig.so.1]
+[libgcc_s.so.1]
+[libm.so.6]
+[libc.so.6]
+[ld-linux-x86-64.so.2]
+## unified core NEEDED
+[libgcc_s.so.1]
+[libm.so.6]
+[libc.so.6]
+[ld-linux-x86-64.so.2]
+shadowless-app: 54186096 -> 37185936 stripped
+shadowless-core: 9441288 -> 6943568 stripped

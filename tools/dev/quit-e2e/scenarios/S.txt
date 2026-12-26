@@ -1,0 +1,30 @@
+# page: dashboard
+# S (R7): staged Settings + a recording. Quit -> "Discard changes" -> "Keep recording" must leave the staged Settings in place.
+@H@ gate_open
+@H@ waitreg
+key -M alt -k z -m alt
+wait 3
+vin move 828 520 sleep 200 click 828 520
+wait 1
+vin move 803 644 sleep 200 click 803 644
+wait 2
+vin move 1779 40 sleep 200 click 1779 40
+wait 2
+sh grim -c @SH@/S0-settings.png
+vin move 1137 485 sleep 200 click 1137 485
+wait 1
+@H@ cmd "event 5"
+wait 1.5
+sh grim -c @SH@/S1-discard-dialog.png
+vin move 912 598 sleep 200 click 912 598
+wait 1.5
+sh grim -c @SH@/S2-recording-dialog-after-discard-consent.png
+vin move 1139 598 sleep 200 click 1139 598
+wait 1.5
+sh grim -c @SH@/S3-after-keep-recording-settings-still-staged.png
+@H@ cmd "event 5"
+wait 1.5
+sh grim -c @SH@/S4-fresh-quit-asks-for-consent-again.png
+vin move 1139 598 sleep 200 click 1139 598
+wait 1
+@H@ verify S

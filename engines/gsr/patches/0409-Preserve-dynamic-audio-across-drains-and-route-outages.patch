@@ -1,0 +1,541 @@
+From 426ecca59dee578e971b7daec3522d31e4138f60 Mon Sep 17 00:00:00 2001
+From: Shadowless <engine@shadowless.invalid>
+Date: Thu, 10 Dec 2026 14:53:06 -0500
+Subject: [PATCH] Preserve dynamic audio across recording drains and route
+ outages
+
+---
+ include/pipewire_audio.h |   6 +-
+ src/pipewire_audio.c     |  93 +++++++++++++++++++++-----
+ src/recorder/recorder.c  | 140 +++++++++++++++++++++++++--------------
+ 3 files changed, 173 insertions(+), 66 deletions(-)
+
+diff --git a/include/pipewire_audio.h b/include/pipewire_audio.h
+index 9877e48..bc8f065 100644
+--- a/include/pipewire_audio.h
++++ b/include/pipewire_audio.h
+@@ -16,6 +16,7 @@ typedef enum {
+ } gsr_pipewire_audio_node_type;
+ 
+ #define GSR_ROUTE_FAILURE_HISTORY 66
++#define GSR_REPLAY_ROUTE_FAILURE_HISTORY 1024
+ 
+ typedef struct {
+     uint32_t id;
+@@ -120,7 +121,8 @@ typedef struct {
+     uint64_t route_failures;
+     char route_failure_names[GSR_ROUTE_FAILURE_HISTORY][256];
+     struct gsr_replay_route_failure *replay_route_failures, *replay_route_failures_tail;
+-    double replay_route_history_lost_through;
++    size_t num_replay_route_failures;
++    double replay_route_history_lost_from, replay_route_history_lost_through;
+     bool overflow_limit_reported;
+     bool dynamic_audio;
+     bool running;
+@@ -186,6 +188,8 @@ bool gsr_pipewire_audio_add_link_from_sources_to_stream(gsr_pipewire_audio *self
+ bool gsr_pipewire_audio_add_link_from_sources_to_sink(gsr_pipewire_audio *self, const char **source_names, int num_source_names, const char *sink_name_input);
+ 
+ /* A private dynamic stream is staged until the recorder can commit its track. */
++/* A NULL router prepares a private stem input. The recorder stages its route
++   on the capture thread before the input is published. */
+ bool gsr_pipewire_audio_stage_route(gsr_pipewire_audio *self, gsr_dynamic_audio_route route, const char *app, const char *input);
+ uint64_t gsr_pipewire_audio_route_failures(gsr_pipewire_audio *self, bool check_pending);
+ typedef void (*gsr_pipewire_audio_route_failure_cb)(const char *name, const char *reason, void *userdata);
+diff --git a/src/pipewire_audio.c b/src/pipewire_audio.c
+index 36f7046..0df59e3 100644
+--- a/src/pipewire_audio.c
++++ b/src/pipewire_audio.c
+@@ -172,8 +172,12 @@ typedef struct {
+     struct spa_hook proxy_listener, link_listener;
+     bool bound, established, rejected;
+     uint32_t id;
++    gsr_pipewire_audio *router;
++    uint32_t output_node_id, input_node_id;
+ } gsr_pipewire_audio_link_state;
+ 
++static void note_owned_link_loss(gsr_pipewire_audio_link_state *state);
++
+ static void owned_link_bound(void *userdata, uint32_t id) {
+     gsr_pipewire_audio_link_state *state = userdata;
+     state->bound = true;
+@@ -182,6 +186,7 @@ static void owned_link_bound(void *userdata, uint32_t id) {
+ 
+ static void owned_link_removed(void *userdata) {
+     gsr_pipewire_audio_link_state *state = userdata;
++    note_owned_link_loss(state);
+     state->rejected = true;
+ }
+ 
+@@ -194,6 +199,8 @@ static void owned_link_error(void *userdata, int seq, int res, const char *messa
+ 
+ static void owned_link_info(void *userdata, const struct pw_link_info *info) {
+     gsr_pipewire_audio_link_state *state = userdata;
++    if(info->state < PW_LINK_STATE_PAUSED)
++        note_owned_link_loss(state);
+     if(info->state <= PW_LINK_STATE_UNLINKED)
+         state->rejected = true;
+     state->established = info->state >= PW_LINK_STATE_PAUSED;
+@@ -273,6 +280,9 @@ static bool gsr_pipewire_audio_establish_owned_link(gsr_pipewire_audio *self, co
+     gsr_pipewire_audio_link_state *state = NULL;
+     if(proxy) {
+         state = pw_proxy_get_user_data(proxy);
++        state->router = self;
++        state->output_node_id = output->node_id;
++        state->input_node_id = input->node_id;
+         pw_proxy_add_listener(proxy, &state->proxy_listener, &owned_proxy_events, state);
+         pw_link_add_listener((struct pw_link*)proxy, &state->link_listener, &owned_link_events, state);
+     }
+@@ -343,11 +353,35 @@ typedef struct gsr_replay_route_failure {
+     char name[256];
+ } gsr_replay_route_failure;
+ 
+-static void remember_replay_route_failure(gsr_pipewire_audio *self, const gsr_pipewire_audio_node *node, double end) {
+-    gsr_replay_route_failure *failure = malloc(sizeof(*failure));
+-    if(!failure) {
++static void forget_replay_route_failure(gsr_pipewire_audio *self, double start, double end) {
++    if(self->replay_route_history_lost_from == 0.0 || start < self->replay_route_history_lost_from)
++        self->replay_route_history_lost_from = start;
++    if(end > self->replay_route_history_lost_through)
+         self->replay_route_history_lost_through = end;
+-        return;
++}
++
++static gsr_replay_route_failure* pop_replay_route_failure(gsr_pipewire_audio *self) {
++    gsr_replay_route_failure *first = self->replay_route_failures;
++    self->replay_route_failures = first->next;
++    if(!self->replay_route_failures)
++        self->replay_route_failures_tail = NULL;
++    --self->num_replay_route_failures;
++    return first;
++}
++
++static void remember_replay_route_failure(gsr_pipewire_audio *self, const gsr_pipewire_audio_node *node, double end) {
++    gsr_replay_route_failure *failure;
++    if(self->num_replay_route_failures == GSR_REPLAY_ROUTE_FAILURE_HISTORY) {
++        /* Reuse the oldest closed record even when a save pins pruning.
++           The range of evictions remains fail-closed until it ages out. */
++        failure = pop_replay_route_failure(self);
++        forget_replay_route_failure(self, failure->start, failure->end);
++    } else {
++        failure = malloc(sizeof(*failure));
++        if(!failure) {
++            forget_replay_route_failure(self, node->missing_route_since, end);
++            return;
++        }
+     }
+     failure->next = NULL;
+     failure->start = node->missing_route_since;
+@@ -358,16 +392,16 @@ static void remember_replay_route_failure(gsr_pipewire_audio *self, const gsr_pi
+     else
+         self->replay_route_failures = failure;
+     self->replay_route_failures_tail = failure;
++    ++self->num_replay_route_failures;
+ }
+ 
+ static void prune_replay_route_failures(gsr_pipewire_audio *self, double oldest_packet) {
+-    while(self->replay_route_failures && self->replay_route_failures->end < oldest_packet) {
+-        gsr_replay_route_failure *expired = self->replay_route_failures;
+-        self->replay_route_failures = expired->next;
+-        free(expired);
++    while(self->replay_route_failures && self->replay_route_failures->end < oldest_packet)
++        free(pop_replay_route_failure(self));
++    if(self->replay_route_history_lost_through < oldest_packet) {
++        self->replay_route_history_lost_from = 0.0;
++        self->replay_route_history_lost_through = 0.0;
+     }
+-    if(!self->replay_route_failures)
+-        self->replay_route_failures_tail = NULL;
+ }
+ 
+ static void dynamic_route_status(gsr_pipewire_audio *self, gsr_pipewire_audio_node *node, bool ready) {
+@@ -377,7 +411,7 @@ static void dynamic_route_status(gsr_pipewire_audio *self, gsr_pipewire_audio_no
+     if(node->missing_route_since == 0.0)
+         return;
+ 
+-    // Debounce the diagnostic and recording counter. Replay checks every overlap.
++    // Debounce the legacy diagnostic. Save inventories check every overlap.
+     if(!node->route_failure_reported && now - node->missing_route_since >= 0.5) {
+         char escaped[256 * 6 + 1];
+         gsr_json_escape_string(escaped, sizeof(escaped), node->name);
+@@ -395,6 +429,29 @@ static void dynamic_route_status(gsr_pipewire_audio *self, gsr_pipewire_audio_no
+     }
+ }
+ 
++static gsr_pipewire_audio_node* gsr_pipewire_audio_get_node_by_id(gsr_pipewire_audio *self, uint32_t node_id);
++
++static void note_owned_link_loss(gsr_pipewire_audio_link_state *state) {
++    if(!owned_link_ready(state) || !state->router)
++        return;
++
++    gsr_pipewire_audio *self = state->router;
++    gsr_pipewire_audio_node *output = gsr_pipewire_audio_get_node_by_id(self, state->output_node_id);
++    const gsr_pipewire_audio_node *input = gsr_pipewire_audio_get_node_by_id(self, state->input_node_id);
++    if(!output || !input)
++        return;
++
++    for(size_t i = 0; i < self->num_requested_links; ++i) {
++        const gsr_pipewire_audio_requested_link *request = &self->requested_links[i];
++        if(request->route != GSR_DYNAMIC_AUDIO_ROUTE_NONE &&
++                strcasecmp(request->input_name, input->name) == 0 &&
++                gsr_pipewire_audio_should_link(self, request, output)) {
++            dynamic_route_status(self, output, false);
++            return;
++        }
++    }
++}
++
+ static void gsr_pipewire_audio_create_link(gsr_pipewire_audio *self, const gsr_pipewire_audio_requested_link *requested_link) {
+     if(!requested_link->active)
+         return;
+@@ -525,10 +582,11 @@ uint64_t gsr_pipewire_audio_describe_replay_route_failures(gsr_pipewire_audio *s
+     }
+     if(self->core_failed)
+         callback("PipeWire routes", "router-disconnected", userdata);
+-    const bool history_lost = self->replay_route_history_lost_through > 0.0 &&
+-        self->replay_route_history_lost_through >= start;
++    if(self->replay_route_history_lost_through > 0.0)
++        describe_replay_outage("PipeWire route history", self->replay_route_history_lost_from,
++            self->replay_route_history_lost_through, start, end, callback, userdata);
+     pw_thread_loop_unlock(self->thread_loop);
+-    return history_lost;
++    return 0;
+ }
+ 
+ uint64_t gsr_pipewire_audio_route_failures(gsr_pipewire_audio *self, bool check_pending) {
+@@ -1019,8 +1077,11 @@ static void registry_event_global_remove(void *data, uint32_t id) {
+         const gsr_pipewire_audio_owned_link *link = &self->owned_links[i];
+         if(link->output_port_id == id || link->input_port_id == id ||
+                 link->output_node_id == id || link->input_node_id == id ||
+-                (link->state && link->state->bound && link->state->id == id))
++                (link->state && link->state->bound && link->state->id == id)) {
++            if(link->output_node_id != id)
++                note_owned_link_loss(link->state);
+             gsr_pipewire_audio_remove_owned_link(self, i);
++        }
+     }
+     if(gsr_pipewire_audio_remove_node_by_id(self, id)) {
+         //fprintf(stderr, "removed node\n");
+@@ -1359,6 +1420,8 @@ bool gsr_pipewire_audio_add_link_from_sources_to_sink(gsr_pipewire_audio *self,
+ }
+ 
+ bool gsr_pipewire_audio_stage_route(gsr_pipewire_audio *self, gsr_dynamic_audio_route route, const char *app, const char *input) {
++    if(!self)
++        return route == GSR_DYNAMIC_AUDIO_ROUTE_STEM;
+     return gsr_pipewire_audio_add_links_to_output(self, &app, route == GSR_DYNAMIC_AUDIO_ROUTE_STEM ? 1 : 0, input,
+         GSR_PIPEWIRE_AUDIO_NODE_TYPE_STREAM_OUTPUT, GSR_PIPEWIRE_AUDIO_LINK_INPUT_TYPE_STREAM, false, route);
+ }
+diff --git a/src/recorder/recorder.c b/src/recorder/recorder.c
+index d62d81b..cfd481e 100644
+--- a/src/recorder/recorder.c
++++ b/src/recorder/recorder.c
+@@ -108,7 +108,7 @@ struct gsr_recorder {
+     size_t num_failed_apps;
+     bool app_failure_untracked;
+     bool failed_app_limit_reported;
+-    uint64_t recording_route_failures;
++    double recording_wall_start, recording_wall_end;
+     bool keep_spools;
+     char manifest_base[PATH_MAX];
+     size_t manifest_base_streams;
+@@ -168,6 +168,7 @@ struct gsr_recorder {
+     int num_plugin_filepaths;
+ #ifdef GSR_APP_AUDIO
+     gsr_pipewire_audio *pipewire_audio;
++    bool (*stage_discovered_route)(gsr_pipewire_audio *, gsr_dynamic_audio_route, const char *, const char *);
+ #endif
+ };
+ 
+@@ -628,6 +629,7 @@ static bool recorder_begin_audio_spools(gsr_recorder *self) {
+     self->recording_format_name = NULL;
+     memset(&self->reserved_base_identity, 0, sizeof(self->reserved_base_identity));
+     self->recording_end_us = 0;
++    self->recording_wall_end = 0.0;
+     self->manifest_base[0] = '\0';
+     self->manifest_base_streams = self->settings.is_replaying ? !self->audio_only : self->av_format_context->nb_streams;
+     if(self->settings.is_replaying) {
+@@ -648,12 +650,6 @@ static bool recorder_begin_audio_spools(gsr_recorder *self) {
+             continue;
+         self->spool_failed = true;
+         gsr_audio_inventory_omit(&self->recording_inventory, track->name, "spool-open");
+-#ifdef GSR_APP_AUDIO
+-        if(track->application_name[0]) {
+-            recorder_report_app_failure(track->application_name, "spool-open");
+-            continue;
+-        }
+-#endif
+         gsr_log(GSR_LOG_LEVEL_ERROR, "failed to open the dynamic audio spool for '%s'", track->name);
+     }
+     return true;
+@@ -949,12 +945,18 @@ static bool recorder_copy_app(const char *name, void *userdata) {
+     return true;
+ }
+ 
++enum {
++    GSR_AUDIO_DISCOVERY_PENDING,
++    GSR_AUDIO_DISCOVERY_READY,
++    GSR_AUDIO_DISCOVERY_ABANDONED,
++};
++
+ /* One unpublished track at a time. The worker never touches live tracks, the
+-   encoder, spools or filter_mutex, including while waiting on Pulse/PipeWire. */
++   encoder, spools or router, including while waiting on Pulse. */
+ typedef struct recorder_audio_discovery {
+-    pthread_t thread;
+-    atomic_bool finished;
+-    gsr_recorder *recorder;
++    atomic_int finished;
++    gsr_recorder_settings settings;
++    bool force_no_audio_offset;
+     int stream_index;
+     gsr_audio_track track;
+     char name[GSR_AUDIO_INPUT_NAME_MAX_SIZE];
+@@ -992,7 +994,7 @@ static bool recorder_app_failed(const gsr_recorder *self, const char *name) {
+ }
+ 
+ static void recorder_reject_app(gsr_recorder *self, const char *name, const char *reason) {
+-    if(self->spooling) {
++    if(self->spooling && self->replay_recording_drain_deadline == 0.0) {
+         self->recording_audio_incomplete = true;
+         gsr_audio_inventory_omit(&self->recording_inventory, name, reason);
+     }
+@@ -1035,8 +1037,11 @@ static void recorder_report_app_failure(const char *name, const char *reason) {
+ static const char* recorder_start_optional_track(gsr_recorder *self, gsr_audio_track *track) {
+     if(gsr_audio_capture_start_track(&self->audio_capture, track) != GSR_ERROR_OK)
+         return "thread-start";
+-    if(!recorder_start_audio_spool(self, track))
+-        return "spool-open";
++    if(self->replay_recording_drain_deadline == 0.0 && !recorder_start_audio_spool(self, track)) {
++        self->spool_failed = true;
++        gsr_audio_inventory_omit(&self->recording_inventory, track->name, "spool-open");
++        gsr_log(GSR_LOG_LEVEL_ERROR, "failed to open the dynamic audio spool for '%s'", track->name);
++    }
+     return NULL;
+ }
+ 
+@@ -1130,21 +1135,38 @@ static int recorder_next_audio_stream_index(const gsr_recorder *self) {
+     return self->audio_capture.tracks[self->audio_capture.num_tracks - 1]->stream_index + 1;
+ }
+ 
++static void recorder_free_audio_discovery(recorder_audio_discovery *job) {
++    gsr_audio_track_deinit(&job->track);
++    free((char*)job->settings.ffmpeg_audio_opts);
++    free(job);
++}
++
+ static void* recorder_discover_audio_thread(void *userdata) {
+     recorder_audio_discovery *job = userdata;
+-    job->result = recorder_prepare_app(job->recorder, job->name, job->stream_index, &job->track);
++    /* Run the shared track setup with private codec settings and no live
++       router or encoder. A stem's route is staged when the result is taken. */
++    gsr_recorder setup = {
++        .settings = job->settings,
++        .dynamic_audio = true,
++        .force_no_audio_offset = job->force_no_audio_offset,
++    };
++    job->result = recorder_prepare_app(&setup, job->name, job->stream_index, &job->track);
+     job->prepared = job->result == GSR_ERROR_OK;
+-    atomic_store(&job->finished, true);
++    if(atomic_exchange(&job->finished, GSR_AUDIO_DISCOVERY_READY) == GSR_AUDIO_DISCOVERY_ABANDONED)
++        recorder_free_audio_discovery(job);
+     return NULL;
+ }
+ 
+ static void recorder_join_audio_discovery(gsr_recorder *self) {
+     recorder_audio_discovery *job = self->audio_discovery;
+-    if(!job) return;
+-    pthread_join(job->thread, NULL);
+-    gsr_audio_track_deinit(&job->track);
+-    free(job);
++    if(!job)
++        return;
++
++    /* STOP abandons an unfinished result immediately. The detached worker
++       owns only private data, and frees it when its open returns. */
+     self->audio_discovery = NULL;
++    if(atomic_exchange(&job->finished, GSR_AUDIO_DISCOVERY_ABANDONED) == GSR_AUDIO_DISCOVERY_READY)
++        recorder_free_audio_discovery(job);
+ }
+ 
+ static int recorder_discover_audio(gsr_recorder *self) {
+@@ -1160,19 +1182,19 @@ static int recorder_discover_audio(gsr_recorder *self) {
+     }
+     if(self->audio_discovery) {
+         recorder_audio_discovery *job = self->audio_discovery;
+-        if(!atomic_load(&job->finished))
++        if(atomic_load(&job->finished) != GSR_AUDIO_DISCOVERY_READY)
+             return GSR_ERROR_OK;
+-        pthread_join(job->thread, NULL);
+-        if(job->prepared) {
++        if(!job->prepared || !self->stage_discovered_route(self->pipewire_audio,
++                GSR_DYNAMIC_AUDIO_ROUTE_STEM, job->name, job->track.route_input)) {
++            recorder_reject_app(self, job->name, "input-open");
++        } else {
++            job->track.pipewire_audio = self->pipewire_audio;
+             if(self->app_choices)
+                 recorder_apply_app_choice(&job->track, self->app_choices);
+             recorder_register_app(self, &job->track);
+-        } else {
+-            recorder_reject_app(self, job->name, "input-open");
+         }
+-        gsr_audio_track_deinit(&job->track);
+-        free(job);
+         self->audio_discovery = NULL;
++        recorder_free_audio_discovery(job);
+     }
+ 
+     char name[GSR_AUDIO_INPUT_NAME_MAX_SIZE] = {0};
+@@ -1183,15 +1205,29 @@ static int recorder_discover_audio(gsr_recorder *self) {
+         recorder_reject_app(self, name, "discovery-allocation");
+         return GSR_ERROR_OK;
+     }
+-    job->recorder = self;
++    job->settings.audio_codec = self->settings.audio_codec;
++    job->settings.audio_bitrate = self->settings.audio_bitrate;
++    job->settings.fps = self->settings.fps;
++    if(self->settings.ffmpeg_audio_opts) {
++        job->settings.ffmpeg_audio_opts = strdup(self->settings.ffmpeg_audio_opts);
++        if(!job->settings.ffmpeg_audio_opts) {
++            free(job);
++            recorder_reject_app(self, name, "discovery-allocation");
++            return GSR_ERROR_OK;
++        }
++    }
++    job->force_no_audio_offset = self->force_no_audio_offset;
+     job->stream_index = recorder_next_audio_stream_index(self);
+     memcpy(job->name, name, sizeof(job->name));
+-    atomic_init(&job->finished, false);
+-    if(pthread_create(&job->thread, NULL, recorder_discover_audio_thread, job) != 0) {
++    atomic_init(&job->finished, GSR_AUDIO_DISCOVERY_PENDING);
++    pthread_t thread;
++    if(pthread_create(&thread, NULL, recorder_discover_audio_thread, job) != 0) {
++        free((char*)job->settings.ffmpeg_audio_opts);
+         free(job);
+         recorder_reject_app(self, name, "discovery-thread-start");
+         return GSR_ERROR_OK;
+     }
++    pthread_detach(thread);
+     self->audio_discovery = job;
+     return GSR_ERROR_OK;
+ }
+@@ -1347,6 +1383,7 @@ gsr_recorder* gsr_recorder_create(const gsr_recorder_params *params, const gsr_r
+     self->num_plugin_filepaths = params->num_plugin_filepaths;
+ #ifdef GSR_APP_AUDIO
+     self->pipewire_audio = params->pipewire_audio;
++    self->stage_discovered_route = gsr_pipewire_audio_stage_route;
+ #endif
+ 
+     const struct {
+@@ -1660,13 +1697,9 @@ static void recorder_omit_route_failure(const char *name, const char *reason, vo
+ static void recorder_check_recording_routes(gsr_recorder *self) {
+ #ifdef GSR_APP_AUDIO
+     if(self->spooling && self->pipewire_audio) {
+-        self->recording_inventory.additional_omissions += gsr_pipewire_audio_describe_route_failures(
+-            self->pipewire_audio, self->recording_route_failures, recorder_omit_route_failure, &self->recording_inventory);
+-    }
+-    if(self->spooling && self->audio_discovery) {
+-        self->recording_audio_incomplete = true;
+-        gsr_audio_inventory_omit(&self->recording_inventory, self->audio_discovery->name, "discovery-pending-at-stop");
+-        recorder_report_app_failure(self->audio_discovery->name, "discovery-pending-at-stop");
++        self->recording_inventory.additional_omissions += gsr_pipewire_audio_describe_replay_route_failures(
++            self->pipewire_audio, self->recording_wall_start, self->recording_wall_end,
++            recorder_omit_route_failure, &self->recording_inventory);
+     }
+ #else
+     (void)self;
+@@ -1693,9 +1726,16 @@ static void recorder_reply_with_recording_position(gsr_recorder *self) {
+ }
+ 
+ static void recorder_snapshot_media_end(gsr_recorder *self) {
+-    if(self->spooling && self->recording_end_us == 0)
+-        self->recording_end_us = llround(fmax(0.0,
+-            gsr_recording_clock_get_media_time(self->recording_clock) - self->record_start_time) * AV_TIME_BASE);
++    if(!self->spooling || self->recording_wall_end > 0.0)
++        return;
++
++    self->recording_wall_end = clock_get_monotonic_seconds();
++    self->recording_end_us = llround(fmax(0.0,
++        gsr_recording_clock_get_media_time(self->recording_clock) - self->record_start_time) * AV_TIME_BASE);
++#ifdef GSR_APP_AUDIO
++    if(self->audio_discovery)
++        gsr_audio_inventory_omit(&self->recording_inventory, self->audio_discovery->name, "discovery-pending-at-stop");
++#endif
+ }
+ 
+ static bool recorder_stop_replay_recording_output(gsr_recorder *self) {
+@@ -1732,12 +1772,15 @@ static bool recorder_stop_replay_recording_output(gsr_recorder *self) {
+ }
+ 
+ static void recorder_apply_replay_recording_toggle(gsr_recorder *self) {
+-    const int request = atomic_exchange(&self->replay_recording_request, GSR_REPLAY_RECORDING_REQUEST_NONE);
+     if(self->replay_recording_drain_deadline > 0) {
+         if(clock_get_monotonic_seconds() >= self->replay_recording_drain_deadline)
+             recorder_stop_replay_recording_output(self);
+         return;
+     }
++    if(self->audio_finalizer)
++        return;
++
++    const int request = atomic_exchange(&self->replay_recording_request, GSR_REPLAY_RECORDING_REQUEST_NONE);
+     if(request == GSR_REPLAY_RECORDING_REQUEST_NONE)
+         return;
+ 
+@@ -1756,7 +1799,7 @@ static void recorder_apply_replay_recording_toggle(gsr_recorder *self) {
+     if(new_replay_recording_state == self->replay_recording)
+         return;
+ 
+-    if(new_replay_recording_state && (self->audio_finalizer || self->spooling)) {
++    if(new_replay_recording_state && self->spooling) {
+         if(self->callbacks.recording_started) self->callbacks.recording_started(NULL, self->callbacks.userdata);
+         return;
+     }
+@@ -1780,10 +1823,7 @@ static void recorder_apply_replay_recording_toggle(gsr_recorder *self) {
+         if(!self->dynamic_audio) recording_audio.num_tracks = self->audio_capture.num_tracks;
+         self->recording_origin_us = 0;
+         self->recording_origin_known = false;
+-#ifdef GSR_APP_AUDIO
+-        if(self->dynamic_audio)
+-            self->recording_route_failures = gsr_pipewire_audio_route_failures(self->pipewire_audio, false);
+-#endif
++        self->recording_wall_start = clock_get_monotonic_seconds();
+         const bool spool_started = filepath_created && recorder_begin_audio_spools(self);
+         const bool output_reserved = spool_started && (!self->dynamic_audio ||
+             recorder_reserve_dynamic_output(self->replay_recording_filepath, &self->reserved_base_identity));
+@@ -1879,6 +1919,8 @@ static void recorder_prune_replay_route_failures(gsr_recorder *self) {
+     if(oldest == 0.0)
+         oldest = clock_get_monotonic_seconds();
+     pthread_mutex_unlock(&self->encoder.replay_mutex);
++    if(self->spooling)
++        oldest = fmin(oldest, self->recording_wall_start);
+     gsr_pipewire_audio_prune_replay_route_failures(self->pipewire_audio, oldest);
+ }
+ #endif
+@@ -2026,6 +2068,7 @@ int gsr_recorder_run(gsr_recorder *self) {
+ 
+     gsr_recording_clock_start(self->recording_clock);
+     self->record_start_time = gsr_recording_clock_get_start_time(self->recording_clock);
++    self->recording_wall_start = self->record_start_time;
+ 
+     if(gsr_audio_capture_start(&self->audio_capture, self->audio_max_frame_size, self->uses_amix) != GSR_ERROR_OK) {
+         /* The audio threads that did start have to stop before they can be joined */
+@@ -2081,8 +2124,7 @@ int gsr_recorder_run(gsr_recorder *self) {
+ 
+     while(atomic_load(&self->running)) {
+ #ifdef GSR_APP_AUDIO
+-        if(self->dynamic_audio && self->replay_recording_drain_deadline == 0 &&
+-                clock_get_monotonic_seconds() >= self->next_audio_discovery) {
++        if(self->dynamic_audio && clock_get_monotonic_seconds() >= self->next_audio_discovery) {
+             self->next_audio_discovery = clock_get_monotonic_seconds() + 0.10;
+             recorder_sample_audio_discovery_clock(self);
+             gsr_pipewire_audio_route_failures(self->pipewire_audio, false);
+@@ -2140,8 +2182,6 @@ static void gsr_recorder_stop_recording(gsr_recorder *self) {
+     atomic_store(&self->running, 0);
+     recorder_snapshot_media_end(self);
+ #ifdef GSR_APP_AUDIO
+-    if(self->spooling && self->audio_discovery)
+-        gsr_audio_inventory_omit(&self->recording_inventory, self->audio_discovery->name, "discovery-pending-at-stop");
+     recorder_join_audio_discovery(self);
+ #endif
+ 
+-- 
+2.56.1
+

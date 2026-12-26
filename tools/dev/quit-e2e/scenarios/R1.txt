@@ -1,0 +1,13 @@
+# page: player:Replay_a.mp4
+# R1: Dashboard (after hide/reopen) -> click the newest Recent replay -> the Media Player must show the clip (physical RC6 failure path). Needs E2E_EXTRA_SH adding a clip.
+@H@ waitreg
+key -M alt -k z -m alt
+wait 3
+key -M alt -k z -m alt
+wait 1
+key -M alt -k z -m alt
+wait 4
+sh grim -c @SH@/R1a-dashboard.png
+vin move 1030 440 sleep 300 click 1030 440
+wait 5
+sh grim -c @SH@/R1b-after-click.png

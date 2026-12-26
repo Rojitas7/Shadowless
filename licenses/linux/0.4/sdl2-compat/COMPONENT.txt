@@ -1,0 +1,8 @@
+component: sdl2-compat
+version: 2.32.74-1.1
+licence: Zlib
+upstream: https://github.com/libsdl-org/sdl2-compat
+source: Arch Linux package sdl2-compat-2.32.74-1.1 (PKGBUILD/sources via the Arch package archive)
+notice-files: package
+libraries:
+  libSDL2-2.0.so.0

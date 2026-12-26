@@ -1,0 +1,146 @@
+From 2b69dcd329b3e0ac77e0e20621d92bd15e0f883b Mon Sep 17 00:00:00 2001
+From: Shadowless <engine@shadowless.invalid>
+Date: Wed, 9 Dec 2026 23:33:10 -0500
+Subject: [PATCH 303/303] Read live gain away from capture threads
+
+---
+ include/recorder/audio_capture.h |  4 +-
+ src/recorder/audio_capture.c     | 86 ++++++++++++++++++++++++++++----
+ 2 files changed, 76 insertions(+), 14 deletions(-)
+
+diff --git a/include/recorder/audio_capture.h b/include/recorder/audio_capture.h
+index ddc7ec0..3a0fea9 100644
+--- a/include/recorder/audio_capture.h
++++ b/include/recorder/audio_capture.h
+@@ -71,9 +71,7 @@ struct gsr_audio_capture {
+ 
+     pthread_mutex_t filter_mutex;
+     bool filter_mutex_initialized;
+-    pthread_mutex_t gain_mutex;
+-    const char *levels_path;
+-    gsr_audio_gain_cache gain_cache;
++    struct gsr_audio_gain_reader *gain_reader;
+     pthread_t amix_thread;
+     bool amix_thread_created;
+     uint8_t *empty_audio;
+diff --git a/src/recorder/audio_capture.c b/src/recorder/audio_capture.c
+index 472a8e1..9ff61d1 100644
+--- a/src/recorder/audio_capture.c
++++ b/src/recorder/audio_capture.c
+@@ -170,6 +170,69 @@ static void audio_device_send_frame(gsr_audio_capture *self, gsr_audio_track *tr
+     device->frame->pts += track->codec_context->frame_size;
+ }
+ 
++typedef struct gsr_audio_gain_reader {
++    pthread_mutex_t mutex;
++    atomic_uint references;
++    atomic_bool stopped;
++    gsr_audio_gains gains;
++    char path[];
++} gsr_audio_gain_reader;
++
++static void release_gain_reader(gsr_audio_gain_reader *reader) {
++    if(atomic_fetch_sub(&reader->references, 1) == 1) {
++        pthread_mutex_destroy(&reader->mutex);
++        free(reader);
++    }
++}
++
++static void *poll_audio_gain(void *userdata) {
++    gsr_audio_gain_reader *reader = userdata;
++    while(!atomic_load(&reader->stopped)) {
++        gsr_audio_gains gains;
++        if(gsr_audio_gain_read(reader->path, &gains)) {
++            pthread_mutex_lock(&reader->mutex);
++            reader->gains = gains;
++            pthread_mutex_unlock(&reader->mutex);
++        }
++        av_usleep(60000);
++    }
++    release_gain_reader(reader);
++    return NULL;
++}
++
++/* Only the reader owns filesystem I/O. Its independent lifetime also keeps
++   STOP bounded if a regular-file read is stuck in the kernel. */
++static gsr_audio_gain_reader *start_gain_reader(const char *path) {
++    gsr_audio_gain_reader *reader = malloc(sizeof(*reader) + strlen(path) + 1);
++    if(!reader)
++        return NULL;
++    if(pthread_mutex_init(&reader->mutex, NULL) != 0) {
++        free(reader);
++        return NULL;
++    }
++    memcpy(reader->path, path, strlen(path) + 1);
++    reader->gains = (gsr_audio_gains){1.0, 1.0, 1.0, 1.0};
++    atomic_init(&reader->references, 2);
++    atomic_init(&reader->stopped, false);
++
++    pthread_attr_t attrs;
++    if(pthread_attr_init(&attrs) != 0) {
++        atomic_store(&reader->references, 1);
++        release_gain_reader(reader);
++        return NULL;
++    }
++    pthread_t thread;
++    const bool started = pthread_attr_setdetachstate(&attrs, PTHREAD_CREATE_DETACHED) == 0 &&
++        pthread_create(&thread, &attrs, poll_audio_gain, reader) == 0;
++    pthread_attr_destroy(&attrs);
++    if(!started) {
++        atomic_store(&reader->references, 1);
++        release_gain_reader(reader);
++        return NULL;
++    }
++    return reader;
++}
++
+ static bool audio_device_send_resampled_frames(gsr_audio_capture *self, gsr_audio_track *track, gsr_audio_device_capture *device, gsr_audio_resampler *resampler, double gain) {
+     while(gsr_audio_resampler_has_frame(resampler)) {
+         // The frame has to be made writable again if the frame was already sent to the audio filter because the audio filter only references
+@@ -318,11 +381,10 @@ static void* audio_device_thread(void *userdata) {
+         }
+ 
+         double gain = 1.0;
+-        if(self->levels_path && gsr_audio_resampler_has_frame(&resampler)) {
+-            pthread_mutex_lock(&self->gain_mutex);
+-            gsr_audio_gain_refresh(&self->gain_cache, self->levels_path, clock_get_monotonic_seconds());
+-            const gsr_audio_gains gains = self->gain_cache.gains;
+-            pthread_mutex_unlock(&self->gain_mutex);
++        if(self->gain_reader && gsr_audio_resampler_has_frame(&resampler)) {
++            pthread_mutex_lock(&self->gain_reader->mutex);
++            const gsr_audio_gains gains = self->gain_reader->gains;
++            pthread_mutex_unlock(&self->gain_reader->mutex);
+ 
+             gain = gsr_audio_role_gain(track->name, four_tracks, is_microphone, track->dynamic_source,
+                 track->dynamic_source && atomic_load(&track->game), &gains);
+@@ -389,9 +451,10 @@ int gsr_audio_capture_init(gsr_audio_capture *self, gsr_encoder *encoder, gsr_re
+     self->filter_mutex_initialized = true;
+ 
+     const char *levels_path = getenv("SHADOWLESS_AUDIO_LEVELS_FILE");
+-    if(levels_path && levels_path[0] && pthread_mutex_init(&self->gain_mutex, NULL) == 0) {
+-        self->levels_path = levels_path;
+-        self->gain_cache.gains = (gsr_audio_gains){1.0, 1.0, 1.0, 1.0};
++    if(levels_path && levels_path[0]) {
++        self->gain_reader = start_gain_reader(levels_path);
++        if(!self->gain_reader)
++            gsr_log(GSR_LOG_LEVEL_WARNING, "could not start levels reader; using unity gain");
+     }
+ 
+     return GSR_ERROR_OK;
+@@ -421,9 +484,10 @@ void gsr_audio_capture_deinit(gsr_audio_capture *self) {
+         pthread_mutex_destroy(&self->filter_mutex);
+         self->filter_mutex_initialized = false;
+     }
+-    if(self->levels_path) {
+-        pthread_mutex_destroy(&self->gain_mutex);
+-        self->levels_path = NULL;
++    if(self->gain_reader) {
++        atomic_store(&self->gain_reader->stopped, true);
++        release_gain_reader(self->gain_reader);
++        self->gain_reader = NULL;
+     }
+ }
+ 
+-- 
+2.56.1
+

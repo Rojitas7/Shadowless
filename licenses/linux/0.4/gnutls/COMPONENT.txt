@@ -1,0 +1,8 @@
+component: gnutls
+version: 3.8.14-1.1
+licence: GPL-3.0-or-later AND LGPL-2.1-or-later
+upstream: https://www.gnutls.org/
+source: Arch Linux package gnutls-3.8.14-1.1 (PKGBUILD/sources via the Arch package archive)
+notice-files: spdx-fallback
+libraries:
+  libgnutls.so.30

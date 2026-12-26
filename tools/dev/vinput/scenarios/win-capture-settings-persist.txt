@@ -1,0 +1,17 @@
+wait 1
+vin move 550 400 sleep 200 scroll 10
+wait 1
+vin move 550 400 scroll 8
+wait 1
+vin move 672 128 sleep 300 click 672 128
+wait 1
+vin move 600 233 sleep 300 click 600 233
+wait 1
+vin move 672 257 sleep 300 click 672 257
+wait 1
+shot y0-method-menu
+vin move 680 364 sleep 300 click 680 364
+wait 1
+vin move 941 40 sleep 300 click 941 40
+wait 2
+sh echo SAVED=$(cat settings-ui | tr ' ' '\n' | grep -E 'capture_(gpu|method)')

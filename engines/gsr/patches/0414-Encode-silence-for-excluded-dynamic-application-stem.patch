@@ -1,0 +1,58 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Shadowless <engine@shadowless.invalid>
+Date: Sat, 12 Dec 2026 20:53:34 -0500
+Subject: [PATCH] Encode silence for excluded dynamic application stems
+
+An application the user excluded keeps its stem (stable track layout) but its PCM is replaced by silence
+before encoding, re-read live from the choices file, so no saved, failed or recovered output contains it.
+---
+ include/recorder/audio_capture.h | 3 ++-
+ src/recorder/audio_capture.c     | 4 ++++
+ src/recorder/recorder.c          | 2 +-
+ 3 files changed, 7 insertions(+), 2 deletions(-)
+
+diff --git a/include/recorder/audio_capture.h b/include/recorder/audio_capture.h
+index fefe26d..fa3cccf 100644
+--- a/include/recorder/audio_capture.h
++++ b/include/recorder/audio_capture.h
+@@ -54,7 +54,8 @@ struct gsr_audio_track {
+     char application_name[GSR_AUDIO_INPUT_NAME_MAX_SIZE];
+     bool dynamic_source;
+     atomic_bool game;
+-    bool included;
++    /* Dynamic application stems only: false while the user excludes the app (re-read live). */
++    atomic_bool included;
+     int64_t initial_frames;
+     bool start_cancelled;
+ #ifdef GSR_APP_AUDIO
+diff --git a/src/recorder/audio_capture.c b/src/recorder/audio_capture.c
+index 33de672..0131b91 100644
+--- a/src/recorder/audio_capture.c
++++ b/src/recorder/audio_capture.c
+@@ -438,6 +438,10 @@ static void* audio_device_thread(void *userdata) {
+             gain = gsr_audio_role_gain(track->name, four_tracks, is_microphone, track->dynamic_source,
+                 track->dynamic_source && atomic_load(&track->game), &gains);
+         }
++        /* An excluded application's PCM is never encoded: its stem carries silence, so no saved, failed or
++           recovered output can contain it. The stem itself stays, keeping the track layout stable. */
++        if(track->dynamic_source && !atomic_load(&track->included))
++            gain = 0.0;
+         if(!audio_device_send_resampled_frames(self, track, device, &resampler, gain, managed_clock ? &after : NULL))
+             break;
+ 
+diff --git a/src/recorder/recorder.c b/src/recorder/recorder.c
+index a7549e3..e9b2fc5 100644
+--- a/src/recorder/recorder.c
++++ b/src/recorder/recorder.c
+@@ -926,7 +926,7 @@ static void recorder_apply_app_choice(gsr_audio_track *track, char *choices) {
+         recorder_parse_app_choices(choices, strlen(choices), escaped, &game, &included);
+     }
+     atomic_store(&track->game, game);
+-    track->included = included;
++    atomic_store(&track->included, included);
+     if(track->application_name[0])
+         snprintf(track->name, sizeof(track->name), "%s%s: %s", game ? "Game" : "App", included ? "" : " (off)", track->application_name);
+ }
+-- 
+2.56.1
+

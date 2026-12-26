@@ -1,0 +1,8 @@
+component: cairo
+version: 1.18.6-1.1
+licence: LGPL-2.1-only OR MPL-1.1
+upstream: https://cairographics.org/
+source: Arch Linux package cairo-1.18.6-1.1 (PKGBUILD/sources via the Arch package archive)
+notice-files: spdx-fallback
+libraries:
+  libcairo.so.2

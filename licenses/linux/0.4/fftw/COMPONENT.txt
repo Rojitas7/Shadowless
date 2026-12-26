@@ -1,0 +1,8 @@
+component: fftw
+version: 3.3.11-1.1
+licence: GPL-2.0-or-later
+upstream: http://www.fftw.org/
+source: Arch Linux package fftw-3.3.11-1.1 (PKGBUILD/sources via the Arch package archive)
+notice-files: spdx-fallback
+libraries:
+  libfftw3.so.3

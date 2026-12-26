@@ -1,0 +1,8 @@
+component: sndio
+version: 1.11.0-1
+licence: ISC
+upstream: https://sndio.org
+source: Arch Linux package sndio-1.11.0-1 (PKGBUILD/sources via the Arch package archive)
+notice-files: package
+libraries:
+  libsndio.so.9

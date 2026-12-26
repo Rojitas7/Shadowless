@@ -1,0 +1,8 @@
+component: libxfixes
+version: 6.0.2-1.1
+licence: MIT  HPND-sell-variant
+upstream: https://xorg.freedesktop.org/
+source: Arch Linux package libxfixes-6.0.2-1.1 (PKGBUILD/sources via the Arch package archive)
+notice-files: package
+libraries:
+  libXfixes.so.3

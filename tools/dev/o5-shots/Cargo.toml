@@ -1,0 +1,15 @@
+[package]
+name = "o5-shots"
+version = "0.0.1"
+edition = "2021"
+publish = false
+
+# Dev check (LEGACY_PARITY O5): renders the real overlay and editor components with Slint's software renderer
+# over several frames and checks the geometry that used to depend on transform-scale/transform-rotation.
+[dependencies]
+slint = { version = "1.19", default-features = false, features = ["std", "compat-1-2", "renderer-software", "software-renderer-systemfonts"] }
+
+[build-dependencies]
+slint-build = "1.19"
+
+[workspace]

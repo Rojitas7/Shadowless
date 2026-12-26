@@ -1,0 +1,25 @@
+key -M alt -k z -m alt
+wait 2
+vin move 917 121 sleep 300 click 917 121
+wait 2
+vin move 966 225 sleep 300 click 966 225
+wait 5
+vin move 905 69 sleep 300 click 905 69
+wait 1
+vin move 358 110 sleep 300 click 358 110
+wait 1
+vin move 340 185 sleep 300 click 340 185
+wait 1
+vin move 1031 69 sleep 300 click 1031 69
+wait 2
+vin move 665 435 sleep 300 click 665 435
+wait 4
+key -M alt -k z -m alt
+wait 3
+key -M alt -k z -m alt
+wait 2
+shot m0-card-with-cancel
+vin move 550 394 sleep 500 click 550 394
+wait 6
+shot m1-after-cancel
+sh echo CANCEL_FFMPEG=$(pgrep -c ffmpeg) FILES=$(ls -a clips | tr "\n" " ")

@@ -1,0 +1,141 @@
+import { Tr } from "../tr.slint";
+import { Theme } from "../theme.slint";
+import { AccentSlider } from "../controls.slint";
+import { Icons } from "../icons.slint";
+import { ToolButton } from "tool-button.slint";
+
+// Unified transport bar for both Quick Editor and Player (normal and fullscreen):
+// seek bar on top, then either left-aligned playback (Quick Editor) or truly centered
+// playback (Player: 3-column absolute center), plus speed, mute, volume, optional mixer,
+// optional input HUD toggle, and full screen toggle.
+export component Transport inherits Rectangle {
+    in property <bool> paused: true;
+    in property <bool> busy;
+    in property <string> time-text;
+    in property <string> speed-text: "1x";
+    in-out property <float> volume: 100;
+    in property <bool> muted: false;
+    in property <float> duration-ms;
+    in property <float> position-ms;
+    in property <bool> fullscreen-active: false;
+    in property <bool> center-playback: false;
+    in property <bool> show-prev-next: false;
+    in property <bool> has-previous: false;
+    in property <bool> has-next: false;
+    in property <bool> show-mixer-button: false;
+    in property <bool> mixer-open: false;
+    in property <bool> show-input-hud-button: false;
+    in property <bool> input-hud-shown: true;
+    callback seek(float);
+    callback toggle-play();
+    callback step-seek(float);
+    callback previous-replay();
+    callback next-replay();
+    callback change-speed(int);
+    callback set-volume(float);
+    callback toggle-fullscreen();
+    callback toggle-mute();
+    callback toggle-mixer();
+    callback toggle-input-hud();
+    property <bool> speed-hover: false;
+    property <bool> vol-hover: false;
+    property <bool> vol-pressed: false;
+    out property <bool> bar-hover: bg-ta.has-hover || root.speed-hover || root.vol-hover || seek-sl.pressed;
+    out property <bool> scrubbing: seek-sl.pressed || root.vol-pressed;
+    // Narrow pictures (small windows): drop speed and the 5 s steps (arrow keys still step), shorter volume slider;
+    // very narrow: mute button only. Play and full screen always stay.
+    property <bool> narrow: root.width < 600px;
+    property <bool> tiny: root.width < 450px;
+    property <bool> micro: root.width < 360px;
+    height: 60px;
+    border-radius: 8px;
+    background: Theme.card;
+    border-width: 1px;
+    border-color: Theme.border-control;
+    bg-ta := TouchArea { }   // swallow clicks on the bar's background and report hover
+    VerticalLayout {
+        x: 0px; y: 0px; width: parent.width; height: parent.height;
+        padding-left: 10px; padding-right: 10px; padding-top: 6px; padding-bottom: 6px; spacing: 2px;
+        seek-sl := AccentSlider {
+            height: 16px; maximum: max(1, root.duration-ms); value: root.position-ms; label: @tr("Seek");
+            edited(ms) => { if (root.duration-ms > 0) { root.seek(ms); } }
+        }
+        Rectangle {
+            height: 36px;
+
+            // Left cluster: Quick Editor shows playback + time; Player shows time only (playback is truly centered).
+            if !root.center-playback : HorizontalLayout {
+                x: 0px; y: 0px; height: parent.height; spacing: 8px; alignment: start;
+                if !root.narrow : ToolButton { size: 34px; on-video: true; icon: Icons.prev; tip: @tr("Back 5 seconds"); clicked => { root.step-seek(-5000); } }
+                ToolButton { size: 34px; on-video: true; icon: root.paused ? Icons.play : Icons.pause; filled-icon: root.paused; primary: true; tip: (root.paused ? @tr("Play") : @tr("Pause")) + "  (Space)"; clicked => { root.toggle-play(); } }
+                if !root.narrow : ToolButton { size: 34px; on-video: true; icon: Icons.next; tip: @tr("Forward 5 seconds"); clicked => { root.step-seek(5000); } }
+                if !root.micro : Text { text: root.time-text; color: #ffffff; font-size: 13px; font-weight: 600; vertical-alignment: center; }
+            }
+            if root.center-playback && !root.micro : Text {
+                x: 4px; y: 0px; height: parent.height;
+                text: root.time-text; color: #ffffff; font-size: 13px; font-weight: 600; vertical-alignment: center;
+            }
+
+            // True geometric center playback cluster (Player).
+            if root.center-playback : HorizontalLayout {
+                width: self.preferred-width;
+                x: (parent.width - self.width) / 2;
+                y: 0px; height: parent.height;
+                spacing: 6px; alignment: center;
+                if root.show-prev-next && !root.tiny : ToolButton { size: 34px; on-video: true; icon: "M19 20L9 12l10-8z M5 19V5"; tip: @tr("Previous replay"); enabled: root.has-previous; clicked => { root.previous-replay(); } }
+                if !root.narrow : ToolButton { size: 34px; on-video: true; icon: Icons.prev; tip: @tr("Back 5 seconds"); enabled: root.duration-ms > 0; clicked => { root.step-seek(-5000); } }
+                ToolButton { size: 34px; on-video: true; icon: root.paused ? Icons.play : Icons.pause; filled-icon: root.paused; primary: true; tip: (root.paused ? @tr("Play") : @tr("Pause")) + "  (Space)"; clicked => { root.toggle-play(); } }
+                if !root.narrow : ToolButton { size: 34px; on-video: true; icon: Icons.next; tip: @tr("Forward 5 seconds"); enabled: root.duration-ms > 0; clicked => { root.step-seek(5000); } }
+                if root.show-prev-next && !root.tiny : ToolButton { size: 34px; on-video: true; icon: "M5 4l10 8-10 8z M19 5v14"; tip: @tr("Next replay"); enabled: root.has-next; clicked => { root.next-replay(); } }
+            }
+
+            // Right utility cluster.
+            HorizontalLayout {
+                width: self.preferred-width;
+                x: parent.width - self.width;
+                y: 0px; height: parent.height;
+                spacing: 6px; alignment: end;
+                if root.show-input-hud-button : ToolButton {
+                    size: 34px; on-video: true; icon: Icons.keyboard;
+                    tip: root.input-hud-shown ? @tr("Hide recorded inputs") : @tr("Show recorded inputs");
+                    clicked => { root.toggle-input-hud(); }
+                }
+                if !root.narrow : Rectangle {
+                    width: 40px;
+                    accessible-role: button; accessible-label: @tr("Playback speed");
+                    border-radius: 7px; background: sp.has-hover ? #ffffff26 : transparent;
+                    Text { text: root.speed-text; color: #ffffff; font-size: 12.5px; font-weight: 700; horizontal-alignment: center; vertical-alignment: center; }
+                    sp := TouchArea {
+                        changed has-hover => { root.speed-hover = self.has-hover; }
+                        clicked => { root.change-speed(1); }
+                    }
+                }
+                ToolButton { size: 34px; on-video: true; icon: root.muted || root.volume <= 0 ? Icons.volume-off : Icons.speaker; tip: @tr("Playback volume") + " · " + (root.muted || root.volume <= 0 ? @tr("Unmute") : @tr("Mute")); clicked => { root.toggle-mute(); } }
+                if !root.tiny : Rectangle {
+                    width: root.narrow ? 56px : 84px;
+                    accessible-role: slider; accessible-label: @tr("Playback volume"); accessible-value: root.volume;
+                    Rectangle { x: 6px; width: parent.width - 12px; y: (parent.height - 4px) / 2; height: 4px; border-radius: 2px; background: #ffffff40; }
+                    Rectangle { x: 6px; y: (parent.height - 4px) / 2; height: 4px; border-radius: 2px; width: (parent.width - 12px) * (root.muted ? 0 : root.volume) / 100; background: Theme.accent; }
+                    Rectangle { x: 6px + (parent.width - 12px) * (root.muted ? 0 : root.volume) / 100 - 6px; y: (parent.height - 12px) / 2; width: 12px; height: 12px; border-radius: 6px; background: #ffffff; }
+                    vol-ta := TouchArea {
+                        changed has-hover => { root.vol-hover = self.has-hover; }
+                        changed pressed => { root.vol-pressed = self.pressed; }
+                        pointer-event(e) => { if (e.button == PointerEventButton.left && e.kind == PointerEventKind.down) { root.set-volume(max(0, min(100, (self.mouse-x - 6px) / (self.width - 12px) * 100))); } }
+                        moved => { if (self.pressed) { root.set-volume(max(0, min(100, (self.mouse-x - 6px) / (self.width - 12px) * 100))); } }
+                    }
+                }
+                if root.show-mixer-button : ToolButton {
+                    size: 34px; on-video: true; icon: Icons.sliders;
+                    tip: @tr("Audio mixer");
+                    clicked => { root.toggle-mixer(); }
+                }
+                ToolButton {
+                    size: 34px; on-video: true;
+                    icon: root.fullscreen-active ? Icons.shrink : Icons.expand;
+                    tip: (root.fullscreen-active ? @tr("Exit full screen") : @tr("Full screen")) + "  (F)";
+                    clicked => { root.toggle-fullscreen(); }
+                }
+            }
+        }
+    }
+}

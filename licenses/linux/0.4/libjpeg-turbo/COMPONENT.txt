@@ -1,0 +1,8 @@
+component: libjpeg-turbo
+version: 3.2.1-1
+licence: BSD-3-Clause  IJG
+upstream: https://libjpeg-turbo.org/
+source: Arch Linux package libjpeg-turbo-3.2.1-1 (PKGBUILD/sources via the Arch package archive)
+notice-files: package
+libraries:
+  libjpeg.so.8

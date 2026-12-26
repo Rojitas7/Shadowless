@@ -1,0 +1,33 @@
+# page: editor:Replay_a.mp4
+# P5: switch to every mixed fixture by clicking its gallery row (rows start y=195, 54 px apart), then rapid back-and-forth. Needs E2E_EXTRA_SH=tools/dev/quit-e2e/fixtures-mixed.sh
+# Pass criteria (see README): every picture shows the selected clip, the app keeps answering, no desktop colour (run with E2E_BG='#ff00ff') inside the picture area.
+@H@ waitreg
+@H@ gate_open
+key -M alt -k z -m alt
+wait 5
+vin move 350 195 sleep 200 click 350 195
+wait 4
+sh grim -c @SH@/P5a-row1.png
+vin move 350 249 sleep 200 click 350 249
+wait 4
+sh grim -c @SH@/P5b-row2.png
+vin move 350 303 sleep 200 click 350 303
+wait 4
+sh grim -c @SH@/P5c-row3.png
+vin move 350 357 sleep 200 click 350 357
+wait 4
+sh grim -c @SH@/P5d-row4.png
+vin move 350 411 sleep 200 click 350 411
+wait 4
+sh grim -c @SH@/P5e-row5.png
+vin move 350 195 sleep 200 click 350 195
+wait 1
+vin move 350 303 sleep 200 click 350 303
+wait 1
+vin move 350 195 sleep 200 click 350 195
+wait 1
+vin move 350 411 sleep 200 click 350 411
+wait 1
+vin move 350 249 sleep 200 click 350 249
+wait 5
+sh grim -c @SH@/P5f-rapid.png

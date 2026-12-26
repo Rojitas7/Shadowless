@@ -1,0 +1,153 @@
+From 758ea2fda7cc71fe47f27a282a0cb509001e665f Mon Sep 17 00:00:00 2001
+From: Shadowless <engine@shadowless.invalid>
+Date: Wed, 9 Dec 2026 23:01:14 -0500
+Subject: [PATCH 100/101] Restore stock replay timing, RAM retention, and
+ generated names
+
+---
+ include/encoder/encoder.h  |  3 ++-
+ src/encoder/encoder.c      | 13 ++++++++++---
+ src/recorder/muxer.c       | 10 ++++++++++
+ src/recorder/recorder.c    |  2 +-
+ src/recorder/replay_save.c | 14 ++++++++++++--
+ 5 files changed, 35 insertions(+), 7 deletions(-)
+
+diff --git a/include/encoder/encoder.h b/include/encoder/encoder.h
+index a5e6dd4..d488a81 100644
+--- a/include/encoder/encoder.h
++++ b/include/encoder/encoder.h
+@@ -33,6 +33,7 @@ typedef struct {
+ 
+ typedef struct {
+     gsr_replay_buffer *replay_buffer;
++    bool dynamic_audio;
+     int64_t first_pts;
+ 
+     pthread_mutex_t file_write_mutex;
+@@ -46,7 +47,7 @@ typedef struct {
+     size_t recording_destination_id_counter;
+ } gsr_encoder;
+ 
+-bool gsr_encoder_init(gsr_encoder *self, gsr_replay_storage replay_storage, size_t replay_buffer_num_packets, double replay_buffer_time, const char *replay_directory);
++bool gsr_encoder_init(gsr_encoder *self, gsr_replay_storage replay_storage, size_t replay_buffer_num_packets, double replay_buffer_time, const char *replay_directory, bool dynamic_audio);
+ /*
+     When |exiting| is set the memory of the replay buffer is left to the operating system to free, which makes
+     this much faster when the replay buffer holds several gigabytes of data. See gsr_replay_buffer_destroy_at_exit.
+diff --git a/src/encoder/encoder.c b/src/encoder/encoder.c
+index af0d834..2087cfd 100644
+--- a/src/encoder/encoder.c
++++ b/src/encoder/encoder.c
+@@ -36,11 +36,12 @@ static void gsr_write_first_frame_timestamp_file(const char *filepath) {
+     fclose(file);
+ }
+ 
+-bool gsr_encoder_init(gsr_encoder *self, gsr_replay_storage replay_storage, size_t replay_buffer_num_packets, double replay_buffer_time, const char *replay_directory) {
++bool gsr_encoder_init(gsr_encoder *self, gsr_replay_storage replay_storage, size_t replay_buffer_num_packets, double replay_buffer_time, const char *replay_directory, bool dynamic_audio) {
+     memset(self, 0, sizeof(*self));
+     self->num_recording_destinations = 0;
+     self->recording_destination_id_counter = 0;
+     self->first_pts = -1;
++    self->dynamic_audio = dynamic_audio;
+ 
+     if(pthread_mutex_init(&self->file_write_mutex, NULL) != 0) {
+         gsr_log(GSR_LOG_LEVEL_ERROR, "gsr_encoder_init: failed to create mutex");
+@@ -57,7 +58,8 @@ bool gsr_encoder_init(gsr_encoder *self, gsr_replay_storage replay_storage, size
+     self->replay_mutex_created = true;
+ 
+     if(replay_buffer_num_packets > 0) {
+-        self->replay_buffer = gsr_replay_buffer_create(replay_storage, replay_directory, replay_buffer_time, replay_buffer_num_packets);
++        self->replay_buffer = gsr_replay_buffer_create(replay_storage, replay_directory,
++            replay_storage == GSR_REPLAY_STORAGE_RAM && !dynamic_audio ? 0.0 : replay_buffer_time, replay_buffer_num_packets);
+         if(!self->replay_buffer) {
+             gsr_log(GSR_LOG_LEVEL_ERROR, "gsr_encoder_init: failed to create replay buffer");
+             gsr_encoder_deinit(self, false);
+@@ -136,7 +138,6 @@ void gsr_encoder_receive_packets(gsr_encoder *self, AVCodecContext *codec_contex
+             const int64_t packet_pts_timestamp = gsr_encoder_get_packet_timestamp(codec_context, av_packet->pts, pts);
+             const int64_t packet_dts_timestamp = gsr_encoder_get_packet_timestamp(codec_context, av_packet->dts, pts);
+ 
+-            /* Codec timestamps already use the shared capture clock. */
+ 
+             /* Flushing the encoder drains several packets at once, which all have to get their own timestamp.
+                |frame_size| is 0 for video, which uses the timestamp of the packet instead */
+@@ -148,6 +149,12 @@ void gsr_encoder_receive_packets(gsr_encoder *self, AVCodecContext *codec_contex
+ 
+             if(self->replay_buffer) {
+                 pthread_mutex_lock(&self->replay_mutex);
++                if(!self->dynamic_audio) {
++                    if(self->first_pts == -1)
++                        self->first_pts = packet_dts_timestamp;
++                    av_packet->pts -= self->first_pts;
++                    av_packet->dts -= self->first_pts;
++                }
+                 const double time_now = clock_get_monotonic_seconds();
+                 if(!gsr_replay_buffer_append(self->replay_buffer, av_packet, time_now))
+                     gsr_log(GSR_LOG_LEVEL_ERROR, "gsr_encoder_receive_packets: failed to add replay buffer data");
+diff --git a/src/recorder/muxer.c b/src/recorder/muxer.c
+index 68a1798..e0ed0e9 100644
+--- a/src/recorder/muxer.c
++++ b/src/recorder/muxer.c
+@@ -293,6 +293,16 @@ bool gsr_create_new_recording_filepath_from_timestamp(char *filepath, size_t fil
+         gsr_get_date_str(date_str, sizeof(date_str));
+     }
+ 
++    const char *dynamic_audio = getenv("SHADOWLESS_DYNAMIC_AUDIO");
++    if(!dynamic_audio || strcmp(dynamic_audio, "1") != 0) {
++        written = snprintf(filepath, filepath_size, "%s/%s_%s.%s", output_folder, filename_prefix, date_str, file_extension);
++        if(written < 0 || (size_t)written >= filepath_size) {
++            gsr_log(GSR_LOG_LEVEL_ERROR, "the output filepath is too long");
++            return false;
++        }
++        return true;
++    }
++
+     for(unsigned int index = 0;; ++index) {
+         if(index == 0)
+             written = snprintf(filepath, filepath_size, "%s/%s_%s.%s", output_folder, filename_prefix, date_str, file_extension);
+diff --git a/src/recorder/recorder.c b/src/recorder/recorder.c
+index d46b785..1639b1d 100644
+--- a/src/recorder/recorder.c
++++ b/src/recorder/recorder.c
+@@ -234,7 +234,7 @@ static int recorder_setup_encoder(gsr_recorder *self) {
+     }
+ 
+     self->encoder_initialized = true;
+-    if(!gsr_encoder_init(&self->encoder, self->settings.replay_storage, estimated_replay_buffer_packets, self->settings.replay_buffer_size_secs, self->settings.filename)) {
++    if(!gsr_encoder_init(&self->encoder, self->settings.replay_storage, estimated_replay_buffer_packets, self->settings.replay_buffer_size_secs, self->settings.filename, self->dynamic_audio)) {
+         gsr_log(GSR_LOG_LEVEL_ERROR, "failed to create encoder");
+         return GSR_ERROR_GENERIC;
+     }
+diff --git a/src/recorder/replay_save.c b/src/recorder/replay_save.c
+index dc7d2f7..1dad93f 100644
+--- a/src/recorder/replay_save.c
++++ b/src/recorder/replay_save.c
+@@ -130,6 +130,17 @@ static void* replay_save_thread(void *userdata) {
+     return NULL;
+ }
+ 
++static int64_t replay_audio_pts_offset(gsr_replay_save *self, const gsr_audio_track *track) {
++    if(self->encoder->dynamic_audio)
++        return gsr_dynamic_audio_origin(self->video_pts_offset,
++            self->video_codec_context->time_base, track->codec_context->time_base);
++
++    const gsr_replay_buffer_iterator audio_start = gsr_replay_buffer_find_keyframe(self->cloned_replay_buffer,
++        self->video_start_iterator, track->stream_index, false);
++    return audio_start.packet_index == (size_t)-1 ? 0
++        : gsr_replay_buffer_iterator_get_packet(self->cloned_replay_buffer, audio_start)->pts;
++}
++
+ bool gsr_replay_save_start(gsr_replay_save *self, AVCodecContext *video_codec_context, int video_stream_index, const gsr_audio_capture *audio_capture, gsr_encoder *encoder, const gsr_recorder_settings *settings, const char *file_extension, bool hdr, gsr_video_sources *video_sources, int current_save_replay_seconds) {
+     if(self->thread_created)
+         return true;
+@@ -172,8 +183,7 @@ bool gsr_replay_save_start(gsr_replay_save *self, AVCodecContext *video_codec_co
+ 
+     for(size_t i = 0; i < audio_capture->num_tracks; ++i) {
+         const gsr_audio_track *audio_track = audio_capture->tracks[i];
+-        const int64_t audio_pts_offset = gsr_dynamic_audio_origin(self->video_pts_offset,
+-            video_codec_context->time_base, audio_track->codec_context->time_base);
++        const int64_t audio_pts_offset = replay_audio_pts_offset(self, audio_track);
+         self->audio_pts_offsets[i].pts_offset = audio_pts_offset;
+         self->audio_pts_offsets[i].stream_index = audio_track->stream_index;
+         ++self->num_audio_pts_offsets;
+-- 
+2.56.1
+

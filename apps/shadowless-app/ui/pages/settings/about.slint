@@ -1,0 +1,68 @@
+import { Theme } from "../../theme.slint";
+import { SettingsGroup, SubtleButton, AccentButton } from "../../controls.slint";
+import { SectionHeader } from "../../settings-controls.slint";
+
+// ABOUT section: version, in-app updates (public AppImage builds only; explicit confirmation before installing) and the
+// local diagnostics export (nothing is ever uploaded).
+export component AboutSection inherits VerticalLayout {
+    in property <bool> enabled: true;
+    in property <string> version-text;
+    in property <string> update-status;
+    in property <string> update-action;
+    in property <string> update-action-label;
+    in property <bool> update-busy;
+    in property <string> diag-status;
+    in property <bool> diag-busy;
+    in property <bool> diag-done;
+    callback update-run(string);
+    callback export-diagnostics();
+    callback show-diagnostics();
+    property <bool> confirming: false;
+    spacing: 8px;
+    SectionHeader { text: @tr("UPDATES"); }
+    SettingsGroup {
+        VerticalLayout {
+            padding: 14px; spacing: 10px;
+            Text { text: "Shadowless " + root.version-text; color: Theme.text; font-size: 13px; font-weight: 700; }
+            Text { text: root.update-status; color: Theme.text-secondary; font-size: 12.5px; wrap: word-wrap; accessible-role: text; accessible-label: root.update-status; }
+            if root.confirming && root.update-action == "install" : Text {
+                text: @tr("Shadowless downloads the new AppImage from GitHub, checks its SHA-256 checksum and then replaces the current file. If anything fails, the installed version is kept. Restart Shadowless afterwards.");
+                color: Theme.text; font-size: 12px; wrap: word-wrap;
+            }
+            if root.update-action != "" : HorizontalLayout {
+                spacing: 8px; alignment: start; height: 34px;
+                if root.update-action == "check" : SubtleButton {
+                    width: 160px; text: root.update-action-label; enabled: root.enabled && !root.update-busy;
+                    clicked => { root.confirming = false; root.update-run("check"); }
+                }
+                if root.update-action == "install" && !root.confirming : AccentButton {
+                    width: 160px; font-size: 12.5px; text: root.update-action-label; enabled: root.enabled;
+                    clicked => { root.confirming = true; }
+                }
+                if root.update-action == "install" && root.confirming : AccentButton {
+                    width: 160px; font-size: 12.5px; text: @tr("Download and install"); enabled: root.enabled && !root.update-busy;
+                    clicked => { root.confirming = false; root.update-run("install"); }
+                }
+                if root.update-action == "install" && root.confirming : SubtleButton {
+                    width: 96px; text: @tr("Not now"); clicked => { root.confirming = false; }
+                }
+            }
+        }
+    }
+    SectionHeader { text: @tr("DIAGNOSTICS"); }
+    SettingsGroup {
+        VerticalLayout {
+            padding: 14px; spacing: 10px;
+            Text {
+                text: @tr("Creates a ZIP file with Shadowless logs, settings and system details to attach to a bug report. Personal paths, tokens and identifiers are removed. The file stays on this computer: Shadowless never uploads it.");
+                color: Theme.text-secondary; font-size: 12.5px; wrap: word-wrap;
+            }
+            if root.diag-status != "" : Text { text: root.diag-status; color: Theme.text; font-size: 12px; wrap: word-wrap; accessible-role: text; accessible-label: root.diag-status; }
+            HorizontalLayout {
+                spacing: 8px; alignment: start; height: 34px;
+                SubtleButton { width: 180px; text: root.diag-busy ? @tr("Exporting…") : @tr("Export diagnostics…"); enabled: root.enabled && !root.diag-busy; clicked => { root.export-diagnostics(); } }
+                if root.diag-done : SubtleButton { width: 120px; text: @tr("Show in folder"); clicked => { root.show-diagnostics(); } }
+            }
+        }
+    }
+}

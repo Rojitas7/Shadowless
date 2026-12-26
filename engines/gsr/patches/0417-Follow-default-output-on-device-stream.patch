@@ -1,0 +1,76 @@
+From: Shadowless <engine@shadowless.invalid>
+Subject: [PATCH] Follow the default output without reopening the device stream
+
+Move the PulseAudio recording stream to the new default monitor in place.
+If the audio server refuses the move, reconnect to the new target without
+the initial retry delay. Report the change to the adapter.
+
+---
+diff --git a/src/sound.c b/src/sound.c
+--- a/src/sound.c
++++ b/src/sound.c
+@@ -108,6 +108,18 @@
+     pa_xfree(p);
+ }
+ 
++static void default_output_moved(pa_context *ctx, int success, void *userdata) {
++    (void)ctx;
++    if(success)
++        return;
++
++    pa_handle *handle = userdata;
++    pthread_mutex_lock(&handle->reconnect_mutex);
++    handle->reconnect = true;
++    handle->reconnect_last_tried_seconds = -RECONNECT_TRY_TIMEOUT_SECONDS;
++    pthread_mutex_unlock(&handle->reconnect_mutex);
++}
++
+ static void subscribe_update_default_devices(pa_context *ctx, const pa_server_info *server_info, void *userdata) {
+     (void)ctx;
+     pa_handle *handle = (pa_handle*)userdata;
+@@ -117,10 +129,20 @@
+         // TODO: Size check
+         snprintf(handle->default_output_device_name, sizeof(handle->default_output_device_name), "%s.monitor", server_info->default_sink_name);
+         if(handle->device_type == DEVICE_TYPE_DEFAULT_OUTPUT && strcmp(handle->device_name, handle->default_output_device_name) != 0) {
+-            handle->reconnect = true;
+-            handle->reconnect_last_tried_seconds = clock_get_monotonic_seconds();
+-            // TODO: Size check
+             snprintf(handle->device_name, sizeof(handle->device_name), "%s", handle->default_output_device_name);
++            /* Preserve the running stream and its capture clock when changing monitors. */
++            pa_operation *move = NULL;
++            if(handle->stream && pa_stream_get_state(handle->stream) == PA_STREAM_READY) {
++                move = pa_context_move_source_output_by_name(ctx, pa_stream_get_index(handle->stream),
++                    handle->device_name, default_output_moved, handle);
++            }
++            if(move) {
++                pa_operation_unref(move);
++            } else {
++                handle->reconnect = true;
++                handle->reconnect_last_tried_seconds = -RECONNECT_TRY_TIMEOUT_SECONDS;
++            }
++            gsr_log(GSR_LOG_LEVEL_INFO, "shadowless-audio-default-output-changed");
+         }
+     }
+ 
+@@ -371,6 +393,8 @@
+         pa_stream_disconnect(p->stream);
+         pa_stream_unref(p->stream);
+         p->stream = NULL;
++        p->read_data = NULL;
++        p->read_index = p->read_length = p->output_index = 0;
+ 
+         pa_sound_device_handle_context_recreate(p);
+         if(!p->connected)
+@@ -391,8 +415,10 @@
+ 
+     // if default, don't send name, rather send NULL to indicate we are using whatever default happens to be
+     const char *connect_device_name = p->device_type == DEVICE_TYPE_DEFAULT_INPUT ? NULL : device_name;
+-    const int r = pa_stream_connect_record(p->stream, connect_device_name, &p->attr,
+-        (pa_stream_flags_t)(PA_STREAM_INTERPOLATE_TIMING|PA_STREAM_ADJUST_LATENCY|PA_STREAM_AUTO_TIMING_UPDATE|PA_STREAM_DONT_MOVE));
++    pa_stream_flags_t flags = PA_STREAM_INTERPOLATE_TIMING | PA_STREAM_ADJUST_LATENCY | PA_STREAM_AUTO_TIMING_UPDATE;
++    if(p->device_type != DEVICE_TYPE_DEFAULT_OUTPUT)
++        flags |= PA_STREAM_DONT_MOVE;
++    const int r = pa_stream_connect_record(p->stream, connect_device_name, &p->attr, flags);
+ 
+     if(r < 0) {
+         //pa_context_errno(p->context);

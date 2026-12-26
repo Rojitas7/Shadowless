@@ -1,0 +1,752 @@
+import { ScrollView } from "std-widgets.slint";
+import { FitButton, AccentCheck, AccentButton, AccentSlider, IconButton } from "../controls.slint";
+import { Icon, Icons } from "../icons.slint";
+import { Theme } from "../theme.slint";
+import { Tr } from "../tr.slint";
+import { EditorAudioRow, TrackRow, EditorMarker } from "../types.slint";
+import { AudioMixer, SharedMixerRow } from "../mixer.slint";
+import { Timeline } from "../editor/timeline.slint";
+import { Transport } from "../editor/transport.slint";
+
+export struct ImportedAudioRow {
+    id: int,
+    label: string,
+    start-ms: float,
+    duration-ms: float,
+    in-trim-ms: float,
+    out-trim-ms: float,
+    volume: float,
+    muted: bool,
+    fade-in-ms: float,
+    fade-out-ms: float,
+}
+
+// Editor page (extracted from main.slint). Owner of this file owns its Core API; properties/callbacks below are the page contract.
+export component EditorPage inherits Rectangle {
+    in property <bool> actions-enabled;
+    in property <bool> editor-busy;
+    in property <int> editor-duration-ms;
+    in-out property <float> editor-end-ms;
+    in property <string> editor-name;
+    in-out property <float> editor-start-ms;
+    in property <string> editor-status;
+    in property <[image]> editor-thumbs;
+    in property <[image]> editor-detail-thumbs;
+    in property <float> editor-detail-from;
+    in property <float> editor-detail-span;
+    callback view-changed(float, float, float);
+    in-out property <[TrackRow]> editor-tracks;
+    in-out property <float> editor-playhead-ms: 0;
+    in property <[EditorMarker]> editor-markers;
+    in-out property <int> selected-marker: -1;
+    // Video geometry contract (docs/design/EDITOR_REDESIGN_PLAN.md C1): the transparent hole in WINDOW logical coordinates.
+    // Rust converts it to libmpv margins; the layout never needs a matching constant on the Rust side.
+    callback video-rect(length, length, length, length);
+    in property <float> video-aspect;
+    in property <string> preview-state: "ready";
+    callback leave-editor();
+    callback seek-editor(float);
+    callback pause-for-trim();
+    callback seek-editor-exact(float);
+    callback request-save();
+    callback request-replace(bool);
+    in property <string> replace-loss: "";
+    in-out property <bool> export-menu-open: false;
+    in-out property <bool> replace-confirm-open: false;
+    property <bool> export-enabled: root.actions-enabled && !root.editor-busy && root.cut-ready && root.editor-end-ms - root.editor-start-ms >= 500;
+    in property <[EditorAudioRow]> editor-audio-rows;
+    in property <int> editor-output-count;
+    in property <int> editor-audio-lines;
+    in property <int> editor-audio-headers;
+    in property <bool> editor-audio-inferred;
+    in property <bool> editor-monitor-error;
+    in-out property <bool> editor-merge;
+    callback audio-row-action(int, string);
+    callback audio-merge-changed();
+    // 0.4.1 Shared Audio Mixer & Compose mode contract
+    in property <[SharedMixerRow]> mixer-rows;
+    in-out property <float> mixer-master-volume: 1.0;
+    in property <bool> mixer-master-muted: false;
+    in property <bool> mixer-limiter-active: false;
+    callback mixer-toggle-expand(int);
+    callback mixer-toggle-mute(int);
+    callback mixer-set-volume(int, float);
+    callback mixer-toggle-master-mute();
+    callback mixer-set-master-volume(float);
+    // Trim is the default mode; Compose is optional.
+    in-out property <bool> compose-mode: false;
+    in-out property <bool> show-media-lane: true;
+    in property <[ImportedAudioRow]> imported-audio;
+    callback request-import-audio();
+    callback move-imported-audio(int, float);
+    callback commit-imported-audio-move(int, float);
+    callback trim-imported-audio(int, float, float);
+    callback set-imported-audio-volume(int, float);
+    callback set-imported-audio-fades(int, float, float);
+    callback remove-imported-audio(int);
+    callback toggle-imported-audio-mute(int);
+    in property <bool> keyframe-cut;
+    in property <bool> keyframes-loading;
+    in property <bool> cut-ready;
+    in property <float> effective-start-ms;
+    callback toggle-play();
+    in-out property <bool> fullscreen: false;
+    callback step-seek(float);
+    callback change-speed(int);
+    callback set-player-volume(float);
+    in property <bool> paused: true;
+    in property <string> speed-text: "1x";
+    in-out property <float> player-volume: 100;
+    property <float> volume-before-mute: 100;
+    // Visible times: M:SS, or H:MM:SS from one hour (no milliseconds). Display only: cut points stay exact in ms.
+    pure function fmt(ms: float) -> string {
+        let total = Math.floor(max(0, ms) / 1000);
+        let sec = Math.mod(total, 60);
+        let min = Math.mod(Math.floor(total / 60), 60);
+        let hours = Math.floor(total / 3600);
+        return (hours > 0 ? hours + ":" + (min < 10 ? "0" : "") + min : "" + min) + ":" + (sec < 10 ? "0" : "") + sec;
+    }
+    function bump-volume(d: float) { root.player-volume = max(0, min(100, root.player-volume + d)); root.set-player-volume(root.player-volume); }
+
+    // All waveforms and the filmstrip share this viewport.
+    in-out property <float> view-zoom: 1;
+    in-out property <float> view-start: 0;
+    property <float> view-span: root.editor-duration-ms / max(1, root.view-zoom);
+    property <length> track-gutter: 156px;
+    property <length> scroll-gutter: 14px;
+    // Full screen: the page is just the video; the control bar shows on pointer movement and hides after 2.4 s (as in the player).
+    property <bool> bar-visible: true;
+    property <bool> bar-pinned: root.paused || fs-transport.bar-hover || fs-transport.scrubbing;
+    function nudge-bar() { root.bar-visible = true; bar-timer.restart(); }
+    changed fullscreen => { if (root.fullscreen) { root.nudge-bar(); } }
+    bar-timer := Timer { interval: 2400ms; running: root.fullscreen && root.bar-visible && !root.bar-pinned; triggered => { if (!root.bar-pinned) { root.bar-visible = false; } } }
+    function transport-time() -> string { return root.fmt(root.editor-playhead-ms) + " / " + root.fmt(root.editor-duration-ms); }
+    function toggle-mute() { if (root.player-volume <= 0) { root.player-volume = root.volume-before-mute > 0 ? root.volume-before-mute : 100; } else { root.volume-before-mute = root.player-volume; root.player-volume = 0; } root.set-player-volume(root.player-volume); }
+    // The page itself is see-through: libmpv draws the video UNDER the UI, so the hole must not be covered. The opaque
+    // page colour is painted as four slabs around the hole instead (RC3: this was the blank Quick Editor preview).
+    background: transparent;
+    // Rounded outer panel (the corners outside it get the backdrop from PanelCorners in main.slint); full screen is edge to edge.
+    border-radius: root.fullscreen ? 0px : Theme.radius-panel;
+    clip: true;
+    property <bool> compact: root.height < 410px;
+    property <length> pad: root.fullscreen ? 0px : root.compact ? 8px : 14px;
+    property <length> gap: root.fullscreen ? 0px : root.compact ? 6px : 8px;
+    // Vertical budget: every fixed row takes its height from these, and the picture gets the rest.
+    property <length> head-h: 32px;
+    property <length> trim-head-h: 22px;
+    property <length> strip-h: root.compact ? 48px : root.height < 560px ? 56px : root.height < 760px ? 64px : 76px;
+    property <length> audio-head-h: 28px;
+    property <length> cards-h: 40px;
+    property <length> bottom-h: 40px;
+    property <length> lane-h: 40px;
+    property <length> header-lane-h: 30px;
+    property <length> divider-h: 10px;
+    property <length> common-h: 2 * root.pad + root.head-h + root.trim-head-h + 6px + root.strip-h + root.audio-head-h + 6px
+        + root.bottom-h + 4 * root.gap;
+    // Audio panel: collapsed = one row of group cards; expanded = group headers + app lanes in a bounded scroll area whose
+    // height the divider adjusts (default: what the lanes need, up to 32 % of the shared space).
+    in-out property <bool> audio-expanded: false;
+    property <length> audio-drag: 0px;
+    property <length> shared-h: max(0px, root.height - root.common-h - root.divider-h);
+    property <length> lanes-want: root.editor-audio-lines * root.lane-h + root.editor-audio-headers * root.header-lane-h + 2px;
+    property <length> lanes-h: max(min(root.lanes-want, root.header-lane-h + root.lane-h + 2px),
+        min(root.lanes-want, root.shared-h - 210px, min(root.lanes-want, root.shared-h * 0.32) + root.audio-drag));
+    property <float> aspect: root.video-aspect > 0 ? root.video-aspect : 16 / 9;
+    property <length> preview-h: max(48px, min((root.width - 2 * root.pad) / root.aspect,
+        root.audio-expanded ? root.shared-h - root.lanes-h : root.height - root.common-h - root.cards-h));
+    changed editor-name => { root.view-zoom = 1; root.view-start = 0; root.selected-marker = -1; }
+    property <length> pic-radius: root.fullscreen ? 0px : 8px;
+    Rectangle { x: 0px; y: 0px; width: parent.width; height: max(0px, hole.absolute-position.y - root.absolute-position.y); background: Theme.bg; }
+    Rectangle { x: 0px; y: hole.absolute-position.y - root.absolute-position.y + hole.height; width: parent.width; height: max(0px, parent.height - (hole.absolute-position.y - root.absolute-position.y + hole.height)); background: Theme.bg; }
+    Rectangle { x: 0px; y: hole.absolute-position.y - root.absolute-position.y; width: max(0px, hole.absolute-position.x - root.absolute-position.x); height: hole.height; background: Theme.bg; }
+    Rectangle { x: hole.absolute-position.x - root.absolute-position.x + hole.width; y: hole.absolute-position.y - root.absolute-position.y; width: max(0px, parent.width - (hole.absolute-position.x - root.absolute-position.x + hole.width)); height: hole.height; background: Theme.bg; }
+    FocusScope {
+        init => { self.focus(); }
+        key-pressed(e) => {
+            if (e.text == " ") { root.toggle-play(); return accept; }
+            if (e.text == "f" || e.text == "F") { root.fullscreen = !root.fullscreen; return accept; }
+            if (e.text == Key.Escape && root.fullscreen) { root.fullscreen = false; return accept; }
+            if (e.text == Key.LeftArrow) { root.step-seek(-5000); return accept; }
+            if (e.text == Key.RightArrow) { root.step-seek(5000); return accept; }
+            if (e.text == Key.UpArrow) { root.change-speed(1); return accept; }
+            if (e.text == Key.DownArrow) { root.change-speed(-1); return accept; }
+            if (e.text == "+" || e.text == "=") { root.bump-volume(5); return accept; }
+            if (e.text == "-") { root.bump-volume(-5); return accept; }
+            reject
+        }
+        VerticalLayout {
+            padding: root.pad; spacing: root.gap;
+            if !root.fullscreen : HorizontalLayout {
+                height: 36px; spacing: 10px;
+                IconButton { width: 32px; height: 32px; icon: Icons.arrow-left; tip: @tr("Back to clips"); clicked => { root.leave-editor(); } }
+                Text { text: @tr("Quick Editor"); color: Theme.text; font-size: 15px; font-weight: 700; vertical-alignment: center; }
+                Text { text: root.editor-name; color: Theme.text-secondary; font-size: 12.5px; vertical-alignment: center; overflow: elide; horizontal-stretch: 1; }
+                if root.editor-status != "" || root.editor-monitor-error : Text {
+                    max-width: parent.width * 0.35;
+                    text: root.editor-status != "" ? root.editor-status : @tr("The selected tracks could not be played.");
+                    color: Theme.text-secondary; font-size: 12px; overflow: elide; vertical-alignment: center;
+                }
+                // Segmented Trim / Compose control (Trim is default).
+                Rectangle {
+                    height: 32px;
+                    border-radius: 8px;
+                    background: Theme.card;
+                    border-width: 1px;
+                    border-color: Theme.border-control;
+                    HorizontalLayout {
+                        padding: 3px;
+                        spacing: 2px;
+                        Rectangle {
+                            width: trim-lbl.preferred-width + 20px;
+                            height: 26px;
+                            border-radius: 6px;
+                            background: !root.compose-mode ? Theme.accent : trim-ta.has-hover ? #ffffff14 : transparent;
+                            trim-lbl := Text {
+                                text: @tr("Trim");
+                                font-size: 12px;
+                                font-weight: !root.compose-mode ? 700 : 500;
+                                color: !root.compose-mode ? #141719 : Theme.text-secondary;
+                                horizontal-alignment: center;
+                                vertical-alignment: center;
+                            }
+                            trim-ta := TouchArea {
+                                mouse-cursor: pointer;
+                                clicked => { root.compose-mode = false; }
+                            }
+                        }
+                        Rectangle {
+                            width: comp-lbl.preferred-width + 20px;
+                            height: 26px;
+                            border-radius: 6px;
+                            background: root.compose-mode ? Theme.accent : comp-ta.has-hover ? #ffffff14 : transparent;
+                            comp-lbl := Text {
+                                text: @tr("Compose");
+                                font-size: 12px;
+                                font-weight: root.compose-mode ? 700 : 500;
+                                color: root.compose-mode ? #141719 : Theme.text-secondary;
+                                horizontal-alignment: center;
+                                vertical-alignment: center;
+                            }
+                            comp-ta := TouchArea {
+                                mouse-cursor: pointer;
+                                clicked => { root.compose-mode = true; }
+                            }
+                        }
+                    }
+                }
+            }
+            // Landscape body: large aspect-preserving video preview (~74-80% width) + transport under preview on the left,
+            // compact independently scrollable mixer on the right.
+            HorizontalLayout {
+                vertical-stretch: 1;
+                spacing: root.fullscreen ? 0px : 12px;
+                VerticalLayout {
+                    horizontal-stretch: 1;
+                    spacing: root.fullscreen ? 0px : 8px;
+                    Rectangle {
+                        vertical-stretch: 1;
+                        hole := Rectangle {
+                            clip: true;
+                            width: parent.width;
+                            height: parent.height;
+                            property <float> asp: root.video-aspect;
+                            vid := Rectangle {
+                                width: asp > 0 ? (parent.width / max(1px, parent.height) > asp ? parent.height * asp : parent.width) : parent.width;
+                                height: asp > 0 ? (parent.width / max(1px, parent.height) > asp ? parent.height : parent.width / asp) : parent.height;
+                                x: (parent.width - self.width) / 2; y: (parent.height - self.height) / 2;
+                                init => { root.video-rect(self.absolute-position.x, self.absolute-position.y, self.width, self.height); }
+                                changed width => { root.video-rect(self.absolute-position.x, self.absolute-position.y, self.width, self.height); }
+                                changed height => { root.video-rect(self.absolute-position.x, self.absolute-position.y, self.width, self.height); }
+                                changed absolute-position => { root.video-rect(self.absolute-position.x, self.absolute-position.y, self.width, self.height); }
+                                Timer { interval: 100ms; running: true; triggered => { root.video-rect(vid.absolute-position.x, vid.absolute-position.y, vid.width, vid.height); } }
+                            }
+                            Rectangle { x: 0px; y: 0px; width: vid.x; height: parent.height; background: #000000; }
+                            Rectangle { x: vid.x + vid.width; y: 0px; width: parent.width - vid.x - vid.width; height: parent.height; background: #000000; }
+                            Rectangle { x: vid.x; y: 0px; width: vid.width; height: vid.y; background: #000000; }
+                            Rectangle { x: vid.x; y: vid.y + vid.height; width: vid.width; height: parent.height - vid.y - vid.height; background: #000000; }
+                            if root.preview-state != "ready" : Rectangle {
+                                background: #000000;
+                                Text { text: root.preview-state == "failed" ? @tr("This clip's preview could not be loaded.") : @tr("Loading preview…"); color: #9aa0a6; font-size: 13px; horizontal-alignment: center; vertical-alignment: center; width: parent.width - 24px; x: 12px; wrap: word-wrap; }
+                            }
+                            TouchArea {
+                                mouse-cursor: root.fullscreen && !root.bar-visible ? MouseCursor.none : MouseCursor.default;
+                                changed mouse-x => { if (root.fullscreen) { root.nudge-bar(); } }
+                                changed mouse-y => { if (root.fullscreen) { root.nudge-bar(); } }
+                                clicked => { root.export-menu-open = false; root.toggle-play(); }
+                            }
+                            Rectangle {
+                                x: -root.pic-radius; y: -root.pic-radius; width: parent.width + 2 * root.pic-radius; height: parent.height + 2 * root.pic-radius;
+                                background: transparent; border-width: root.pic-radius; border-radius: 2 * root.pic-radius; border-color: Theme.bg;
+                            }
+                        }
+                    }
+                    if !root.fullscreen : Transport {
+                        time-text: root.transport-time(); paused: root.paused; speed-text: root.speed-text;
+                        duration-ms: root.editor-duration-ms; position-ms: root.editor-playhead-ms;
+                        volume <=> root.player-volume; busy: root.editor-busy;
+                        seek(ms) => { root.editor-playhead-ms = ms; root.seek-editor(ms); }
+                        toggle-play() => { root.toggle-play(); }
+                        step-seek(ms) => { root.step-seek(ms); }
+                        change-speed(d) => { root.change-speed(d); }
+                        set-volume(v) => { root.player-volume = v; root.set-player-volume(v); }
+                        toggle-fullscreen() => { root.fullscreen = true; }
+                        toggle-mute() => { root.toggle-mute(); }
+                    }
+                }
+                if !root.fullscreen : AudioMixer {
+                    width: max(236px, min(290px, root.width * 0.22));
+                    rows: root.mixer-rows;
+                    master-volume <=> root.mixer-master-volume;
+                    master-muted: root.mixer-master-muted;
+                    limiter-active: root.mixer-limiter-active;
+                    toggle-expand(i) => { root.mixer-toggle-expand(i); }
+                    toggle-mute(i) => { root.mixer-toggle-mute(i); }
+                    set-volume(i, v) => { root.mixer-set-volume(i, v); }
+                    toggle-master-mute() => { root.mixer-toggle-master-mute(); }
+                    set-master-volume(v) => { root.mixer-set-master-volume(v); }
+                }
+            }
+            // ===== full-width timeline (Trim default; Compose adds imported audio lane below video) =====
+            if !root.fullscreen : VerticalLayout {
+                spacing: 8px;
+                HorizontalLayout {
+                    height: 28px; spacing: 10px;
+                    Text { text: @tr("Timeline"); font-size: 13px; font-weight: 700; color: Theme.text; vertical-alignment: center; }
+                    Text {
+                        horizontal-stretch: 1; font-size: 11.5px; color: Theme.text-muted; overflow: elide; vertical-alignment: center;
+                        text: !root.keyframe-cut || root.editor-start-ms <= 0 ? @tr("Video is copied. Cut points use the clip’s frames.")
+                            : root.keyframes-loading ? @tr("Finding the keyframe for this cut…")
+                            : !root.cut-ready ? @tr("Could not find a keyframe for this cut.")
+                            : @tr("This copy starts at {} (keyframe).", root.fmt(root.effective-start-ms));
+                    }
+                    Text {
+                        text: @tr("{} – {} · {} selected", root.fmt(root.editor-start-ms), root.fmt(root.editor-end-ms), root.fmt(Math.round((root.editor-end-ms - root.editor-start-ms) / 1000) * 1000));
+                        color: Theme.text-value; font-size: 12.5px; font-weight: 600; vertical-alignment: center;
+                    }
+                    if root.compose-mode : FitButton {
+                        height: 28px;
+                        text: root.show-media-lane ? @tr("Hide media") : @tr("Show media");
+                        clicked => { root.show-media-lane = !root.show-media-lane; }
+                    }
+                    if root.compose-mode : FitButton {
+                        height: 28px;
+                        text: @tr("+ Add audio");
+                        clicked => { root.request-import-audio(); }
+                    }
+                }
+                tl := Timeline {
+                    height: root.strip-h;
+                    duration-ms: root.editor-duration-ms;
+                    thumbs: root.editor-thumbs;
+                    detail-thumbs: root.editor-detail-thumbs;
+                    detail-from: root.editor-detail-from;
+                    detail-span: root.editor-detail-span;
+                    zoom <=> root.view-zoom;
+                    view-start-ms <=> root.view-start;
+                    view-changed(a, b, c) => { root.view-changed(a, b, c); }
+                    markers: root.editor-markers;
+                    enabled: !root.editor-busy;
+                    start-ms <=> root.editor-start-ms;
+                    end-ms <=> root.editor-end-ms;
+                    playhead-ms <=> root.editor-playhead-ms;
+                    selected-marker: root.selected-marker;
+                    seek(ms) => { root.seek-editor(ms); }
+                    pause-for-trim() => { root.pause-for-trim(); }
+                    seek-exact(ms) => { root.seek-editor-exact(ms); }
+                    marker-clicked(i) => { root.selected-marker = i; }
+                }
+                // Imported audio lane (Compose mode only). Original recorded audio has NO movable lanes.
+                if root.compose-mode && root.show-media-lane : imported-lane := Rectangle {
+                    height: 44px;
+                    border-radius: 8px;
+                    background: #14181c;
+                    border-width: 1px;
+                    border-color: Theme.border-control;
+                    clip: true;
+                    if root.imported-audio.length == 0 : Rectangle {
+                        width: parent.width;
+                        height: parent.height;
+                        background: empty-add-ta.has-hover ? #1b2228 : transparent;
+                        border-radius: 8px;
+                        border-width: 1px;
+                        border-color: empty-add-ta.has-hover ? Theme.accent : transparent;
+                        empty-add-ta := TouchArea {
+                            mouse-cursor: pointer;
+                            clicked => { root.request-import-audio(); }
+                        }
+                        HorizontalLayout {
+                            alignment: center;
+                            spacing: 10px;
+                            Rectangle {
+                                y: (parent.height - self.height) / 2;
+                                height: 26px;
+                                width: add-pill-lbl.preferred-width + 20px;
+                                border-radius: 6px;
+                                background: empty-add-ta.has-hover ? Theme.accent-hover : Theme.accent;
+                                add-pill-lbl := Text {
+                                    text: @tr("+ Add audio");
+                                    font-size: 11.5px;
+                                    font-weight: 700;
+                                    color: Theme.on-accent;
+                                    horizontal-alignment: center;
+                                    vertical-alignment: center;
+                                }
+                            }
+                            Text {
+                                text: @tr("Place a sound effect or music clip");
+                                font-size: 11.5px;
+                                color: Theme.text-secondary;
+                                vertical-alignment: center;
+                            }
+                        }
+                    }
+                    for item[idx] in root.imported-audio : Rectangle {
+                        property <float> dur: max(1, root.editor-duration-ms);
+                        property <length> grab-offset-px: 0px;
+                        property <float> last-drag-ms: item.start-ms;
+                        x: imported-lane.width * max(0, min(1, item.start-ms / self.dur));
+                        y: 4px;
+                        width: max(120px, imported-lane.width * max(0.06, min(1, item.duration-ms / self.dur)));
+                        height: 36px;
+                        border-radius: 6px;
+                        background: item.muted ? #232a2e : #284b40;
+                        border-width: 1px;
+                        border-color: item.muted ? Theme.border-control : #4da88b;
+                        // G1: absolute pointer -> time mapping from drag start (no accumulated delta drift).
+                        // Visual move updates immediately; preview WAV re-renders once on pointer release.
+                        drag-ta := TouchArea {
+                            mouse-cursor: grab;
+                            pointer-event(e) => {
+                                if (e.kind == PointerEventKind.down) {
+                                    parent.grab-offset-px = self.mouse-x;
+                                    parent.last-drag-ms = item.start-ms;
+                                } else if (e.kind == PointerEventKind.up || e.kind == PointerEventKind.cancel) {
+                                    root.commit-imported-audio-move(item.id, parent.last-drag-ms);
+                                }
+                            }
+                            moved => {
+                                if (self.pressed) {
+                                    let pointer-in-lane = self.absolute-position.x + self.mouse-x - imported-lane.absolute-position.x;
+                                    let target-x = pointer-in-lane - parent.grab-offset-px;
+                                    let target-ms = max(0, min(parent.dur, target-x / max(1px, imported-lane.width) * parent.dur));
+                                    parent.last-drag-ms = target-ms;
+                                    root.move-imported-audio(item.id, target-ms);
+                                }
+                            }
+                        }
+                        HorizontalLayout {
+                            padding-left: 8px; padding-right: 4px; spacing: 4px;
+                            VerticalLayout {
+                                horizontal-stretch: 1;
+                                alignment: center;
+                                spacing: 2px;
+                                Text {
+                                    text: item.label + " · " + Math.round(item.volume * 100) + "%";
+                                    font-size: 11px;
+                                    font-weight: 600;
+                                    color: item.muted ? Theme.text-muted : #e8f5f0;
+                                    overflow: elide;
+                                }
+                                // Lightweight level strip matching the owner's mockup.
+                                Rectangle {
+                                    height: 4px;
+                                    border-radius: 2px;
+                                    background: item.muted ? #3a444a : #5fd1aa80;
+                                }
+                            }
+                            IconButton {
+                                width: 28px; height: 28px;
+                                icon: item.muted ? Icons.volume-off : Icons.speaker;
+                                tip: item.muted ? @tr("Unmute") : @tr("Mute");
+                                clicked => { root.toggle-imported-audio-mute(item.id); }
+                            }
+                            IconButton {
+                                width: 28px; height: 28px;
+                                icon: "M6 6l12 12M18 6L6 18";
+                                tip: @tr("Remove");
+                                clicked => { root.remove-imported-audio(item.id); }
+                            }
+                        }
+                    }
+                }
+            }
+            // ===== visible footer: audio export mode + output track count on left, split Export button on right =====
+            if !root.fullscreen : Rectangle {
+                height: 44px;
+                border-radius: 8px;
+                background: Theme.card;
+                border-width: 1px;
+                border-color: Theme.border-control;
+                HorizontalLayout {
+                    padding-left: 10px;
+                    padding-right: 10px;
+                    spacing: 10px;
+                    alignment: stretch;
+                    // Separate tracks / Single mixed track segmented choice
+                    Rectangle {
+                        y: (parent.height - self.height) / 2;
+                        height: 30px;
+                        border-radius: 7px;
+                        background: Theme.bg;
+                        border-width: 1px;
+                        border-color: Theme.border-control;
+                        HorizontalLayout {
+                            padding: 2px;
+                            spacing: 2px;
+                            Rectangle {
+                                width: sep-lbl.preferred-width + 18px;
+                                height: 24px;
+                                border-radius: 5px;
+                                background: !root.editor-merge ? Theme.accent-dim : sep-ta.has-hover ? #ffffff14 : transparent;
+                                border-width: !root.editor-merge ? 1px : 0px;
+                                border-color: Theme.accent;
+                                sep-lbl := Text {
+                                    text: @tr("Separate tracks");
+                                    font-size: 11.5px;
+                                    font-weight: !root.editor-merge ? 700 : 500;
+                                    color: !root.editor-merge ? Theme.text : Theme.text-secondary;
+                                    horizontal-alignment: center;
+                                    vertical-alignment: center;
+                                }
+                                sep-ta := TouchArea {
+                                    mouse-cursor: pointer;
+                                    enabled: !root.editor-busy;
+                                    clicked => {
+                                        if (root.editor-merge) {
+                                            root.editor-merge = false;
+                                            root.audio-merge-changed();
+                                        }
+                                    }
+                                }
+                            }
+                            Rectangle {
+                                width: mix-lbl.preferred-width + 18px;
+                                height: 24px;
+                                border-radius: 5px;
+                                background: root.editor-merge ? Theme.accent-dim : mix-ta.has-hover ? #ffffff14 : transparent;
+                                border-width: root.editor-merge ? 1px : 0px;
+                                border-color: Theme.accent;
+                                mix-lbl := Text {
+                                    text: @tr("Single mixed track");
+                                    font-size: 11.5px;
+                                    font-weight: root.editor-merge ? 700 : 500;
+                                    color: root.editor-merge ? Theme.text : Theme.text-secondary;
+                                    horizontal-alignment: center;
+                                    vertical-alignment: center;
+                                }
+                                mix-ta := TouchArea {
+                                    mouse-cursor: pointer;
+                                    enabled: !root.editor-busy;
+                                    clicked => {
+                                        if (!root.editor-merge) {
+                                            root.editor-merge = true;
+                                            root.audio-merge-changed();
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    // Output track count indicator
+                    Text {
+                        text: root.editor-output-count == 0
+                            ? @tr("Video only · 0 audio tracks")
+                            : root.editor-output-count == 1
+                                ? (root.editor-merge ? @tr("1 stereo mixed track") : @tr("1 audio track"))
+                                : @tr("{} audio tracks", root.editor-output-count);
+                        color: Theme.text-secondary;
+                        font-size: 12px;
+                        vertical-alignment: center;
+                        overflow: elide;
+                        horizontal-stretch: 1;
+                    }
+                    // Split Export button: primary "Export clip" (copy) + chevron -> "Replace original…"
+                    Rectangle {
+                        y: (parent.height - self.height) / 2;
+                        height: 32px;
+                        width: 148px;
+                        border-radius: 8px;
+                        clip: true;
+                        opacity: root.export-enabled ? 1 : 0.45;
+                        HorizontalLayout {
+                            spacing: 0px;
+                            Rectangle {
+                                horizontal-stretch: 1;
+                                background: exp-primary-ta.has-hover && root.export-enabled ? Theme.accent-hover : Theme.accent;
+                                Text {
+                                    text: @tr("Export clip");
+                                    color: #141719;
+                                    font-size: 12.5px;
+                                    font-weight: 700;
+                                    horizontal-alignment: center;
+                                    vertical-alignment: center;
+                                }
+                                exp-primary-ta := TouchArea {
+                                    mouse-cursor: root.export-enabled ? pointer : default;
+                                    enabled: root.export-enabled;
+                                    clicked => {
+                                        root.export-menu-open = false;
+                                        root.replace-confirm-open = false;
+                                        root.request-save();
+                                    }
+                                }
+                            }
+                            Rectangle {
+                                width: 1px;
+                                background: #14171938;
+                            }
+                            Rectangle {
+                                width: 32px;
+                                background: (exp-chev-ta.has-hover || root.export-menu-open) && root.export-enabled ? Theme.accent-hover : Theme.accent;
+                                Icon {
+                                    x: (parent.width - 13px) / 2;
+                                    y: (parent.height - 13px) / 2;
+                                    d: root.export-menu-open ? "M6 15l6-6 6 6" : Icons.chevron-down;
+                                    size: 13px;
+                                    stroke: 2.2px;
+                                    tint: #141719;
+                                }
+                                exp-chev-ta := TouchArea {
+                                    mouse-cursor: root.export-enabled ? pointer : default;
+                                    enabled: root.export-enabled;
+                                    clicked => {
+                                        root.replace-confirm-open = false;
+                                        root.export-menu-open = !root.export-menu-open;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    // Contained overlay: Export split-button menu (anchored above the footer split button, zero layout shift)
+    if !root.fullscreen && root.export-menu-open : Rectangle {
+        width: 196px;
+        height: 44px;
+        x: parent.width - root.pad - self.width;
+        y: parent.height - root.pad - 44px - 8px - self.height;
+        border-radius: 8px;
+        background: Theme.card;
+        border-width: 1px;
+        border-color: Theme.accent-dim;
+        drop-shadow-blur: 14px;
+        drop-shadow-color: #00000080;
+        drop-shadow-offset-y: 4px;
+        Rectangle {
+            x: 4px; y: 4px; width: parent.width - 8px; height: parent.height - 8px;
+            border-radius: 6px;
+            background: rep-menu-ta.has-hover ? #ffffff14 : transparent;
+            Text {
+                x: 10px;
+                width: parent.width - 20px;
+                text: @tr("Replace original…");
+                color: Theme.text;
+                font-size: 12.5px;
+                font-weight: 600;
+                vertical-alignment: center;
+            }
+            rep-menu-ta := TouchArea {
+                mouse-cursor: pointer;
+                clicked => {
+                    root.export-menu-open = false;
+                    root.replace-confirm-open = true;
+                }
+            }
+        }
+    }
+    // Contained overlay: compact aligned Replace confirmation (anchored above footer, zero layout shift)
+    if !root.fullscreen && root.replace-confirm-open : Rectangle {
+        width: min(parent.width - 2 * root.pad, 480px);
+        height: rep-confirm-layout.preferred-height;
+        x: parent.width - root.pad - self.width;
+        y: parent.height - root.pad - 44px - 8px - self.height;
+        border-radius: 10px;
+        background: Theme.card;
+        border-width: 1px;
+        border-color: root.replace-loss != "" ? Theme.error : Theme.accent-dim;
+        drop-shadow-blur: 18px;
+        drop-shadow-color: #00000099;
+        drop-shadow-offset-y: 4px;
+        rep-confirm-layout := VerticalLayout {
+            padding: 14px;
+            spacing: 10px;
+            Text {
+                text: root.replace-loss != "" ? @tr("Replace original with audio changes?") : @tr("Replace original clip?");
+                color: root.replace-loss != "" ? Theme.error : Theme.text;
+                font-size: 13px;
+                font-weight: 700;
+            }
+            Text {
+                text: root.replace-loss != ""
+                    ? @tr("Destructive audio loss: this removes {}. A recovery backup is kept until the new file is verified.", root.replace-loss)
+                    : root.keyframe-cut && root.editor-start-ms > 0 && root.cut-ready
+                        ? @tr("This copy starts at {} (keyframe). A recovery backup is kept until the new file is verified.", root.fmt(root.effective-start-ms))
+                        : @tr("A recovery backup is kept until the new file is verified.");
+                color: Theme.text-secondary;
+                font-size: 12px;
+                wrap: word-wrap;
+            }
+            HorizontalLayout {
+                alignment: end;
+                spacing: 8px;
+                FitButton {
+                    height: 30px;
+                    text: @tr("Cancel");
+                    clicked => { root.replace-confirm-open = false; }
+                }
+                if root.replace-loss == "" : AccentButton {
+                    height: 30px;
+                    width: 104px;
+                    text: @tr("Replace");
+                    font-size: 12px;
+                    clicked => { root.replace-confirm-open = false; root.request-replace(false); }
+                }
+                if root.replace-loss != "" : Rectangle {
+                    height: 30px;
+                    width: 132px;
+                    border-radius: 7px;
+                    background: danger-ta.has-hover ? #e05252 : Theme.error;
+                    Text {
+                        text: @tr("Replace anyway");
+                        color: #ffffff;
+                        font-size: 12px;
+                        font-weight: 700;
+                        horizontal-alignment: center;
+                        vertical-alignment: center;
+                    }
+                    danger-ta := TouchArea {
+                        mouse-cursor: pointer;
+                        clicked => { root.replace-confirm-open = false; root.request-replace(true); }
+                    }
+                }
+            }
+        }
+    }
+    if !root.fullscreen : Rectangle {
+        background: transparent; border-width: 1px; border-color: Theme.border-control; border-radius: Theme.radius-panel;
+    }
+    // ===== full screen: 100% video, no top bar, floating auto-hiding unified bottom transport =====
+    fs-transport := Transport {
+        visible: root.fullscreen;
+        x: 24px;
+        width: max(320px, parent.width - 48px);
+        y: (root.bar-visible || root.bar-pinned) ? parent.height - self.height - 20px : parent.height + 8px;
+        opacity: (root.bar-visible || root.bar-pinned) ? 1 : 0;
+        animate y { duration: (root.bar-visible || root.bar-pinned) ? 180ms : 140ms; easing: ease-out; }
+        animate opacity { duration: (root.bar-visible || root.bar-pinned) ? 180ms : 140ms; easing: ease-out; }
+        time-text: root.transport-time(); paused: root.paused; speed-text: root.speed-text;
+        duration-ms: root.editor-duration-ms; position-ms: root.editor-playhead-ms;
+        volume <=> root.player-volume; busy: root.editor-busy;
+        fullscreen-active: true;
+        center-playback: true;
+        seek(ms) => { root.nudge-bar(); root.editor-playhead-ms = ms; root.seek-editor(ms); }
+        toggle-play() => { root.nudge-bar(); root.toggle-play(); }
+        step-seek(ms) => { root.nudge-bar(); root.step-seek(ms); }
+        change-speed(d) => { root.nudge-bar(); root.change-speed(d); }
+        set-volume(v) => { root.nudge-bar(); root.player-volume = v; root.set-player-volume(v); }
+        toggle-fullscreen() => { root.fullscreen = false; }
+        toggle-mute() => { root.nudge-bar(); root.toggle-mute(); }
+    }
+}

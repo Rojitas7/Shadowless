@@ -1,0 +1,4 @@
+Arch package gnutls 3.8.14-1.1 ships no files under /usr/share/licenses/gnutls/.
+Declared licence: GPL-3.0-or-later AND LGPL-2.1-or-later
+Standard SPDX texts for the declared identifiers were copied from the Arch `licenses` package (spdx/): GPL-3.0-or-later, LGPL-2.1-or-later.
+Component-specific copyright statements are NOT included; consult upstream.

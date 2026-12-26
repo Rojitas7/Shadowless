@@ -1,0 +1,119 @@
+From bd1d25f7cbe74cdcdcc22875ba3960b576a82792 Mon Sep 17 00:00:00 2001
+From: Shadowless <engine@shadowless.invalid>
+Date: Thu, 10 Dec 2026 18:09:02 -0500
+Subject: [PATCH] Keep initial PipeWire route setup out of replay outages
+
+---
+ include/pipewire_audio.h |  3 ++-
+ src/pipewire_audio.c     | 39 +++++++++++++++++++++++++++++++++++----
+ 2 files changed, 37 insertions(+), 5 deletions(-)
+
+diff --git a/include/pipewire_audio.h b/include/pipewire_audio.h
+index bc8f065..91ec078 100644
+--- a/include/pipewire_audio.h
++++ b/include/pipewire_audio.h
+@@ -23,7 +23,8 @@ typedef struct {
+     char *name;
+     gsr_pipewire_audio_node_type type;
+     bool is_virtual;
+-    double missing_route_since;
++    double route_setup_since, missing_route_since;
++    bool ever_routed;
+     bool route_failure_reported;
+     bool is_application; /* The node has application properties (application.id, application.name or application.process.binary), so it's an application and not a device or a module stream */
+ } gsr_pipewire_audio_node;
+diff --git a/src/pipewire_audio.c b/src/pipewire_audio.c
+index 0df59e3..f8afce5 100644
+--- a/src/pipewire_audio.c
++++ b/src/pipewire_audio.c
+@@ -404,6 +404,15 @@ static void prune_replay_route_failures(gsr_pipewire_audio *self, double oldest_
+     }
+ }
+ 
++static const double route_failure_debounce = 0.5;
++
++static void check_route_setup_timeout(gsr_pipewire_audio_node *node, double now) {
++    if(node->route_setup_since > 0.0 && now - node->route_setup_since >= route_failure_debounce) {
++        node->missing_route_since = node->route_setup_since;
++        node->route_setup_since = 0.0;
++    }
++}
++
+ static void dynamic_route_status(gsr_pipewire_audio *self, gsr_pipewire_audio_node *node, bool ready) {
+     const double now = clock_get_monotonic_seconds();
+     if(!ready && node->missing_route_since == 0.0)
+@@ -411,8 +420,8 @@ static void dynamic_route_status(gsr_pipewire_audio *self, gsr_pipewire_audio_no
+     if(node->missing_route_since == 0.0)
+         return;
+ 
+-    // Debounce the legacy diagnostic. Save inventories check every overlap.
+-    if(!node->route_failure_reported && now - node->missing_route_since >= 0.5) {
++    // Debounce the legacy diagnostic. Save inventories check every outage overlap.
++    if(!node->route_failure_reported && now - node->missing_route_since >= route_failure_debounce) {
+         char escaped[256 * 6 + 1];
+         gsr_json_escape_string(escaped, sizeof(escaped), node->name);
+         gsr_log(GSR_LOG_LEVEL_INFO, "shadowless-audio-app-failed: {\"name\":\"%s\",\"reason\":\"route-unavailable\"}", escaped);
+@@ -429,6 +438,23 @@ static void dynamic_route_status(gsr_pipewire_audio *self, gsr_pipewire_audio_no
+     }
+ }
+ 
++static void update_dynamic_route(gsr_pipewire_audio *self, gsr_pipewire_audio_node *node, bool ready) {
++    if(!node->ever_routed && node->missing_route_since == 0.0) {
++        /* A new node can be discovered before its ports or links are ready. */
++        const double now = clock_get_monotonic_seconds();
++        if(!ready && node->route_setup_since == 0.0)
++            node->route_setup_since = now;
++        check_route_setup_timeout(node, now);
++        if(!ready && node->missing_route_since == 0.0)
++            return;
++    }
++    if(ready) {
++        node->ever_routed = true;
++        node->route_setup_since = 0.0;
++    }
++    dynamic_route_status(self, node, ready);
++}
++
+ static gsr_pipewire_audio_node* gsr_pipewire_audio_get_node_by_id(gsr_pipewire_audio *self, uint32_t node_id);
+ 
+ static void note_owned_link_loss(gsr_pipewire_audio_link_state *state) {
+@@ -446,6 +472,8 @@ static void note_owned_link_loss(gsr_pipewire_audio_link_state *state) {
+         if(request->route != GSR_DYNAMIC_AUDIO_ROUTE_NONE &&
+                 strcasecmp(request->input_name, input->name) == 0 &&
+                 gsr_pipewire_audio_should_link(self, request, output)) {
++            check_route_setup_timeout(output, clock_get_monotonic_seconds());
++            output->route_setup_since = 0.0;
+             dynamic_route_status(self, output, false);
+             return;
+         }
+@@ -482,7 +510,7 @@ static void gsr_pipewire_audio_create_link(gsr_pipewire_audio *self, const gsr_p
+                 gsr_pipewire_audio_establish_link(self, desired_links[j].output_port, desired_links[j].input_port);
+         }
+         if(dynamic)
+-            dynamic_route_status(self, output_node, ready);
++            update_dynamic_route(self, output_node, ready);
+     }
+ 
+     if(requested_link->route == GSR_DYNAMIC_AUDIO_ROUTE_REMAINDER) {
+@@ -493,7 +521,8 @@ static void gsr_pipewire_audio_create_link(gsr_pipewire_audio *self, const gsr_p
+             bool ready = true;
+             for(size_t j = 0; ready && j < self->num_stream_nodes; ++j) {
+                 const gsr_pipewire_audio_node *peer = &self->stream_nodes[j];
+-                if(peer->missing_route_since > 0.0 && gsr_pipewire_audio_node_is_application(peer) &&
++                if((peer->route_setup_since > 0.0 || peer->missing_route_since > 0.0) &&
++                        gsr_pipewire_audio_node_is_application(peer) &&
+                         strcasecmp(peer->name, node->name) == 0)
+                     ready = false;
+             }
+@@ -1035,6 +1064,8 @@ static bool gsr_pipewire_audio_remove_node_by_id(gsr_pipewire_audio *self, uint3
+         if(self->stream_nodes[i].id != node_id)
+             continue;
+ 
++        if(self->stream_nodes[i].route_setup_since > 0.0)
++            check_route_setup_timeout(&self->stream_nodes[i], clock_get_monotonic_seconds());
+         if(self->stream_nodes[i].missing_route_since > 0.0)
+             dynamic_route_status(self, &self->stream_nodes[i], true);
+         free(self->stream_nodes[i].name);
+-- 
+2.56.1
+

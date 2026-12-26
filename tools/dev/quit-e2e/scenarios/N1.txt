@@ -1,0 +1,11 @@
+# page: player:Replay_a.mp4
+# N1 (revised Alt+Z contract): Media Player -> hide -> reopen shows the Dashboard (not the player).
+@H@ waitreg
+key -M alt -k z -m alt
+wait 4
+sh grim -c @SH@/N1a-player-open.png
+key -M alt -k z -m alt
+wait 2
+key -M alt -k z -m alt
+wait 3
+sh grim -c @SH@/N1b-reopened-dashboard.png

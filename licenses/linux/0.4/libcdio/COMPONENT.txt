@@ -1,0 +1,8 @@
+component: libcdio
+version: 2.4.0-1.1
+licence: GPL-3.0-or-later
+upstream: https://www.gnu.org/software/libcdio/
+source: Arch Linux package libcdio-2.4.0-1.1 (PKGBUILD/sources via the Arch package archive)
+notice-files: spdx-fallback
+libraries:
+  libcdio.so.21

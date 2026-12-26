@@ -1,0 +1,8 @@
+component: libunibreak
+version: 7.0-1.1
+licence: custom:zlib/libpng
+upstream: https://github.com/adah1972/libunibreak/
+source: Arch Linux package libunibreak-7.0-1.1 (PKGBUILD/sources via the Arch package archive)
+notice-files: package
+libraries:
+  libunibreak.so.7

@@ -1,0 +1,119 @@
+import { Button, ListView, Switch, Slider, ComboBox, CheckBox, LineEdit } from "std-widgets.slint";
+import { Theme } from "theme.slint";
+
+export component Chip inherits Rectangle {
+    in property <string> label;
+    in property <bool> active;
+    height: 28px;
+    width: t.preferred-width + 24px;
+    border-radius: 14px;
+    background: active ? Theme.accent : Theme.chip;
+    animate background { duration: 120ms; }
+    t := Text { text: label; color: white; font-size: 12px; x: 12px; y: (parent.height - self.height) / 2; }
+}
+
+export component Card inherits Rectangle {
+    background: Theme.card;
+    border-radius: 10px;
+    clip: true;
+}
+
+export global Rebind {
+    in-out property <string> id;
+    in-out property <bool> ready;
+    in-out property <string> error;
+    public function begin(id: string) {
+        self.ready = false;
+        self.error = "";
+        self.id = id;
+    }
+}
+
+// Click, then press the combination: Esc cancels, Backspace asks for the default.
+export component KeyCapture inherits Rectangle {
+    in property <string> id;
+    in property <string> value;
+    in property <bool> enabled: true;
+    in property <string> hint;
+    callback captured(string, bool, bool, bool, bool) -> bool;
+    property <bool> editing: Rebind.id != "" && Rebind.id == root.id;
+    width: 200px;
+    height: 32px;
+    border-radius: 8px;
+    background: root.editing ? Theme.accent-subtle : Theme.chip;
+    border-width: 1px;
+    border-color: fs.has-focus ? Theme.accent : Theme.border-control;
+    animate background { duration: 120ms; }
+    // Modifier state is also tracked from the key events themselves: some input paths (remote
+    // desktops, virtual keyboards) deliver the modifier key press without the modifier mask.
+    property <bool> m-ctrl;
+    property <bool> m-alt;
+    property <bool> m-shift;
+    property <bool> m-meta;
+    fs := FocusScope {
+        enabled: root.enabled;
+        changed has-focus => {
+            m-ctrl = false; m-alt = false; m-shift = false; m-meta = false;
+            if (!self.has-focus && root.editing) { Rebind.id = ""; }
+        }
+        key-pressed(e) => {
+            if (!root.editing) {
+                if (e.text == Key.Return || e.text == Key.Space) { Rebind.begin(root.id); return accept; }
+                return reject;
+            }
+            if (e.text == Key.Control || e.text == Key.ControlR) { m-ctrl = true; return accept; }
+            if (e.text == Key.Alt || e.text == Key.AltGr) { m-alt = true; return accept; }
+            if (e.text == Key.Shift || e.text == Key.ShiftR) { m-shift = true; return accept; }
+            if (e.text == Key.Meta || e.text == Key.MetaR) { m-meta = true; return accept; }
+            if (e.text == Key.Escape) { Rebind.id = ""; Rebind.error = ""; self.clear-focus(); return accept; }
+            if (Rebind.ready && root.captured(e.text, e.modifiers.control || m-ctrl, e.modifiers.alt || m-alt, e.modifiers.shift || m-shift, e.modifiers.meta || m-meta)) {
+                Rebind.id = "";
+                Rebind.error = "";
+                self.clear-focus();
+            }
+            accept
+        }
+        key-released(e) => {
+            if (e.text == Key.Control || e.text == Key.ControlR) { m-ctrl = false; }
+            if (e.text == Key.Alt || e.text == Key.AltGr) { m-alt = false; }
+            if (e.text == Key.Shift || e.text == Key.ShiftR) { m-shift = false; }
+            if (e.text == Key.Meta || e.text == Key.MetaR) { m-meta = false; }
+            accept
+        }
+        TouchArea { clicked => { if (!root.editing) { Rebind.begin(root.id); } fs.focus(); } }
+    }
+    Text {
+        x: 10px;
+        width: parent.width - 20px;
+        height: parent.height;
+        vertical-alignment: center;
+        overflow: elide;
+        color: root.editing ? white : Theme.text;
+        font-size: 13px;
+        text: root.editing ? (Rebind.ready ? root.hint : @tr("Preparing shortcut…")) : root.value;
+    }
+}
+
+export component Heading inherits Text {
+    color: white;
+    font-size: 22px;
+    font-weight: 700;
+}
+
+export component Detail inherits Text {
+    color: Theme.text;
+    wrap: word-wrap;
+}
+
+// The four corners OUTSIDE a rounded panel, painted with the backdrop colour. The panel itself clips its children to its rounded
+// shape, so those corners are see-through; this puts the same dimmed backdrop there that surrounds the panel everywhere else.
+// One rounded ring (border = radius, outer radius = 2 x radius) clipped to the panel rectangle: no masks, no image, no readback.
+export component PanelCorners inherits Rectangle {
+    in property <length> radius: 14px;
+    in property <color> tint;
+    clip: true;
+    Rectangle {
+        x: -root.radius; y: -root.radius; width: parent.width + 2 * root.radius; height: parent.height + 2 * root.radius;
+        background: transparent; border-width: root.radius; border-radius: 2 * root.radius; border-color: root.tint;
+    }
+}

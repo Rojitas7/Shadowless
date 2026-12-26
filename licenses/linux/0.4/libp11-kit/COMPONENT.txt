@@ -1,0 +1,8 @@
+component: libp11-kit
+version: 0.26.6-1.1
+licence: BSD-3-Clause
+upstream: https://p11-glue.freedesktop.org
+source: Arch Linux package libp11-kit-0.26.6-1.1 (PKGBUILD/sources via the Arch package archive)
+notice-files: package
+libraries:
+  libp11-kit.so.0

@@ -1,0 +1,44 @@
+# page: dashboard
+# W1 (the RC7 physical workflow): launch with the DEFAULT clips folder, change the folder in Settings > Storage to a folder with spaces,
+# Unicode and a game sub-folder, apply, open clips from the new library (player, switch, Quick Edit), restart Core + app, open again.
+# Needs E2E_EXTRA_SH=tools/dev/quit-e2e/fixtures-newlib.sh. Pictures W1a..W1f; app.log shows `player: load <name>` lines.
+@H@ waitreg
+key -M alt -k z -m alt
+wait 3
+vin move 1779 40 sleep 200 click 1779 40
+wait 2
+vin move 509 429 sleep 200 click 509 429
+wait 1
+vin move 980 275 sleep 200 click 980 275
+wait 1
+key -k End -k BackSpace -k BackSpace -k BackSpace -k BackSpace -k BackSpace -k BackSpace -k BackSpace -k BackSpace -k BackSpace -k BackSpace -k BackSpace -k BackSpace -k BackSpace -k BackSpace -k BackSpace -k BackSpace -k BackSpace -k BackSpace -k BackSpace -k BackSpace -k BackSpace -k BackSpace -k BackSpace -k BackSpace -k BackSpace -k BackSpace -k BackSpace -k BackSpace -k BackSpace -k BackSpace -k BackSpace -k BackSpace -k BackSpace -k BackSpace -k BackSpace -k BackSpace -k BackSpace -k BackSpace -k BackSpace -k BackSpace -k BackSpace -k BackSpace -k BackSpace -k BackSpace -k BackSpace -k BackSpace -k BackSpace -k BackSpace -k BackSpace -k BackSpace -k BackSpace -k BackSpace -k BackSpace -k BackSpace -k BackSpace -k BackSpace -k BackSpace -k BackSpace -k BackSpace
+key @W@/nueva biblioteca ñ 日本
+wait 1
+sh grim -c @SH@/W1a-storage-typed.png
+vin move 1429 895 sleep 200 click 1429 895
+wait 3
+sh grim -c @SH@/W1b-applied.png
+sh cat @W@/settings-ui > @S@/settings-after.txt
+vin move 1030 372 sleep 300 click 1030 372
+wait 4
+sh grim -c @SH@/W1c-player-new-library.png
+vin move 1030 372 sleep 100
+sh grim -c @SH@/W1c2-player.png
+# Quick Edit from the player, then switch between the clips of the new library
+vin move 1590 144 sleep 300 click 1590 144
+wait 4
+sh grim -c @SH@/W1d-quick-editor.png
+vin move 350 249 sleep 200 click 350 249
+wait 4
+sh grim -c @SH@/W1e-editor-second-clip.png
+vin move 350 195 sleep 200 click 350 195
+wait 4
+sh grim -c @SH@/W1e2-editor-first-clip-again.png
+# restart this scenario's private Core + app with the SAME settings file and the DEFAULT launch folder
+sh bash @U@/tools/dev/quit-e2e/restart-private.sh @W@ @U@
+wait 8
+key -M alt -k z -m alt
+wait 4
+vin move 1030 372 sleep 300 click 1030 372
+wait 5
+sh grim -c @SH@/W1f-after-restart.png

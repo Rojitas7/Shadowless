@@ -1,0 +1,343 @@
+import { Theme } from "../theme.slint";
+import { ShortcutRow, InputDeviceRow, HudKey } from "../types.slint";
+import { UnsavedBar } from "../popups.slint";
+import { Icon, Icons } from "../icons.slint";
+import { SubtleButton, AccentButton } from "../controls.slint";
+import { ReplaySection } from "settings/replay.slint";
+import { VideoSection } from "settings/video.slint";
+import { AudioSection } from "settings/audio.slint";
+import { StorageSection } from "settings/storage.slint";
+import { HotkeysSection } from "settings/hotkeys.slint";
+import { AppearanceSection } from "settings/appearance.slint";
+import { InputSection } from "settings/input.slint";
+import { AboutSection } from "settings/about.slint";
+
+// Settings page (RC3): an opaque centred panel with a category sidebar, one category at a time and Cancel/Done in its footer.
+// Cancel/Done semantics: controls edit page-local drafts (d-*, which stop following Core once touched) and stage the
+// change (`stage-setting`/`stage-audio`); the shell's Done commits the staged list, Cancel drops it and the page is
+// recreated from Core's committed values next time it opens.
+export component SettingsPage inherits Rectangle {
+    in-out property <int> category: 0;
+    in property <string> version-text;
+    in property <bool> busy;
+    callback cancel();
+    callback done();
+    background: Theme.surface-panel;
+    border-radius: Theme.radius-panel;
+    border-width: 1px;
+    border-color: Theme.border;
+    clip: true;
+    in property <bool> actions-enabled;
+    in property <int> pending-count;
+    in property <bool> replay;
+    in property <string> caps-summary;
+    in property <string> error-text;
+    in property <string> folder-text;
+    callback browse-folder();
+    callback open-folder();
+    in property <string> disk-text;
+    in property <string> storage-error;
+    in property <[string]> prefs;
+    in property <[string]> display-ids;
+    in property <[string]> display-labels;
+    in property <string> gpu-text;
+    in property <bool> win-available;
+    in property <[string]> win-gpu-ids;
+    in property <[string]> win-gpu-labels;
+    in property <string> win-gpu-current;
+    in property <[string]> win-method-ids;
+    in property <[string]> win-method-labels;
+    in property <string> win-method-current;
+    in property <bool> win-restart;
+    in property <string> win-note;
+    in property <string> win-error;
+    in property <[bool]> audio-separate;
+    in property <string> audio-tracks-summary;
+    in property <string> audio-mode-notice;
+    callback audio-separate-toggled(string, bool);
+    in property <[string]> audio-excluded;
+    in property <[string]> audio-exclude-candidates;
+    in property <bool> audio-exclusions-supported: true;
+    in property <bool> advanced-app-audio: true;
+    callback audio-exclusion-changed(string, bool);
+    in property <string> audio-app-hint;
+    in property <string> audio-app-text;
+    in property <string> audio-app-status;
+    in property <string> audio-input-current;
+    in property <[string]> audio-input-labels;
+    in property <string> audio-output-current;
+    in property <[string]> audio-output-labels;
+    in property <string> look-icon;
+    in property <bool> look-indicator;
+    in property <string> look-ipos;
+    in property <string> look-limit;
+    in property <string> look-npos;
+    in property <string> look-nsize;
+    in property <string> look-nstyle;
+    in property <bool> look-sound;
+    in property <bool> setting-autostart;
+    in property <string> setting-codec;
+    in property <string> setting-fps;
+    in property <bool> setting-game-folders;
+    in property <bool> setting-isolate;
+    in property <bool> setting-mic;
+    in property <bool> setting-presence;
+    in property <int> setting-replay-secs;
+    in property <string> shortcut-backend;
+    in property <string> shortcut-counters;
+    in property <string> shortcut-note;
+    in property <[ShortcutRow]> shortcut-rows;
+    callback capture-shortcut(string, string, bool, bool, bool, bool) -> bool;
+    callback stage-setting(string, string);
+    callback stage-audio(string, string);
+    callback refresh-shortcuts();
+    // Input (category 6) and About (category 7)
+    in property <bool> input-overlay;
+    in property <string> input-status;
+    in property <string> input-problem;
+    in property <string> input-access-note;
+    in property <bool> input-can-grant;
+    in property <bool> input-show-revoke;
+    in property <bool> input-can-revoke;
+    in property <[InputDeviceRow]> input-devices;
+    callback input-toggle-device(int);
+    callback input-grant();
+    callback input-revoke();
+    callback input-retry();
+    pure callback input-layout-keys(string) -> [HudKey];
+    pure callback input-layout-dim(string, string) -> float;
+    in property <string> update-status;
+    in property <string> update-action;
+    in property <string> update-action-label;
+    in property <bool> update-busy;
+    callback update-run(string);
+    in property <string> diag-status;
+    in property <bool> diag-busy;
+    in property <bool> diag-done;
+    callback export-diagnostics();
+    callback show-diagnostics();
+
+    // drafts
+    property <bool> d-replay: root.replay;
+    property <bool> d-indicator: root.look-indicator;
+    property <string> d-ipos: root.look-ipos;
+    property <int> d-secs: root.setting-replay-secs;
+    property <string> d-limit: root.look-limit;
+    property <bool> d-autostart: root.setting-autostart;
+    property <bool> d-presence: root.setting-presence;
+    property <string> d-codec: root.setting-codec;
+    property <string> d-fps: root.setting-fps;
+    property <bool> d-mic: root.setting-mic;
+    property <bool> d-isolate: root.setting-isolate;
+    property <bool> d-game-folders: root.setting-game-folders;
+    property <string> d-accent: root.look-icon;
+    property <string> d-nstyle: root.look-nstyle;
+    property <string> d-nsize: root.look-nsize;
+    property <string> d-npos: root.look-npos;
+    property <bool> d-sound: root.look-sound;
+    property <string> d-output: root.audio-output-current;
+    property <string> d-input: root.audio-input-current;
+
+    function stage(key: string, value: string) {
+        if (key == "replay_enabled") { d-replay = value == "on"; }
+        else if (key == "indicator") { d-indicator = value == "on"; }
+        else if (key == "indicator_pos") { d-ipos = value; }
+        else if (key == "replay_secs") { d-secs = value.to-float(); }
+        else if (key == "size_limit_mb") { d-limit = value; }
+        else if (key == "autostart") { d-autostart = value == "on"; }
+        else if (key == "presence") { d-presence = value == "on"; }
+        else if (key == "codec") { d-codec = value; }
+        else if (key == "fps") { d-fps = value; }
+        else if (key == "mic") { d-mic = value == "on"; }
+        else if (key == "isolate_apps") { d-isolate = value == "on"; }
+        else if (key == "game_folders") { d-game-folders = value == "on"; }
+        else if (key == "icon") { d-accent = value; }
+        else if (key == "notify_style") { d-nstyle = value; }
+        else if (key == "notify_size") { d-nsize = value; }
+        else if (key == "notify_pos") { d-npos = value; }
+        else if (key == "sound") { d-sound = value == "on"; }
+        root.stage-setting(key, value);
+    }
+    function stage-device(kind: string, label: string) {
+        if (kind == "output") { d-output = label; }
+        else if (kind == "input") { d-input = label; }
+        root.stage-audio(kind, label);
+    }
+
+    property <[string]> cat-names: [@tr("General"), @tr("Replay"), @tr("Video"), @tr("Audio"), @tr("Storage"), @tr("Shortcuts"), @tr("Input"), @tr("About")];
+    property <[string]> cat-icons: [Icons.sliders, Icons.replay, Icons.video, Icons.speaker, Icons.folder, Icons.keyboard, Icons.gamepad, Icons.info];
+
+    VerticalLayout {
+        HorizontalLayout {
+            vertical-stretch: 1;
+            // sidebar
+            Rectangle {
+                width: 196px; horizontal-stretch: 0; background: Theme.surface-nav;
+                VerticalLayout {
+                    padding: 14px; spacing: 4px; alignment: start;
+                    Text { text: @tr("Settings"); font-size: 18px; font-weight: 800; color: Theme.text; height: 40px; vertical-alignment: center; }
+                    for i in root.input-overlay ? [0, 1, 2, 3, 4, 5, 6, 7] : [0, 1, 2, 3, 4, 5, 7] : Rectangle {
+                        property <string> name: root.cat-names[i];
+                        height: 38px; border-radius: Theme.radius-control;
+                        background: root.category == i ? Theme.state-selected : (nav-ta.has-hover ? Theme.state-hover : transparent);
+                        accessible-role: AccessibleRole.tab; accessible-label: name; accessible-action-default => { root.category = i; }
+                        Icon { x: 12px; y: 11px; d: root.cat-icons[i]; size: 16px; tint: root.category == i ? Theme.accent : Theme.text-secondary; }
+                        Text { x: 40px; width: parent.width - 48px; height: parent.height; text: name; font-size: 13.5px; font-weight: root.category == i ? 700 : 500; color: root.category == i ? Theme.text : Theme.text-secondary; vertical-alignment: center; }
+                        nav-ta := TouchArea { clicked => { root.category = i; } }
+                    }
+                }
+                Text { x: 16px; y: parent.height - 30px; text: root.version-text; font-size: 11px; color: Theme.text-muted; }
+            }
+            VerticalLayout {
+                horizontal-stretch: 1;
+                UnsavedBar { shown: root.pending-count > 0; }
+                Flickable {
+                    vertical-stretch: 1;
+                    content-height: col.preferred-height + 28px;
+                    col := VerticalLayout {
+                        x: 22px; y: 16px;
+                        width: min(parent.width - 48px, 820px);
+                        spacing: 16px;
+                        if root.category == 0 : AppearanceSection {
+                            enabled: root.actions-enabled;
+                            accent: root.d-accent;
+                            notify-style: root.d-nstyle;
+                            notify-size: root.d-nsize;
+                            notify-pos: root.d-npos;
+                            sound: root.d-sound;
+                            stage(k, v) => { root.stage(k, v); }
+                        }
+        
+                        if root.category == 1 : ReplaySection {
+                            prefs: root.prefs;
+                            enabled: root.actions-enabled;
+                            replay: root.d-replay;
+                            indicator: root.d-indicator;
+                            indicator-pos: root.d-ipos;
+                            replay-secs: root.d-secs;
+                            size-limit: root.d-limit;
+                            autostart: root.d-autostart;
+                            presence: root.d-presence;
+                            stage(k, v) => { root.stage(k, v); }
+                        }
+        
+                        if root.category == 2 : VideoSection {
+                            prefs: root.prefs;
+                            display-ids: root.display-ids;
+                            display-labels: root.display-labels;
+                            gpu-text: root.gpu-text;
+                            win-available: root.win-available;
+                            win-gpu-ids: root.win-gpu-ids;
+                            win-gpu-labels: root.win-gpu-labels;
+                            win-gpu-current: root.win-gpu-current;
+                            win-method-ids: root.win-method-ids;
+                            win-method-labels: root.win-method-labels;
+                            win-method-current: root.win-method-current;
+                            win-restart: root.win-restart;
+                            win-note: root.win-note;
+                            win-error: root.win-error;
+                            enabled: root.actions-enabled;
+                            codec: root.d-codec;
+                            fps: root.d-fps;
+                            stage(k, v) => { root.stage(k, v); }
+                        }
+        
+                        if root.category == 3 : AudioSection {
+                            prefs: root.prefs;
+                            enabled: root.actions-enabled;
+                            mic: root.d-mic;
+                            isolate: root.d-isolate;
+                            output-labels: root.audio-output-labels;
+                            input-labels: root.audio-input-labels;
+                            output-current: root.d-output;
+                            input-current: root.d-input;
+                            separate: root.audio-separate;
+                            tracks-summary: root.audio-tracks-summary;
+                            mode-notice: root.audio-mode-notice;
+                            separate-toggled(id, v) => { root.audio-separate-toggled(id, v); }
+                            excluded: root.audio-excluded;
+                            exclude-candidates: root.audio-exclude-candidates;
+                            exclusions-supported: root.audio-exclusions-supported;
+                            advanced-app-audio: root.advanced-app-audio;
+                            exclusion-changed(app, v) => { root.audio-exclusion-changed(app, v); }
+                            app-text: root.audio-app-text;
+                            app-status: root.audio-app-status;
+                            app-hint: root.audio-app-hint;
+                            stage(k, v) => { root.stage(k, v); }
+                            stage-audio(k, v) => { root.stage-device(k, v); }
+                        }
+        
+                        if root.category == 4 : StorageSection {
+                            browse-folder() => { root.browse-folder(); }
+                            open-folder() => { root.open-folder(); }
+                            prefs: root.prefs;
+                            enabled: root.actions-enabled;
+                            folder: root.folder-text;
+                            disk-text: root.disk-text;
+                            error: root.storage-error;
+                            game-folders: root.d-game-folders;
+                            stage(k, v) => { root.stage(k, v); }
+                        }
+        
+                        if root.category == 5 : HotkeysSection {
+                            enabled: root.actions-enabled;
+                            rows: root.shortcut-rows;
+                            backend: root.shortcut-backend;
+                            note: root.shortcut-note;
+                            counters: root.shortcut-counters;
+                            capture(a, b, c, d, e, f) => { root.capture-shortcut(a, b, c, d, e, f) }
+                        }
+        
+                        if root.input-overlay && root.category == 6 : InputSection {
+                            enabled: root.actions-enabled;
+                            prefs: root.prefs;
+                            status: root.input-status;
+                            problem: root.input-problem;
+                            access-note: root.input-access-note;
+                            can-grant: root.input-can-grant;
+                            show-revoke: root.input-show-revoke;
+                            can-revoke: root.input-can-revoke;
+                            devices: root.input-devices;
+                            stage(k, v) => { root.stage-setting(k, v); }
+                            toggle-device(i) => { root.input-toggle-device(i); }
+                            grant() => { root.input-grant(); }
+                            revoke() => { root.input-revoke(); }
+                            retry() => { root.input-retry(); }
+                            layout-keys(id) => { return root.input-layout-keys(id); }
+                            layout-dim(id, d) => { return root.input-layout-dim(id, d); }
+                        }
+
+                        if root.category == 7 : AboutSection {
+                            enabled: root.actions-enabled;
+                            version-text: root.version-text;
+                            update-status: root.update-status;
+                            update-action: root.update-action;
+                            update-action-label: root.update-action-label;
+                            update-busy: root.update-busy;
+                            update-run(a) => { root.update-run(a); }
+                            diag-status: root.diag-status;
+                            diag-busy: root.diag-busy;
+                            diag-done: root.diag-done;
+                            export-diagnostics() => { root.export-diagnostics(); }
+                            show-diagnostics() => { root.show-diagnostics(); }
+                        }
+
+                        if root.error-text != "" : Text { text: root.error-text; color: Theme.error; font-size: 12px; wrap: word-wrap; }
+                        if root.category == 2 || root.category == 3 : Text { text: root.caps-summary; color: Theme.text-muted; font-size: 11px; wrap: word-wrap; }
+                    }
+                }
+            }
+        }
+        // footer: product name left, Cancel / Done right
+        Rectangle { height: 1px; vertical-stretch: 0; background: Theme.divider; }
+        Rectangle {
+            height: 58px; vertical-stretch: 0;
+            HorizontalLayout {
+                padding-left: 20px; padding-right: 18px; spacing: 8px; alignment: end;
+                Rectangle { horizontal-stretch: 1; Text { text: @tr("Shadowless"); font-size: 13px; color: Theme.text-secondary; vertical-alignment: center; } }
+                Rectangle { width: 84px; SubtleButton { y: (parent.height - 34px) / 2; height: 34px; text: @tr("Cancel"); clicked => { root.cancel(); } } }
+                Rectangle { width: 84px; AccentButton { y: (parent.height - 34px) / 2; height: 34px; font-size: 12.5px; enabled: !root.busy; text: @tr("Done"); clicked => { root.done(); } } }
+            }
+        }
+    }
+}

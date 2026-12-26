@@ -1,0 +1,8 @@
+component: libthai
+version: 0.1.30-1.1
+licence: LGPL-2.1-or-later
+upstream: https://linux.thai.net/projects/libthai
+source: Arch Linux package libthai-0.1.30-1.1 (PKGBUILD/sources via the Arch package archive)
+notice-files: spdx-fallback
+libraries:
+  libthai.so.0

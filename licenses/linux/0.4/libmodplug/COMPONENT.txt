@@ -1,0 +1,8 @@
+component: libmodplug
+version: 0.8.9.2-1.1
+licence: LicenseRef-PublicDomain
+upstream: https://github.com/Konstanty/libmodplug
+source: Arch Linux package libmodplug-0.8.9.2-1.1 (PKGBUILD/sources via the Arch package archive)
+notice-files: package
+libraries:
+  libmodplug.so.1

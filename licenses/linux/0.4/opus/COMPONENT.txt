@@ -1,0 +1,8 @@
+component: opus
+version: 1.6.1-1.1
+licence: BSD-3-Clause
+upstream: https://www.opus-codec.org/
+source: Arch Linux package opus-1.6.1-1.1 (PKGBUILD/sources via the Arch package archive)
+notice-files: package
+libraries:
+  libopus.so.0

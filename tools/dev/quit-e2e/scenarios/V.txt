@@ -1,0 +1,6 @@
+# page: editor:Replay_a.mp4
+# V: visual check of a page (screenshots only). E2E_PAGE=player:Replay_a.mp4 E2E_RES=1280x720 run.sh V <dir>
+@H@ waitreg
+key -M alt -k z -m alt
+wait 5
+sh grim -c @SH@/V1.png

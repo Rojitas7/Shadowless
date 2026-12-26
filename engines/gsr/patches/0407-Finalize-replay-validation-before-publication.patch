@@ -1,0 +1,396 @@
+From: Shadowless <engine@shadowless.invalid>
+Subject: [PATCH] Finalize replay validation before publication
+
+Publish a dynamic replay only after packet and route validation succeed.
+Use the worker's result for both the receipt and the saved-path callback.
+
+Keep individual route outages until the oldest retained replay packet
+moves past them. Include short outages after recovery and keep history
+while a replay snapshot is being saved.
+
+diff --git a/include/pipewire_audio.h b/include/pipewire_audio.h
+index 9df4d06c7f588b8f7dcca9e151a50d30fceea912..9877e4862f2e04c6d48cb21910bc740d0c1501f5 100644
+--- a/include/pipewire_audio.h
++++ b/include/pipewire_audio.h
+@@ -23,7 +23,7 @@ typedef struct {
+     gsr_pipewire_audio_node_type type;
+     bool is_virtual;
+     double missing_route_since;
+-    uint64_t route_failure_id;
++    bool route_failure_reported;
+     bool is_application; /* The node has application properties (application.id, application.name or application.process.binary), so it's an application and not a device or a module stream */
+ } gsr_pipewire_audio_node;
+ 
+@@ -118,11 +118,9 @@ typedef struct {
+     size_t num_overflow_apps, overflow_apps_capacity;
+     size_t num_active_stems;
+     uint64_t route_failures;
+-    struct {
+-        char name[256];
+-        double start, end;
+-    } route_failure_history[GSR_ROUTE_FAILURE_HISTORY];
+-    double evicted_route_failure_start, evicted_route_failure_end;
++    char route_failure_names[GSR_ROUTE_FAILURE_HISTORY][256];
++    struct gsr_replay_route_failure *replay_route_failures, *replay_route_failures_tail;
++    double replay_route_history_lost_through;
+     bool overflow_limit_reported;
+     bool dynamic_audio;
+     bool running;
+@@ -193,6 +191,7 @@ uint64_t gsr_pipewire_audio_route_failures(gsr_pipewire_audio *self, bool check_
+ typedef void (*gsr_pipewire_audio_route_failure_cb)(const char *name, const char *reason, void *userdata);
+ uint64_t gsr_pipewire_audio_describe_route_failures(gsr_pipewire_audio *self, uint64_t since,
+     gsr_pipewire_audio_route_failure_cb callback, void *userdata);
++void gsr_pipewire_audio_prune_replay_route_failures(gsr_pipewire_audio *self, double oldest_packet);
+ uint64_t gsr_pipewire_audio_describe_replay_route_failures(gsr_pipewire_audio *self, double start, double end,
+     gsr_pipewire_audio_route_failure_cb callback, void *userdata);
+ bool gsr_pipewire_audio_router_alive(gsr_pipewire_audio *self);
+diff --git a/include/recorder/replay_save.h b/include/recorder/replay_save.h
+index 43f35c526fe0c7db88f5afde395d9c0acb2ace0e..ca51742a8a9a6482851e0b14aed972b4f5f471bf 100644
+--- a/include/recorder/replay_save.h
++++ b/include/recorder/replay_save.h
+@@ -31,6 +31,8 @@ typedef struct {
+     char output_filepath[PATH_MAX];
+     char staged_filepath[PATH_MAX];
+     gsr_audio_inventory *inventory;
++    void (*collect_route_omissions)(double start, double end, gsr_audio_inventory *inventory, void *userdata);
++    void *route_userdata;
+     gsr_audio_packet_stats video_stats;
+     double window_start, window_end;
+     size_t output_streams;
+diff --git a/include/replay_buffer/replay_buffer.h b/include/replay_buffer/replay_buffer.h
+index 221369b355f9da4ed0baab36b00bfbde7ccb43b1..11ace37ac1c852e693aba6ab499f4a8fc91d349d 100644
+--- a/include/replay_buffer/replay_buffer.h
++++ b/include/replay_buffer/replay_buffer.h
+@@ -19,6 +19,8 @@ struct gsr_replay_buffer {
+     void (*clear)(gsr_replay_buffer *self);
+     AVPacket* (*iterator_get_packet)(gsr_replay_buffer *self, gsr_replay_buffer_iterator iterator);
+     double (*iterator_get_timestamp)(gsr_replay_buffer *self, gsr_replay_buffer_iterator iterator);
++    /* Returns zero when no packets are retained. */
++    double (*oldest_packet_timestamp)(gsr_replay_buffer *self);
+     /* The returned data should be free'd with free */
+     uint8_t* (*iterator_get_packet_data)(gsr_replay_buffer *self, gsr_replay_buffer_iterator iterator);
+     /* The clone has to be destroyed before the replay buffer it clones is destroyed */
+diff --git a/src/pipewire_audio.c b/src/pipewire_audio.c
+index b814c1fa054747d102e47d888321c856d823b164..36f70466985a1a1605c545d5f3bb62f45b0d2b55 100644
+--- a/src/pipewire_audio.c
++++ b/src/pipewire_audio.c
+@@ -337,45 +337,61 @@ static void gsr_pipewire_audio_report_overflow(gsr_pipewire_audio *self, const c
+     free(escaped);
+ }
+ 
+-static void extend_route_failure(gsr_pipewire_audio *self, const gsr_pipewire_audio_node *node, double now) {
+-    if(!node->route_failure_id)
++typedef struct gsr_replay_route_failure {
++    struct gsr_replay_route_failure *next;
++    double start, end;
++    char name[256];
++} gsr_replay_route_failure;
++
++static void remember_replay_route_failure(gsr_pipewire_audio *self, const gsr_pipewire_audio_node *node, double end) {
++    gsr_replay_route_failure *failure = malloc(sizeof(*failure));
++    if(!failure) {
++        self->replay_route_history_lost_through = end;
+         return;
++    }
++    failure->next = NULL;
++    failure->start = node->missing_route_since;
++    failure->end = end;
++    snprintf(failure->name, sizeof(failure->name), "%s", node->name);
++    if(self->replay_route_failures_tail)
++        self->replay_route_failures_tail->next = failure;
++    else
++        self->replay_route_failures = failure;
++    self->replay_route_failures_tail = failure;
++}
+ 
+-    if(self->route_failures - node->route_failure_id < GSR_ROUTE_FAILURE_HISTORY)
+-        self->route_failure_history[(node->route_failure_id - 1) % GSR_ROUTE_FAILURE_HISTORY].end = now;
+-    else if(now > self->evicted_route_failure_end)
+-        self->evicted_route_failure_end = now;
++static void prune_replay_route_failures(gsr_pipewire_audio *self, double oldest_packet) {
++    while(self->replay_route_failures && self->replay_route_failures->end < oldest_packet) {
++        gsr_replay_route_failure *expired = self->replay_route_failures;
++        self->replay_route_failures = expired->next;
++        free(expired);
++    }
++    if(!self->replay_route_failures)
++        self->replay_route_failures_tail = NULL;
+ }
+ 
+ static void dynamic_route_status(gsr_pipewire_audio *self, gsr_pipewire_audio_node *node, bool ready) {
+     const double now = clock_get_monotonic_seconds();
+-    extend_route_failure(self, node, now);
+     if(!ready && node->missing_route_since == 0.0)
+         node->missing_route_since = now;
+-    if(!node->route_failure_id && node->missing_route_since > 0.0 && now - node->missing_route_since >= 0.5) {
++    if(node->missing_route_since == 0.0)
++        return;
++
++    // Debounce the diagnostic and recording counter. Replay checks every overlap.
++    if(!node->route_failure_reported && now - node->missing_route_since >= 0.5) {
+         char escaped[256 * 6 + 1];
+         gsr_json_escape_string(escaped, sizeof(escaped), node->name);
+         gsr_log(GSR_LOG_LEVEL_INFO, "shadowless-audio-app-failed: {\"name\":\"%s\",\"reason\":\"route-unavailable\"}", escaped);
+-
+-        const size_t slot = self->route_failures % GSR_ROUTE_FAILURE_HISTORY;
+-        if(self->route_failures >= GSR_ROUTE_FAILURE_HISTORY) {
+-            const double start = self->route_failure_history[slot].start;
+-            const double end = self->route_failure_history[slot].end;
+-            if(!self->evicted_route_failure_start || start < self->evicted_route_failure_start)
+-                self->evicted_route_failure_start = start;
+-            if(end > self->evicted_route_failure_end)
+-                self->evicted_route_failure_end = end;
+-        }
+-        snprintf(self->route_failure_history[slot].name, sizeof(self->route_failure_history[slot].name),
+-            "%s", node->name);
+-        self->route_failure_history[slot].start = node->missing_route_since;
+-        self->route_failure_history[slot].end = now;
+-        node->route_failure_id = ++self->route_failures;
++        node->route_failure_reported = true;
++        snprintf(self->route_failure_names[self->route_failures % GSR_ROUTE_FAILURE_HISTORY],
++            sizeof(self->route_failure_names[0]), "%s", node->name);
++        ++self->route_failures;
+     }
+ 
+     if(ready) {
++        remember_replay_route_failure(self, node, now);
+         node->missing_route_since = 0.0;
+-        node->route_failure_id = 0;
++        node->route_failure_reported = false;
+     }
+ }
+ 
+@@ -454,20 +470,15 @@ bool gsr_pipewire_audio_router_alive(gsr_pipewire_audio *self) {
+     return alive;
+ }
+ 
+-static uint64_t describe_route_failures(gsr_pipewire_audio *self, uint64_t since, double start, double end,
++uint64_t gsr_pipewire_audio_describe_route_failures(gsr_pipewire_audio *self, uint64_t since,
+         gsr_pipewire_audio_route_failure_cb callback, void *userdata) {
+     pw_thread_loop_lock(self->thread_loop);
+     reconcile_dynamic_links(self);
+     const uint64_t oldest = self->route_failures > GSR_ROUTE_FAILURE_HISTORY
+         ? self->route_failures - GSR_ROUTE_FAILURE_HISTORY : 0;
+-    // The evicted range can overlap the replay even when individual records are gone.
+-    const bool evicted_overlap = self->evicted_route_failure_start <= end && self->evicted_route_failure_end >= start;
+-    const uint64_t unlisted = evicted_overlap && since < oldest ? oldest - since : 0;
++    const uint64_t unlisted = since < oldest ? oldest - since : 0;
+     for(uint64_t i = since < oldest ? oldest : since; i < self->route_failures; ++i) {
+-        const size_t slot = i % GSR_ROUTE_FAILURE_HISTORY;
+-        if(self->route_failure_history[slot].start > end || self->route_failure_history[slot].end < start)
+-            continue;
+-        const char *name = self->route_failure_history[slot].name;
++        const char *name = self->route_failure_names[i % GSR_ROUTE_FAILURE_HISTORY];
+         callback(name[0] ? name : "Unnamed playback", "route-unavailable", userdata);
+     }
+     if(self->core_failed) {
+@@ -479,8 +490,7 @@ static uint64_t describe_route_failures(gsr_pipewire_audio *self, uint64_t since
+                 continue;
+             for(size_t j = 0; j < self->num_stream_nodes; ++j) {
+                 const gsr_pipewire_audio_node *node = &self->stream_nodes[j];
+-                if(node->missing_route_since > 0.0 && node->missing_route_since <= end &&
+-                        gsr_pipewire_audio_should_link(self, request, node))
++                if(node->missing_route_since > 0.0 && gsr_pipewire_audio_should_link(self, request, node))
+                     callback(node->name[0] ? node->name : "Unnamed playback", "route-unavailable", userdata);
+             }
+         }
+@@ -489,14 +499,36 @@ static uint64_t describe_route_failures(gsr_pipewire_audio *self, uint64_t since
+     return unlisted;
+ }
+ 
+-uint64_t gsr_pipewire_audio_describe_route_failures(gsr_pipewire_audio *self, uint64_t since,
+-        gsr_pipewire_audio_route_failure_cb callback, void *userdata) {
+-    return describe_route_failures(self, since, 0.0, DBL_MAX, callback, userdata);
++void gsr_pipewire_audio_prune_replay_route_failures(gsr_pipewire_audio *self, double oldest_packet) {
++    pw_thread_loop_lock(self->thread_loop);
++    prune_replay_route_failures(self, oldest_packet);
++    pw_thread_loop_unlock(self->thread_loop);
++}
++
++static void describe_replay_outage(const char *name, double outage_start, double outage_end,
++        double start, double end, gsr_pipewire_audio_route_failure_cb callback, void *userdata) {
++    if(outage_start <= end && outage_end >= start)
++        callback(name[0] ? name : "Unnamed playback", "route-unavailable", userdata);
+ }
+ 
+ uint64_t gsr_pipewire_audio_describe_replay_route_failures(gsr_pipewire_audio *self, double start, double end,
+         gsr_pipewire_audio_route_failure_cb callback, void *userdata) {
+-    return describe_route_failures(self, 0, start, end, callback, userdata);
++    pw_thread_loop_lock(self->thread_loop);
++    reconcile_dynamic_links(self);
++    const double now = clock_get_monotonic_seconds();
++    for(const gsr_replay_route_failure *failure = self->replay_route_failures; failure; failure = failure->next)
++        describe_replay_outage(failure->name, failure->start, failure->end, start, end, callback, userdata);
++    for(size_t i = 0; i < self->num_stream_nodes; ++i) {
++        const gsr_pipewire_audio_node *node = &self->stream_nodes[i];
++        if(node->missing_route_since > 0.0)
++            describe_replay_outage(node->name, node->missing_route_since, now, start, end, callback, userdata);
++    }
++    if(self->core_failed)
++        callback("PipeWire routes", "router-disconnected", userdata);
++    const bool history_lost = self->replay_route_history_lost_through > 0.0 &&
++        self->replay_route_history_lost_through >= start;
++    pw_thread_loop_unlock(self->thread_loop);
++    return history_lost;
+ }
+ 
+ uint64_t gsr_pipewire_audio_route_failures(gsr_pipewire_audio *self, bool check_pending) {
+@@ -1175,12 +1207,10 @@ void gsr_pipewire_audio_deinit(gsr_pipewire_audio *self) {
+         self->thread_loop = NULL;
+     }
+ 
++    prune_replay_route_failures(self, DBL_MAX);
+     if(self->stream_nodes) {
+-        for(size_t i = 0; i < self->num_stream_nodes; ++i) {
+-            if(self->stream_nodes[i].missing_route_since > 0.0)
+-            dynamic_route_status(self, &self->stream_nodes[i], true);
+-        free(self->stream_nodes[i].name);
+-        }
++        for(size_t i = 0; i < self->num_stream_nodes; ++i)
++            free(self->stream_nodes[i].name);
+         self->num_stream_nodes = 0;
+         self->stream_nodes_capacity_items = 0;
+ 
+diff --git a/src/recorder/recorder.c b/src/recorder/recorder.c
+index 33556875e509ddacee2c2b2f60e74041edd451c2..d62d81b884d474d10c910c11fd6c2f3f8cb6e978 100644
+--- a/src/recorder/recorder.c
++++ b/src/recorder/recorder.c
+@@ -1862,6 +1862,27 @@ static void recorder_apply_replay_recording_toggle(gsr_recorder *self) {
+     }
+ }
+ 
++#ifdef GSR_APP_AUDIO
++static void recorder_collect_replay_route_omissions(double start, double end, gsr_audio_inventory *inventory, void *userdata) {
++    inventory->additional_omissions += gsr_pipewire_audio_describe_replay_route_failures(
++        userdata, start, end, recorder_omit_route_failure, inventory);
++}
++
++static void recorder_prune_replay_route_failures(gsr_recorder *self) {
++    // The in-flight snapshot can still contain packets evicted from the live buffer.
++    if(gsr_replay_save_is_running(&self->replay_save))
++        return;
++
++    pthread_mutex_lock(&self->encoder.replay_mutex);
++    gsr_replay_buffer *buffer = self->encoder.replay_buffer;
++    double oldest = buffer ? buffer->oldest_packet_timestamp(buffer) : 0.0;
++    if(oldest == 0.0)
++        oldest = clock_get_monotonic_seconds();
++    pthread_mutex_unlock(&self->encoder.replay_mutex);
++    gsr_pipewire_audio_prune_replay_route_failures(self->pipewire_audio, oldest);
++}
++#endif
++
+ static void recorder_prepare_replay_inventory(gsr_recorder *self) {
+     if(!self->dynamic_audio)
+         return;
+@@ -1875,6 +1896,8 @@ static void recorder_prepare_replay_inventory(gsr_recorder *self) {
+             ++inventory->additional_omissions;
+     }
+ #ifdef GSR_APP_AUDIO
++    self->replay_save.collect_route_omissions = recorder_collect_replay_route_omissions;
++    self->replay_save.route_userdata = self->pipewire_audio;
+     for(const recorder_failed_app *app = self->failed_apps; app; app = app->next)
+         gsr_audio_inventory_omit(inventory, app->name, app->reason);
+     inventory->additional_omissions += self->app_failure_untracked;
+@@ -1885,14 +1908,6 @@ static void recorder_prepare_replay_inventory(gsr_recorder *self) {
+ 
+ static void recorder_report_replay_result(gsr_recorder *self, bool success, const char *path, const char *failure) {
+     if(self->dynamic_audio) {
+-#ifdef GSR_APP_AUDIO
+-        if(self->replay_save.window_end > 0) {
+-            self->replay_inventory.additional_omissions += gsr_pipewire_audio_describe_replay_route_failures(
+-                self->pipewire_audio, self->replay_save.window_start, self->replay_save.window_end,
+-                recorder_omit_route_failure, &self->replay_inventory);
+-            success = success && !gsr_audio_inventory_has_omissions(&self->replay_inventory);
+-        }
+-#endif
+         char absolute[PATH_MAX];
+         const char *reported_path = path && *path && realpath(path, absolute) ? absolute : path;
+         if(!gsr_audio_inventory_report(&self->replay_inventory, reported_path, self->replay_save.output_streams,
+@@ -2071,6 +2086,7 @@ int gsr_recorder_run(gsr_recorder *self) {
+             self->next_audio_discovery = clock_get_monotonic_seconds() + 0.10;
+             recorder_sample_audio_discovery_clock(self);
+             gsr_pipewire_audio_route_failures(self->pipewire_audio, false);
++            recorder_prune_replay_route_failures(self);
+             if(gsr_pipewire_audio_router_alive(self->pipewire_audio))
+                 recorder_discover_audio(self);
+         }
+diff --git a/src/recorder/replay_save.c b/src/recorder/replay_save.c
+index 70b69e89e57cacb0a934532e64266660d0bd1b1a..daac2f197bc674a13aa45d6451d54902efe55cd6 100644
+--- a/src/recorder/replay_save.c
++++ b/src/recorder/replay_save.c
+@@ -263,14 +263,20 @@ static void* replay_save_thread(void *userdata) {
+     if(self->inventory) {
+         const bool complete = replay_inventory_complete(self);
+         success = success && complete && replay_validate_file(self);
++        if(self->collect_route_omissions && self->window_end > 0) {
++            self->collect_route_omissions(self->window_start, self->window_end, self->inventory, self->route_userdata);
++            success = success && !gsr_audio_inventory_has_omissions(self->inventory);
++        }
+     }
+     if(self->staged_filepath[0]) {
+         // Publish atomically without clobbering a destination created while muxing.
+-        if(syscall(SYS_renameat2, AT_FDCWD, self->staged_filepath, AT_FDCWD, self->output_filepath, RENAME_NOREPLACE) != 0) {
++        if(success && syscall(SYS_renameat2, AT_FDCWD, self->staged_filepath,
++                AT_FDCWD, self->output_filepath, RENAME_NOREPLACE) != 0) {
+             gsr_log(GSR_LOG_LEVEL_ERROR, "failed to publish replay: %s", strerror(errno));
+-            self->output_filepath[0] = '\0';
+             success = false;
+         }
++        if(!success)
++            self->output_filepath[0] = '\0';
+         replay_remove_stage(self);
+     }
+     self->success = success;
+diff --git a/src/replay_buffer/replay_buffer_disk.c b/src/replay_buffer/replay_buffer_disk.c
+index b309a7b81279a0d9d1fe537f6f42d207bb45c139..afbcefed384187f054e158ef7c4d6fdf170a5e9b 100644
+--- a/src/replay_buffer/replay_buffer_disk.c
++++ b/src/replay_buffer/replay_buffer_disk.c
+@@ -227,6 +227,15 @@ static double gsr_replay_buffer_disk_iterator_get_timestamp(gsr_replay_buffer *r
+     return self->files[iterator.file_index]->packets[iterator.packet_index].timestamp;
+ }
+ 
++static double gsr_replay_buffer_disk_oldest_packet_timestamp(gsr_replay_buffer *replay_buffer) {
++    const gsr_replay_buffer_disk *self = (const gsr_replay_buffer_disk*)replay_buffer;
++    for(size_t i = 0; i < self->num_files; ++i) {
++        if(self->files[i]->num_packets > 0)
++            return self->files[i]->packets[0].timestamp;
++    }
++    return 0.0;
++}
++
+ static uint8_t* gsr_replay_buffer_disk_iterator_get_packet_data(gsr_replay_buffer *replay_buffer, gsr_replay_buffer_iterator iterator) {
+     gsr_replay_buffer_disk *self = (gsr_replay_buffer_disk*)replay_buffer;
+     assert(iterator.file_index < self->num_files);
+@@ -404,6 +413,7 @@ static void gsr_replay_buffer_disk_set_impl_funcs(gsr_replay_buffer_disk *self)
+     self->replay_buffer.clear = gsr_replay_buffer_disk_clear;
+     self->replay_buffer.iterator_get_packet = gsr_replay_buffer_disk_iterator_get_packet;
+     self->replay_buffer.iterator_get_timestamp = gsr_replay_buffer_disk_iterator_get_timestamp;
++    self->replay_buffer.oldest_packet_timestamp = gsr_replay_buffer_disk_oldest_packet_timestamp;
+     self->replay_buffer.iterator_get_packet_data = gsr_replay_buffer_disk_iterator_get_packet_data;
+     self->replay_buffer.clone = gsr_replay_buffer_disk_clone;
+     self->replay_buffer.find_packet_index_by_time_passed = gsr_replay_buffer_disk_find_file_index_by_time_passed;
+diff --git a/src/replay_buffer/replay_buffer_ram.c b/src/replay_buffer/replay_buffer_ram.c
+index c3f77d8b8e93c2516da4e2c9a3926113fc2a616f..d150305f61f1586d25cb11e1f02f152006839fdb 100644
+--- a/src/replay_buffer/replay_buffer_ram.c
++++ b/src/replay_buffer/replay_buffer_ram.c
+@@ -152,6 +152,11 @@ static double gsr_replay_buffer_ram_iterator_get_timestamp(gsr_replay_buffer *re
+     return gsr_replay_buffer_ram_get_packet_at_index(replay_buffer, iterator.packet_index)->timestamp;
+ }
+ 
++static double gsr_replay_buffer_ram_oldest_packet_timestamp(gsr_replay_buffer *replay_buffer) {
++    const gsr_replay_buffer_ram *self = (const gsr_replay_buffer_ram*)replay_buffer;
++    return self->num_packets > 0 ? gsr_replay_buffer_ram_get_packet_at_index(replay_buffer, 0)->timestamp : 0.0;
++}
++
+ static uint8_t* gsr_replay_buffer_ram_iterator_get_packet_data(gsr_replay_buffer *replay_buffer, gsr_replay_buffer_iterator iterator) {
+     (void)replay_buffer;
+     (void)iterator;
+@@ -255,6 +260,7 @@ static void gsr_replay_buffer_ram_set_impl_funcs(gsr_replay_buffer_ram *self) {
+     self->replay_buffer.clear = gsr_replay_buffer_ram_clear;
+     self->replay_buffer.iterator_get_packet = gsr_replay_buffer_ram_iterator_get_packet;
+     self->replay_buffer.iterator_get_timestamp = gsr_replay_buffer_ram_iterator_get_timestamp;
++    self->replay_buffer.oldest_packet_timestamp = gsr_replay_buffer_ram_oldest_packet_timestamp;
+     self->replay_buffer.iterator_get_packet_data = gsr_replay_buffer_ram_iterator_get_packet_data;
+     self->replay_buffer.clone = gsr_replay_buffer_ram_clone;
+     self->replay_buffer.find_packet_index_by_time_passed = gsr_replay_buffer_ram_find_packet_index_by_time_passed;

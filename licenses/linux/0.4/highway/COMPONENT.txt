@@ -1,0 +1,8 @@
+component: highway
+version: 1.4.0-1.1
+licence: Apache-2.0 OR BSD-3-Clause
+upstream: https://github.com/google/highway/
+source: Arch Linux package highway-1.4.0-1.1 (PKGBUILD/sources via the Arch package archive)
+notice-files: package
+libraries:
+  libhwy.so.1

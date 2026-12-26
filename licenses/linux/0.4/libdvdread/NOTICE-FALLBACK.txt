@@ -1,0 +1,4 @@
+Arch package libdvdread 7.1.1-1.1 ships no files under /usr/share/licenses/libdvdread/.
+Declared licence: GPL-2.0-or-later
+Standard SPDX texts for the declared identifiers were copied from the Arch `licenses` package (spdx/): GPL-2.0-or-later.
+Component-specific copyright statements are NOT included; consult upstream.

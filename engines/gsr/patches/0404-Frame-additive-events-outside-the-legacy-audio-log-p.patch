@@ -1,0 +1,40 @@
+From 818d20dc0cc6fbeae18aad20597c71e4e8f0e22c Mon Sep 17 00:00:00 2001
+From: Shadowless <engine@shadowless.invalid>
+Date: Thu, 10 Dec 2026 07:01:06 -0500
+Subject: [PATCH 404/405] Frame additive events outside the legacy audio log
+ parser
+
+---
+ include/recorder/audio_inventory.h | 2 +-
+ src/recorder/recorder.c            | 2 +-
+ 2 files changed, 2 insertions(+), 2 deletions(-)
+
+diff --git a/include/recorder/audio_inventory.h b/include/recorder/audio_inventory.h
+index 48d20ff..e222775 100644
+--- a/include/recorder/audio_inventory.h
++++ b/include/recorder/audio_inventory.h
+@@ -130,7 +130,7 @@ static inline bool gsr_audio_inventory_report(const gsr_audio_inventory *invento
+     const bool success = !ferror(out);
+     const bool closed = fclose(out) == 0;
+     if(success && closed)
+-        gsr_log(GSR_LOG_LEVEL_INFO, "shadowless-audio-%s: %s",
++        gsr_log(GSR_LOG_LEVEL_INFO, "shadowless-engine-contract: shadowless-audio-%s: %s",
+             replay ? "replay-finalized" : "recording-result", json);
+     free(json);
+     return success && closed;
+diff --git a/src/recorder/recorder.c b/src/recorder/recorder.c
+index 04ea421..3ffec20 100644
+--- a/src/recorder/recorder.c
++++ b/src/recorder/recorder.c
+@@ -1984,7 +1984,7 @@ static bool recorder_report_audio_ready(gsr_recorder *self) {
+     }
+     char escaped[PATH_MAX * 6 + 1];
+     gsr_json_escape_string(escaped, sizeof(escaped), spool_path);
+-    gsr_log(GSR_LOG_LEVEL_INFO, "shadowless-audio-ready: {\"mode\":\"%s\",\"spool\":\"%s\"}", mode, escaped);
++    gsr_log(GSR_LOG_LEVEL_INFO, "shadowless-engine-contract: shadowless-audio-ready: {\"mode\":\"%s\",\"spool\":\"%s\"}", mode, escaped);
+     return true;
+ }
+ 
+-- 
+2.56.1
+

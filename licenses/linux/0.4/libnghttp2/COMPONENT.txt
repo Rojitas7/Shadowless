@@ -1,0 +1,8 @@
+component: libnghttp2
+version: 1.71.0-1.1
+licence: MIT
+upstream: https://nghttp2.org/
+source: Arch Linux package libnghttp2-1.71.0-1.1 (PKGBUILD/sources via the Arch package archive)
+notice-files: package
+libraries:
+  libnghttp2.so.14

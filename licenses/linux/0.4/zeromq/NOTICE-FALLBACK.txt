@@ -1,0 +1,4 @@
+Arch package zeromq 4.3.5-3.1 ships no files under /usr/share/licenses/zeromq/.
+Declared licence: MPL-2.0
+Standard SPDX texts for the declared identifiers were copied from the Arch `licenses` package (spdx/): MPL-2.0.
+Component-specific copyright statements are NOT included; consult upstream.

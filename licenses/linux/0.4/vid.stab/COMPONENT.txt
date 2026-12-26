@@ -1,0 +1,8 @@
+component: vid.stab
+version: 1.1.2-1.1
+licence: GPL-2.0-or-later
+upstream: http://public.hronopik.de/vid.stab
+source: Arch Linux package vid.stab-1.1.2-1.1 (PKGBUILD/sources via the Arch package archive)
+notice-files: spdx-fallback
+libraries:
+  libvidstab.so.1.2

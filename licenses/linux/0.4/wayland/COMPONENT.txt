@@ -1,0 +1,9 @@
+component: wayland
+version: 1.26.0-1.1
+licence: MIT
+upstream: https://wayland.freedesktop.org/
+source: Arch Linux package wayland-1.26.0-1.1 (PKGBUILD/sources via the Arch package archive)
+notice-files: package
+libraries:
+  libwayland-cursor.so.0
+  libwayland-egl.so.1

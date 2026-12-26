@@ -1,0 +1,8 @@
+component: libvpx
+version: 1.17.0-1.1
+licence: custom:BSD
+upstream: https://www.webmproject.org/
+source: Arch Linux package libvpx-1.17.0-1.1 (PKGBUILD/sources via the Arch package archive)
+notice-files: package
+libraries:
+  libvpx.so.12

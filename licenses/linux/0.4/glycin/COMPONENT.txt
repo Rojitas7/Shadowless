@@ -1,0 +1,8 @@
+component: glycin
+version: 2.2.6-2.1
+licence: MPL-2.0 OR LGPL-2.1-or-later
+upstream: https://gnome.pages.gitlab.gnome.org/glycin/
+source: Arch Linux package glycin-2.2.6-2.1 (PKGBUILD/sources via the Arch package archive)
+notice-files: spdx-fallback
+libraries:
+  libglycin-2.so.0

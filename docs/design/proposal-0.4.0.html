@@ -1,0 +1,120 @@
+<!DOCTYPE html>
+<html lang="es"><head><meta charset="utf-8"><title>Shadowless 0.4.0 — propuesta visual</title>
+<meta name="claude:search" content="Static design proposal for a game clip recorder called Shadowless: overlay HUD, toast notification system, clip library and player mockups on a charcoal and lavender theme. Includes replayable notification animations.">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<style>
+:root{--bg:#141719;--bg2:#181d20;--ctl:#101416;--hov:#1d2226;--bd:#242a2e;--bd2:#2b3236;--tx:#e7ecea;--tx2:#8b969d;--tx3:#5d6870;--ac:#b69af7;--ac2:#c8b2fa;--acd:#785ac6;--onac:#160f2b;--warn:#e0b363;--err:#e08263;--ok:#63e0bd;--rec:#ff5f63}
+*{box-sizing:border-box}body{margin:0;background:#0b0d0f;color:var(--tx);font:14px/1.5 "Inter",system-ui,sans-serif;padding:32px;max-width:1180px;margin:auto}
+h1{font-size:26px;margin:0 0 4px}h2{font-size:18px;margin:44px 0 6px;color:var(--ac)}p.s{color:var(--tx2);margin:0 0 16px;max-width:80ch}
+.tag{display:inline-block;font-size:11px;padding:1px 8px;border-radius:99px;border:1px solid var(--bd2);color:var(--tx2);margin-right:6px}
+.tag.k{color:var(--ok);border-color:#2a5a4c}.tag.a{color:var(--warn);border-color:#6a5530}.tag.n{color:var(--ac);border-color:#4b3d7a}
+.game{position:relative;height:340px;border-radius:14px;overflow:hidden;background:linear-gradient(135deg,#1f3a2e,#2a3d55 55%,#47315a);border:1px solid var(--bd)}
+.game:before{content:"";position:absolute;inset:0;background:radial-gradient(circle at 30% 70%,#0008,transparent 60%)}
+.chip{position:absolute;display:flex;align-items:center;gap:8px;height:28px;padding:0 12px 0 8px;border-radius:99px;background:#0e1215e6;border:1px solid #344047;font-size:12px}
+.ring{width:18px;height:18px;border-radius:50%;border:2px dashed var(--ac);position:relative;animation:spin 3.2s linear infinite}.ring:after{content:"";position:absolute;inset:5px;border-radius:50%;background:var(--ac)}
+.ring.rec{border-color:var(--rec)}.ring.rec:after{background:var(--rec)}.ring.pause{animation:none;border-color:var(--warn)}.ring.pause:after{background:var(--warn)}
+@keyframes spin{to{transform:rotate(360deg)}}
+.hud{position:absolute;right:20px;top:60px;width:300px;background:#12161ae8;border:1px solid var(--bd2);border-radius:16px;padding:14px;backdrop-filter:blur(10px);box-shadow:0 14px 40px #000a}
+.hud h4{margin:0 0 10px;font-size:13px;display:flex;justify-content:space-between;align-items:center}.hud h4 span{font-weight:400;color:var(--tx3);font-size:11px}
+.btn{display:flex;align-items:center;gap:8px;border-radius:10px;border:1px solid var(--bd2);background:var(--ctl);color:var(--tx);padding:8px 10px;font-size:12.5px}
+.btn.p{background:var(--ac);color:var(--onac);border-color:var(--ac);font-weight:600}.btn kbd{margin-left:auto;font:11px monospace;color:var(--tx3);border:1px solid var(--bd2);border-radius:5px;padding:0 5px}.btn.p kbd{color:#160f2b99;border-color:#160f2b44}
+.row{display:grid;grid-template-columns:1fr 1fr;gap:8px;margin-top:8px}.state{display:flex;gap:6px;margin-bottom:10px}.state div{flex:1;text-align:center;padding:6px;border-radius:9px;background:var(--ctl);border:1px solid var(--bd);font-size:11.5px;color:var(--tx2)}.state .on{border-color:#4b3d7a;color:var(--ac);background:#b69af712}
+.stage{position:relative;height:104px;margin:8px 0}
+.toast{position:absolute;right:0;top:0;width:360px;display:grid;grid-template-columns:36px 1fr;gap:12px;align-items:center;padding:11px 14px;border-radius:14px;background:#161b1ef2;border:1px solid #283136;box-shadow:0 4px 18px #000a;overflow:hidden;opacity:0;--a:var(--ac)}
+.toast.show{animation:in .23s cubic-bezier(.215,.61,.355,1) forwards}.toast.hide{animation:out .18s cubic-bezier(.55,.055,.675,.19) forwards}
+@keyframes in{from{opacity:0;transform:translateX(26px)}to{opacity:1;transform:none}}@keyframes out{from{opacity:1}to{opacity:0;transform:translateX(18px)}}
+.ic{width:34px;height:34px;border-radius:50%;border:2px solid var(--a);display:grid;place-items:center;color:var(--a);font-weight:700}
+.toast b{display:block;font-size:13.5px}.toast span{font-size:11.5px;color:var(--tx2)}.life{position:absolute;left:0;bottom:0;height:2px;background:var(--a);width:100%;transform-origin:left}.show .life{animation:life 3.2s linear forwards}@keyframes life{to{transform:scaleX(0)}}
+.toast.warn{--a:var(--warn)}.toast.err{--a:var(--err)}
+.grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(360px,1fr));gap:14px}.cell{background:var(--bg2);border:1px solid var(--bd);border-radius:12px;padding:12px;position:relative}.cell small{color:var(--tx3)}
+.cell .toast{position:static;opacity:1;width:100%;margin-top:8px}.cell .toast .life{width:60%}
+button.r{background:var(--hov);color:var(--tx);border:1px solid var(--bd2);border-radius:8px;padding:6px 12px;cursor:pointer}
+.app{display:grid;grid-template-columns:190px 1fr;height:470px;border-radius:14px;overflow:hidden;border:1px solid var(--bd);background:var(--bg)}
+.nav{background:#121517;padding:16px 10px;border-right:1px solid var(--bd)}.nav .logo{font-weight:700;padding:0 10px 14px;display:flex;gap:8px;align-items:center}.nav .logo i{width:20px;height:20px;border-radius:7px;background:var(--ac)}
+.nav a{display:flex;gap:10px;padding:8px 10px;border-radius:9px;color:var(--tx2);font-size:13px}.nav a.on{background:#b69af71f;color:var(--ac)}.nav .live{margin:18px 6px 0;padding:10px;border-radius:12px;background:var(--bg2);border:1px solid var(--bd);font-size:12px;color:var(--tx2)}
+.main{padding:18px;overflow:hidden}.bar{display:flex;gap:8px;align-items:center;margin-bottom:12px}.bar .f{padding:5px 12px;border-radius:99px;border:1px solid var(--bd2);color:var(--tx2);font-size:12px}.bar .f.on{background:#b69af71f;color:var(--ac);border-color:#4b3d7a}.bar input{margin-left:auto;background:var(--ctl);border:1px solid var(--bd2);border-radius:9px;color:var(--tx);padding:6px 10px;width:180px}
+.clips{display:grid;grid-template-columns:repeat(3,1fr);gap:12px}.clip{background:var(--bg2);border:1px solid var(--bd);border-radius:12px;overflow:hidden}.th{height:96px;position:relative}.th em{position:absolute;right:6px;bottom:6px;background:#000b;border-radius:5px;padding:0 6px;font:11px monospace;font-style:normal}.th u{position:absolute;left:6px;top:6px;background:#b69af7;color:#160f2b;border-radius:5px;padding:0 6px;font:600 10.5px sans-serif;text-decoration:none}
+.clip div.m{padding:8px 10px;font-size:12px}.clip div.m span{display:block;color:var(--tx3);font-size:11px}
+.player{height:470px;border-radius:14px;border:1px solid var(--bd);background:#000;position:relative;overflow:hidden}.vid{position:absolute;inset:0 0 150px 0;background:linear-gradient(120deg,#2d5a3f,#35507a 50%,#6a3f7a)}
+.ctrl{position:absolute;left:0;right:0;bottom:0;height:150px;background:linear-gradient(#0000,#141719 35%);padding:34px 20px 14px}
+.seek{height:6px;border-radius:3px;background:#2b3236;position:relative}.seek i{position:absolute;left:0;top:0;bottom:0;width:38%;background:var(--ac);border-radius:3px}.seek b{position:absolute;left:38%;top:-5px;width:16px;height:16px;border-radius:50%;background:var(--ac2);margin-left:-8px}
+.tr{display:flex;gap:8px;margin-top:12px;align-items:center;flex-wrap:wrap}.pill{display:flex;align-items:center;gap:6px;padding:5px 11px;border-radius:99px;border:1px solid var(--bd2);font-size:12px;color:var(--tx2);background:var(--ctl)}.pill.on{color:var(--tx);border-color:#4b3d7a;background:#b69af71a}.pill:before{content:"";width:8px;height:8px;border-radius:50%;background:var(--tx3)}.pill.on:before{background:var(--ac)}
+.vol{width:90px;height:4px;background:#2b3236;border-radius:2px;position:relative;margin-left:auto}.vol i{position:absolute;left:0;top:0;bottom:0;width:70%;background:var(--ac);border-radius:2px}
+.tl{margin-top:10px;display:grid;gap:4px}.lane{height:16px;border-radius:5px;background:var(--ctl);position:relative;border:1px solid var(--bd)}.lane i{position:absolute;top:0;bottom:0;border-radius:4px;opacity:.85}
+ul.k{color:var(--tx2);padding-left:18px}ul.k li{margin:3px 0}
+</style></head><body>
+<h1>Shadowless 0.4.0 — propuesta visual (v1, para feedback)</h1>
+<p class="s">Evolución, no rediseño desde cero. Auditoría de las versiones anteriores y mockups de overlay, notificaciones, biblioteca y reproductor. Mockups estáticos en HTML (no son capturas de la app Slint): sirven para aprobar dirección antes de portar a Slint.</p>
+
+<h2>0 · Auditoría de lo existente</h2>
+<p class="s">Origen revisado: <code>linux/src/Shadowless/*.xaml</code> (WPF), <code>Themes/Theme.xaml</code>, <code>OverlayNotificationWindow</code>, <code>ReplayStatusIndicatorWindow</code>.</p>
+<span class="tag k">CONSERVAR</span> Paleta carbón + lavanda (#141719 / #B69AF7, acento ámbar #E0B363 y coral #E08263 para aviso/error) · variantes de icono (Violet, Blue, Amber, Rose, Moon) · indicador circular 28 px (anillo discontinuo girando, punto central, check/cruz, pulso BackEase 230 ms) · toast: entrada translateX 26→0 en 230 ms cubic-out + fade 170 ms, salida 18 px en 180 ms cubic-in + fade 160 ms, barra de vida de 2 px, duración 3200 ms · posición del indicador (top-right…) y duración configurables · exclusión de capturas.
+<br><span class="tag a">ADAPTAR</span> Toast: mismo movimiento y barra de vida, pero más compacto (≈ 320×56 vs 384×110) con iconos propios por evento · biblioteca y ajustes: mismos tokens, nueva organización.
+<br><span class="tag n">REEMPLAZAR</span> Slint actual (#7C5CFF sobre azul oscuro, lista de texto y botones por defecto) <b>no respeta la identidad</b>: se vuelve a la paleta original · HUD interactivo (panel de 300×96 con 2 botones) · lista de clips sin miniaturas · reproductor con checkboxes de pistas.
+
+<h2>1 · Overlay en juego</h2>
+<p class="s">Indicador de estado intacto (esquina superior derecha, anillo girando). El HUD interactivo se abre con el atajo, es de 300 px, no se parece a una ventana: sin barra de título, esquinas 16 px, desenfoque, todo accionable con teclado (Tab/Enter, Esc cierra), foco visible, estado de captura arriba, acciones principales abajo con su atajo visible.</p>
+<div class="game">
+ <div class="chip" style="left:20px;top:16px"><span class="ring"></span>Replay · 30 s</div>
+ <div class="chip" style="left:20px;top:52px"><span class="ring rec"></span>REC 00:42</div>
+ <div class="chip" style="left:20px;top:88px"><span class="ring pause"></span>Pausado</div>
+ <div class="hud">
+  <h4>Shadowless <span>Esc para cerrar</span></h4>
+  <div class="state"><div class="on">● Replay</div><div>Grabar</div><div>Pausa</div></div>
+  <div class="btn p">Guardar últimos 30 s <kbd>Alt F10</kbd></div>
+  <div class="row"><div class="btn">Iniciar grabación <kbd>Super F10</kbd></div><div class="btn">Pausar <kbd>Super F9</kbd></div></div>
+  <div class="row"><div class="btn">Abrir editor</div><div class="btn">Biblioteca</div></div>
+ </div>
+</div>
+
+<h2>2 · Sistema de notificaciones</h2>
+<p class="s">Una sola tarjeta: círculo-icono (34 px, color por tono), título 13.5 px, detalle 11.5 px, barra de vida. Tonos: acento (éxito/neutro), ámbar (aviso), coral (error). Posición y duración siguen configurables. Pulsa para ver la animación real (misma curva/duraciones que WPF).</p>
+<div class="stage" id="stage"><div class="toast" id="t"><div class="ic" id="ti">✓</div><div><b id="tt"></b><span id="td"></span></div><div class="life"></div></div></div>
+<p><button class="r" onclick="demo('✓','Clip guardado','Replay_2026-12-07_23-27-32.mp4 · 30 s','')">Clip guardado</button>
+<button class="r" onclick="demo('●','Grabación iniciada','Pantalla completa · 2 pistas de audio','')">Rec iniciada</button>
+<button class="r" onclick="demo('■','Grabación detenida','Duración 04:12 · guardada en Clips','')">Rec detenida</button>
+<button class="r" onclick="demo('↻','Replay activado','Buffer de 30 s','')">Replay on</button>
+<button class="r" onclick="demo('⏸','Grabación pausada','Super F9 para reanudar','warn')">Pausa</button>
+<button class="r" onclick="demo('!','No se pudo guardar el clip','La captura no está en marcha','err')">Error</button>
+<button class="r" onclick="demo('🎧','Dispositivo desconectado','Auriculares MCHOSE · usando salida predeterminada','warn')">Dispositivo</button>
+<button class="r" onclick="demo('⤓','Exportación completada','Demo_Game_trimmed.mp4 · 3.1 MB','')">Exportación</button></p>
+<div class="grid">
+ <div class="cell"><small>Éxito · acento</small><div class="toast"><div class="ic">✓</div><div><b>Clip guardado</b><span>Replay_2026-12-07_23-27-32.mp4</span></div><div class="life"></div></div></div>
+ <div class="cell"><small>Grabando · coral</small><div class="toast err" style="--a:var(--rec)"><div class="ic">●</div><div><b>Grabación iniciada</b><span>Pantalla completa · 2 pistas</span></div><div class="life"></div></div></div>
+ <div class="cell"><small>Aviso · ámbar</small><div class="toast warn"><div class="ic">⏸</div><div><b>Grabación pausada</b><span>Super F9 para reanudar</span></div><div class="life"></div></div></div>
+ <div class="cell"><small>Error · coral</small><div class="toast err"><div class="ic">!</div><div><b>No se pudo guardar el clip</b><span>La captura no está en marcha</span></div><div class="life"></div></div></div>
+</div>
+
+<h2>3 · Biblioteca</h2>
+<p class="s">Navegación lateral con estado de captura vivo (dashboard integrado abajo). Rejilla de miniaturas bajo demanda (ya existe <code>thumb</code> en Core), chips de filtro por juego (carpetas por juego, pendiente), búsqueda, insignia de pistas de audio, duración. Acciones al pasar el cursor.</p>
+<div class="app"><div class="nav"><div class="logo"><i></i>Shadowless</div><a>▦ Inicio</a><a class="on">▶ Clips</a><a>✂ Editor</a><a>⚙ Ajustes</a>
+<div class="live"><span class="ring" style="display:inline-block;vertical-align:middle;margin-right:6px;animation-duration:3.2s"></span>Replay activo<br><small>30 s · MCHOSE · 2 pistas</small></div></div>
+<div class="main"><div class="bar"><span class="f on">Todos</span><span class="f">Hades II</span><span class="f">Celeste</span><span class="f">Sin juego</span><input placeholder="Buscar clips…"></div>
+<div class="clips">
+<div class="clip"><div class="th" style="background:linear-gradient(120deg,#2d5a3f,#35507a)"><u>3 pistas</u><em>0:30</em></div><div class="m">Replay_23-27-32<span>Hades II · hoy 23:27</span></div></div>
+<div class="clip"><div class="th" style="background:linear-gradient(120deg,#7a3f5a,#35507a)"><u>2 pistas</u><em>1:12</em></div><div class="m">Boss_final<span>Celeste · ayer</span></div></div>
+<div class="clip"><div class="th" style="background:linear-gradient(120deg,#5a5a2d,#3f7a6a)"><em>0:08</em></div><div class="m">Demo_Game_trimmed<span>Sin juego · 3.1 MB</span></div></div>
+<div class="clip"><div class="th" style="background:linear-gradient(120deg,#35507a,#6a3f7a)"><u>2 pistas</u><em>0:45</em></div><div class="m">Clutch<span>Hades II · 5 dic</span></div></div>
+<div class="clip"><div class="th" style="background:linear-gradient(120deg,#2d4a5a,#2d5a3f)"><em>0:20</em></div><div class="m">Run_03<span>Celeste · 4 dic</span></div></div>
+<div class="clip"><div class="th" style="background:linear-gradient(120deg,#6a3f3f,#35507a)"><u>3 pistas</u><em>2:03</em></div><div class="m">Session<span>Hades II · 3 dic</span></div></div>
+</div></div></div>
+
+<h2>4 · Reproductor y editor</h2>
+<p class="s">Reproductor: pistas como chips conmutables (se oyen <b>a la vez</b> las activas, ya implementado con mezcla en libmpv, sin tocar el archivo), volumen/mute y salida de audio real visibles, barra de progreso grande. Editor: misma pantalla con carriles por pista y rango de recorte arrastrable.</p>
+<div class="player"><div class="vid"></div><div class="ctrl">
+<div class="seek"><i></i><b></b></div>
+<div class="tr"><span class="pill on">1 Sistema</span><span class="pill on">2 Micrófono</span><span class="pill">3 Hades II</span><span class="vol"><i></i></span></div>
+<div class="tr" style="color:var(--tx2);font-size:12px">⏵ 0:11 / 0:30 · Salida: pipewire 48 kHz · 100 %</div>
+<div class="tl"><div class="lane"><i style="left:0;width:100%;background:#b69af755"></i></div><div class="lane"><i style="left:20%;width:60%;background:#63e0bd55"></i></div></div>
+</div></div>
+
+<h2>Pendiente de tu feedback</h2>
+<ul class="k"><li>¿Conservamos lavanda como único acento o usamos acento por variante de icono (Violet/Blue/Amber/Rose) como en WPF?</li>
+<li>HUD interactivo: ¿arriba-derecha fijo o recordando posición?</li>
+<li>Toasts: ¿tamaño compacto (320×56) o el original (384×110)?</li>
+<li>Biblioteca: ¿rejilla de miniaturas (propuesta) o lista densa?</li></ul>
+<script>
+const t=document.getElementById('t');let to;
+function demo(i,a,b,c){clearTimeout(to);t.className='toast '+c;void t.offsetWidth;ti.textContent=i;tt.textContent=a;td.textContent=b;t.classList.add('show');to=setTimeout(()=>{t.classList.remove('show');t.classList.add('hide')},3200)}
+demo('✓','Clip guardado','Replay_2026-12-07_23-27-32.mp4 · 30 s','');
+</script></body></html>

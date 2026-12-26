@@ -1,0 +1,8 @@
+component: libxpresent
+version: 1.0.2-1.1
+licence: MIT
+upstream: https://gitlab.freedesktop.org/xorg/lib/libxpresent
+source: Arch Linux package libxpresent-1.0.2-1.1 (PKGBUILD/sources via the Arch package archive)
+notice-files: package
+libraries:
+  libXpresent.so.1

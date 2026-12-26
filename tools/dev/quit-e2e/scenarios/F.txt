@@ -1,0 +1,13 @@
+# page: editor-export:Replay_desktop.mp4
+# F: the export finishes while the quit confirmation is still open (R6). The stale dialog must not strand the quit: with nothing
+# left to wait for, the pending quit completes by itself and the app exits.
+@H@ waitreg
+@H@ waitstarted
+key -M alt -k z -m alt
+wait 1
+@H@ cmd "event 5"
+wait 1.5
+sh grim -c @SH@/F1-dialog-open.png
+@H@ gate_open
+@H@ waitexit
+@H@ verify F
