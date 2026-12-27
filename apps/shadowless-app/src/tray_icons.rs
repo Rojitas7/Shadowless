@@ -1,8 +1,9 @@
-//! Crisp analytical-SDF RGBA/ARGB System Tray frames faithful to the official Shadowless
-//! circular logo (`shadowless-256.png`: dark disc, slate rim, grey track, 3 round-capped arcs,
-//! and solid center dot) across Idle, Replay (spinning), Saving, Recording, and Error states.
+//! Crisp analytical-SDF RGBA/ARGB System Tray frames matching the official Shadowless
+//! 2-arc circular logo (`overlay.slint` IndicatorView + `icons.slint` Ring + `shadowless-256.png`:
+//! dark disc, slate rim, grey track, 2 round-capped arcs of 163.2° and 105.9°, and solid center dot)
+//! across Idle, Replay (spinning), Saving, Recording, and Error states.
 
-use std::f32::consts::{FRAC_1_SQRT_2, PI, TAU};
+use std::f32::consts::{PI, TAU};
 
 pub const SAVING_FRAMES: u8 = 8;
 pub const REPLAY_FRAMES: u8 = 16;
@@ -196,55 +197,77 @@ fn sample_sdf(x: f32, y: f32, aa: f32, visual: TrayVisual) -> [f32; 4] {
         return blend(col, [0xff, 0x5f, 0x63], x_a);
     }
 
-    // Light grey circular track ring matching shadowless-256.png proportions
-    let r_ring = 0.60;
+    // Light grey circular track ring matching shadowless-256.png
+    let r_ring = 0.59;
     let track_half_w = 0.068;
-    let track_a = cov((r - r_ring).abs() - track_half_w, aa) * 0.58;
+    let track_a = cov((r - r_ring).abs() - track_half_w, aa) * 0.78;
     col = blend(col, [0xcf, 0xd5, 0xda], track_a);
 
     let idle_grey = [0x94, 0xa0, 0xa8];
     let amber = [0xf2, 0xc2, 0x42];
     let red = [0xef, 0x44, 0x44];
 
-    // 3 sleek round-capped arcs (or 6 short spinner dashes when Saving)
-    let (show_ring, ring_rgb, arc_count, half_span, spin_rad) = match visual {
-        TrayVisual::Idle => (true, idle_grey, 3usize, (31.0f32).to_radians(), -0.5 * PI),
+    // Official 2-arc geometry from overlay.slint IndicatorView & icons.slint Ring:
+    //   Long arc  : 302.7°..360° + 0°..105.9° = 163.2° span, centered at -65.7° (top-right)
+    //   Short arc : 151.4°..257.3°            = 105.9° span, centered at +114.35° (bottom-left)
+    // Saving uses 6 short amber spinner dashes.
+    let (show_ring, ring_rgb, saving_dashes, spin_rad) = match visual {
+        TrayVisual::Idle => (true, idle_grey, false, 0.0),
         TrayVisual::Replay { accent, frame } => (
             true,
             accent,
-            3usize,
-            (31.0f32).to_radians(),
-            -0.5 * PI + ((frame % REPLAY_FRAMES) as f32 / REPLAY_FRAMES as f32) * TAU,
+            false,
+            ((frame % REPLAY_FRAMES) as f32 / REPLAY_FRAMES as f32) * TAU,
         ),
         TrayVisual::Saving { frame, .. } => (
             true,
             amber,
-            6usize,
-            (13.0f32).to_radians(),
-            -0.5 * PI + ((frame % SAVING_FRAMES) as f32 / SAVING_FRAMES as f32) * TAU,
+            true,
+            ((frame % SAVING_FRAMES) as f32 / SAVING_FRAMES as f32) * TAU,
         ),
         TrayVisual::Recording { accent, replay, frame, .. } => (
             replay,
             accent,
-            3usize,
-            (31.0f32).to_radians(),
+            false,
             if replay {
-                -0.5 * PI + ((frame % REPLAY_FRAMES) as f32 / REPLAY_FRAMES as f32) * TAU
+                ((frame % REPLAY_FRAMES) as f32 / REPLAY_FRAMES as f32) * TAU
             } else {
-                -0.5 * PI
+                0.0
             },
         ),
-        TrayVisual::Error => (false, idle_grey, 0usize, 0.0, 0.0),
+        TrayVisual::Error => (false, idle_grey, false, 0.0),
     };
 
-    if show_ring && arc_count > 0 {
-        let arc_half_w = 0.082;
-        let step = TAU / arc_count as f32;
-        let mut min_sd = f32::INFINITY;
-        for k in 0..arc_count {
-            let center = spin_rad + k as f32 * step;
-            min_sd = min_sd.min(sd_arc(x, y, r_ring, center, half_span, arc_half_w));
-        }
+    if show_ring {
+        let arc_half_w = 0.088;
+        let min_sd = if saving_dashes {
+            let step = TAU / 6.0;
+            let half_span = (13.0f32).to_radians();
+            let mut d = f32::INFINITY;
+            for k in 0..6 {
+                let center = -0.5 * PI + spin_rad + k as f32 * step;
+                d = d.min(sd_arc(x, y, r_ring, center, half_span, arc_half_w));
+            }
+            d
+        } else {
+            let sd_long = sd_arc(
+                x,
+                y,
+                r_ring,
+                (-65.7f32).to_radians() + spin_rad,
+                (81.6f32).to_radians(),
+                arc_half_w,
+            );
+            let sd_short = sd_arc(
+                x,
+                y,
+                r_ring,
+                (114.35f32).to_radians() + spin_rad,
+                (52.95f32).to_radians(),
+                arc_half_w,
+            );
+            sd_long.min(sd_short)
+        };
         let arc_a = cov(min_sd, aa);
         col = blend(col, ring_rgb, arc_a);
     }
@@ -262,21 +285,20 @@ fn sample_sdf(x: f32, y: f32, aa: f32, visual: TrayVisual) -> [f32; 4] {
             col = blend(col, red, a);
         }
         TrayVisual::Idle => {
-            let a = cov(r - 0.20, aa);
+            let a = cov(r - 0.21, aa);
             col = blend(col, idle_grey, a);
         }
         TrayVisual::Replay { accent, .. } => {
-            let a = cov(r - 0.20, aa);
+            let a = cov(r - 0.21, aa);
             col = blend(col, accent, a);
         }
         TrayVisual::Saving { .. } => {
-            let a = cov(r - 0.20, aa);
+            let a = cov(r - 0.21, aa);
             col = blend(col, amber, a);
         }
         TrayVisual::Error => {}
     }
 
-    let _ = FRAC_1_SQRT_2;
     col
 }
 

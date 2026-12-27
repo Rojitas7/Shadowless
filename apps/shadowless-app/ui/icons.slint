@@ -87,8 +87,9 @@ export component Ring inherits Rectangle {
         stroke: Theme.divider;
         stroke-width: root.thickness;
     }
-    // Unified 3-dash circular replay indicator (matches overlay-common IndicatorView) turned via arc endpoints
-    // because Slint's software renderer ignores transform-rotation (#6068). animation-tick() is only read while spinning.
+    // Unified official 2-arc circular replay logo (matches overlay.slint IndicatorView & tray_icons.rs:
+    // 302.7°..360° + 0°..105.9° = 163.2° top-right arc, 151.4°..257.3° = 105.9° bottom-left arc)
+    // turned via arc endpoints because Slint's software renderer ignores transform-rotation (#6068).
     property <angle> turn: root.spin ? mod(animation-tick() / 2.2s, 1) * 360deg : 0deg;
     property <float> rec-pulse: root.spin && !root.dashed ? (0.65 + 0.35 * cos(animation-tick() / 900ms * 360deg)) : 1.0;
     pure function rx(a: angle) -> float { return 50 + 44 * cos(a + root.turn - 90deg); }
