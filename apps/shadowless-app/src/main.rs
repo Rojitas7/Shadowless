@@ -101,6 +101,9 @@ fn run(options: launch::Options) -> Result<(), Box<dyn Error>> {
     window.global::<ComboLabels>().on_index_of(|values, current| {
         values.iter().position(|value| value == current).map_or(-1, |index| index as i32)
     });
+    window.global::<ComboLabels>().on_digits_only(|text| {
+        text.chars().filter(char::is_ascii_digit).take(4).collect::<String>().into()
+    });
     #[cfg(feature = "layer")]
     if let Some(hooks) = layer_hooks.as_ref() {
         window.global::<Theme>().set_overlay(true);
@@ -578,9 +581,10 @@ fn apply_update(window: &MainWindow, update: Update) {
             window.set_shortcut_backend(status.backend.as_str().into());
             window.set_shortcut_note(localize(window, &status.note));
             window.set_shortcut_counters(format!("↯ {} / {}", status.received, status.executed).into());
-            let rows: Vec<_> = status.rows.into_iter()
+            let mut rows: Vec<_> = status.rows.into_iter()
                 .map(|r| ShortcutRow { id: r.id.into(), trigger: r.trigger.into(), state: r.state.into() })
                 .collect();
+            rows.sort_by_key(|r| shortcut_display_rank(r.id.as_str()));
             window.set_saved_shortcut_rows(ModelRc::new(VecModel::from(rows.clone())));
             window.set_shortcut_rows(ModelRc::new(VecModel::from(rows)));
         }
@@ -1605,6 +1609,19 @@ fn stop_rebinding(window: &MainWindow) {
     let rebind = window.global::<Rebind>();
     rebind.set_id("".into());
     rebind.set_error("".into());
+}
+
+/// Display order for the Settings -> Hotkeys section, grouped by usage flow.
+fn shortcut_display_rank(id: &str) -> usize {
+    match id {
+        "toggle-overlay" => 0,
+        "toggle-capture" => 1,
+        "save-replay" => 2,
+        "pause-recording" => 3,
+        "marker" => 4,
+        "toggle-mic" => 5,
+        _ => 6,
+    }
 }
 
 fn stage_shortcut(window: &MainWindow, id: &str, value: Result<String, &str>) -> bool {

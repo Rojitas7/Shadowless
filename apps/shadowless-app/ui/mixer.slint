@@ -2,6 +2,7 @@ import { ScrollView } from "std-widgets.slint";
 import { Theme } from "theme.slint";
 import { Icons, Icon } from "icons.slint";
 import { AccentSlider, IconButton } from "controls.slint";
+import { ImportedAudioRow } from "types.slint";
 import { Tr } from "tr.slint";
 
 // Shared row model for the AudioMixer component used by both Main Player and Quick Editor.
@@ -19,11 +20,12 @@ export struct SharedMixerRow {
     stream-ordinal: int,
 }
 
-// Compact, independently scrollable Audio Mixer following the Shadowless Settings visual language
-// and the owner's 0.4.1 mockup (Game, Chat ▸, Music ▸, PC ▸, Microphone).
-// Hit targets >= 32 px; restrained motion; extra gain above 100% indicates limiter engagement.
+// Two visually separated cards:
+//   1) Top card: Audio mixer header (with Limiter badge) + Master bar with independent reset.
+//   2) Bottom card: Individual tracks (PC, Microphone, and imported audio tracks) with per-bar reset.
 export component AudioMixer inherits Rectangle {
     in property <[SharedMixerRow]> rows;
+    in property <[ImportedAudioRow]> imported-audio: [];
     in-out property <float> master-volume: 1.0;
     in property <bool> master-muted: false;
     in property <bool> limiter-active: false;
@@ -36,193 +38,284 @@ export component AudioMixer inherits Rectangle {
     callback toggle-master-mute();
     callback set-master-volume(float);
     callback commit-mixer();
-    callback reset-mixer();
+    callback reset-master();
+    callback reset-row(int);
+    callback set-imported-volume(int, float);
+    callback toggle-imported-mute(int);
+    callback reset-imported(int);
 
-    background: Theme.card;
-    border-color: Theme.border-control;
-    border-width: 1px;
-    border-radius: 10px;
-    clip: true;
+    background: transparent;
 
     VerticalLayout {
-        padding: 12px;
-        spacing: 8px;
+        spacing: 10px;
 
-        HorizontalLayout {
-            height: 24px;
-            spacing: 8px;
-            Text {
-                text: root.title;
-                font-size: 13px;
-                font-weight: 700;
-                color: Theme.text;
-                vertical-alignment: center;
-                horizontal-stretch: 1;
-            }
-            if root.limiter-active : Rectangle {
-                height: 20px;
-                border-radius: 4px;
-                background: #3a2d54;
-                border-width: 1px;
-                border-color: Theme.accent-dim;
-                HorizontalLayout {
-                    padding-left: 6px; padding-right: 6px;
-                    Text {
-                        text: @tr("Limiter");
-                        font-size: 10px;
-                        font-weight: 600;
-                        color: Theme.accent;
-                        vertical-alignment: center;
-                    }
-                }
-            }
-            Rectangle {
-                height: 22px;
-                width: rst-lbl.preferred-width + 14px;
-                border-radius: 6px;
-                background: rst-ta.has-hover ? Theme.chip : Theme.control;
-                border-width: 1px;
-                border-color: rst-ta.has-hover ? Theme.accent-dim : Theme.border-control;
-                accessible-role: button;
-                accessible-label: @tr("Reset");
-                accessible-action-default => { root.reset-mixer(); }
-                rst-lbl := Text {
-                    text: @tr("Reset");
-                    font-size: 10.5px;
-                    font-weight: 600;
-                    color: rst-ta.has-hover ? Theme.text : Theme.text-secondary;
-                    horizontal-alignment: center;
-                    vertical-alignment: center;
-                }
-                rst-ta := TouchArea { clicked => { root.reset-mixer(); } }
-            }
-        }
-
-        if root.show-master : master-box := VerticalLayout {
-            spacing: 4px;
-            property <float> master-draft: root.master-volume;
-            HorizontalLayout {
-                height: 32px;
-                spacing: 6px;
-                Text {
-                    text: @tr("Master");
-                    font-size: 12px;
-                    font-weight: 600;
-                    color: root.master-muted ? Theme.text-muted : Theme.text;
-                    vertical-alignment: center;
-                    horizontal-stretch: 1;
-                }
-                Text {
-                    text: Math.round((master-slider.pressed ? master-box.master-draft : root.master-volume) * 100) + "%";
-                    font-size: 11px;
-                    font-family: "monospace";
-                    color: (master-slider.pressed ? master-box.master-draft : root.master-volume) > 1.0 ? Theme.accent : Theme.text-secondary;
-                    vertical-alignment: center;
-                }
-                IconButton {
-                    width: 32px; height: 32px;
-                    icon: root.master-muted || root.master-volume <= 0 ? Icons.volume-off : Icons.speaker;
-                    tip: root.master-muted ? @tr("Unmute master") : @tr("Mute master");
-                    clicked => { root.toggle-master-mute(); }
-                }
-            }
-            master-slider := AccentSlider {
-                height: 24px;
-                label: @tr("Master volume");
-                minimum: 0; maximum: 2;
-                value: self.pressed ? master-box.master-draft : root.master-volume;
-                edited(v) => {
-                    master-box.master-draft = v;
-                    root.master-volume = v;
-                    root.set-master-volume(v);
-                }
-                changed pressed => {
-                    if (!self.pressed) { root.commit-mixer(); }
-                }
-            }
-            Rectangle { height: 1px; background: Theme.border-control; }
-        }
-
-        if root.rows.length == 0 : Text {
-            text: @tr("No audio tracks");
-            font-size: 12px;
-            color: Theme.text-muted;
-            vertical-alignment: center;
-            horizontal-alignment: center;
-            vertical-stretch: 1;
-        }
-
-        if root.rows.length > 0 : scroll := ScrollView {
-            vertical-stretch: 1;
-            content-width: self.visible-width;
-            content-height: root.rows.length * 64px;
+        // ===== Top card: Header + Master =====
+        Rectangle {
+            background: Theme.card;
+            border-color: Theme.border-control;
+            border-width: 1px;
+            border-radius: 10px;
+            clip: true;
 
             VerticalLayout {
-                width: max(0px, scroll.visible-width - 8px);
-                spacing: 6px;
+                padding: 12px;
+                spacing: 8px;
 
-                for row[i] in root.rows : row-box := VerticalLayout {
-                    height: row.detail != "" ? 74px : 58px;
-                    spacing: 2px;
-                    padding-left: row.indented ? 16px : 0px;
-                    property <float> row-draft: row.volume;
+                HorizontalLayout {
+                    height: 24px;
+                    spacing: 8px;
+                    Text {
+                        text: root.title;
+                        font-size: 13px;
+                        font-weight: 700;
+                        color: Theme.text;
+                        vertical-alignment: center;
+                        horizontal-stretch: 1;
+                    }
+                    if root.limiter-active : Rectangle {
+                        height: 20px;
+                        border-radius: 4px;
+                        background: #3a2d54;
+                        border-width: 1px;
+                        border-color: Theme.accent-dim;
+                        HorizontalLayout {
+                            padding-left: 6px; padding-right: 6px;
+                            Text {
+                                text: @tr("Limiter");
+                                font-size: 10px;
+                                font-weight: 600;
+                                color: Theme.accent;
+                                vertical-alignment: center;
+                            }
+                        }
+                    }
+                }
 
+                if root.show-master : master-box := VerticalLayout {
+                    spacing: 4px;
+                    property <float> master-draft: root.master-volume;
+                    property <float> shown-vol: master-slider.pressed ? self.master-draft : root.master-volume;
+                    property <bool> master-dirty: Math.round(self.shown-vol * 100) != 100 || root.master-muted;
                     HorizontalLayout {
                         height: 32px;
                         spacing: 4px;
-
-                        if row.is-group && row.expandable : IconButton {
-                            width: 32px; height: 32px;
-                            icon: row.expanded ? "M6 9l6 6 6-6" : "M9 6l6 6-6 6";
-                            tip: row.expanded ? @tr("Collapse {}", Tr.audio-group(row.label)) : @tr("Expand {}", Tr.audio-group(row.label));
-                            clicked => { root.toggle-expand(i); }
-                        }
-
                         Text {
-                            text: row.is-group ? Tr.audio-group(row.label) : row.label;
-                            font-size: row.is-group ? 12.5px : 12px;
-                            font-weight: row.is-group ? 600 : 400;
-                            color: row.effectively-muted ? Theme.text-muted : Theme.text;
+                            text: @tr("Master");
+                            font-size: 12px;
+                            font-weight: 600;
+                            color: root.master-muted ? Theme.text-muted : Theme.text;
                             vertical-alignment: center;
-                            overflow: elide;
                             horizontal-stretch: 1;
                         }
-
                         Text {
-                            text: Math.round((row-slider.pressed ? row-box.row-draft : row.volume) * 100) + "%";
+                            text: Math.round(master-box.shown-vol * 100) + "%";
                             font-size: 11px;
                             font-family: "monospace";
-                            color: (row-slider.pressed ? row-box.row-draft : row.volume) > 1.0 && !row.effectively-muted ? Theme.accent : Theme.text-secondary;
+                            color: master-box.shown-vol > 1.0 ? Theme.accent : Theme.text-secondary;
                             vertical-alignment: center;
                         }
-
                         IconButton {
-                            width: 32px; height: 32px;
-                            icon: row.muted || row.volume <= 0 ? Icons.volume-off : Icons.speaker;
-                            tip: row.muted ? @tr("Unmute") : @tr("Mute");
-                            clicked => { root.toggle-mute(i); }
+                            width: 28px; height: 28px;
+                            icon: Icons.refresh;
+                            tip: @tr("Reset Master to 100%");
+                            enabled: master-box.master-dirty;
+                            clicked => { root.reset-master(); }
+                        }
+                        IconButton {
+                            width: 30px; height: 30px;
+                            icon: root.master-muted || root.master-volume <= 0 ? Icons.volume-off : Icons.speaker;
+                            tip: root.master-muted ? @tr("Unmute master") : @tr("Mute master");
+                            clicked => { root.toggle-master-mute(); }
                         }
                     }
-
-                    row-slider := AccentSlider {
+                    master-slider := AccentSlider {
                         height: 24px;
-                        label: row.label;
+                        label: @tr("Master volume");
                         minimum: 0; maximum: 2;
-                        value: self.pressed ? row-box.row-draft : row.volume;
+                        value: self.pressed ? master-box.master-draft : root.master-volume;
                         edited(v) => {
-                            row-box.row-draft = v;
-                            root.set-volume(i, v);
+                            master-box.master-draft = v;
+                            root.master-volume = v;
+                            root.set-master-volume(v);
                         }
                         changed pressed => {
                             if (!self.pressed) { root.commit-mixer(); }
                         }
                     }
+                }
+            }
+        }
 
-                    if row.detail != "" : Text {
-                        text: row.detail;
-                        font-size: 10.5px;
-                        color: Theme.text-muted;
-                        overflow: elide;
+        // ===== Bottom card: Individual tracks (recorded + imported) =====
+        Rectangle {
+            vertical-stretch: 1;
+            background: Theme.card;
+            border-color: Theme.border-control;
+            border-width: 1px;
+            border-radius: 10px;
+            clip: true;
+
+            VerticalLayout {
+                padding: 12px;
+                spacing: 8px;
+
+                if root.rows.length == 0 && root.imported-audio.length == 0 : Text {
+                    text: @tr("No audio tracks");
+                    font-size: 12px;
+                    color: Theme.text-muted;
+                    vertical-alignment: center;
+                    horizontal-alignment: center;
+                    vertical-stretch: 1;
+                }
+
+                if root.rows.length > 0 || root.imported-audio.length > 0 : scroll := ScrollView {
+                    vertical-stretch: 1;
+                    content-width: self.visible-width;
+                    content-height: (root.rows.length + root.imported-audio.length) * 66px + (root.imported-audio.length > 0 && root.rows.length > 0 ? 12px : 0px);
+
+                    VerticalLayout {
+                        width: max(0px, scroll.visible-width - 8px);
+                        spacing: 6px;
+
+                        for row[i] in root.rows : row-box := VerticalLayout {
+                            height: row.detail != "" ? 74px : 58px;
+                            spacing: 2px;
+                            padding-left: row.indented ? 16px : 0px;
+                            property <float> row-draft: row.volume;
+                            property <float> shown-vol: row-slider.pressed ? self.row-draft : row.volume;
+                            property <bool> row-dirty: Math.round(self.shown-vol * 100) != 100 || row.muted;
+
+                            HorizontalLayout {
+                                height: 32px;
+                                spacing: 4px;
+
+                                if row.is-group && row.expandable : IconButton {
+                                    width: 28px; height: 28px;
+                                    icon: row.expanded ? "M6 9l6 6 6-6" : "M9 6l6 6-6 6";
+                                    tip: row.expanded ? @tr("Collapse {}", Tr.audio-group(row.label)) : @tr("Expand {}", Tr.audio-group(row.label));
+                                    clicked => { root.toggle-expand(i); }
+                                }
+
+                                Text {
+                                    text: row.is-group ? Tr.audio-group(row.label) : row.label;
+                                    font-size: row.is-group ? 12.5px : 12px;
+                                    font-weight: row.is-group ? 600 : 400;
+                                    color: row.effectively-muted ? Theme.text-muted : Theme.text;
+                                    vertical-alignment: center;
+                                    overflow: elide;
+                                    horizontal-stretch: 1;
+                                }
+
+                                Text {
+                                    text: Math.round(row-box.shown-vol * 100) + "%";
+                                    font-size: 11px;
+                                    font-family: "monospace";
+                                    color: row-box.shown-vol > 1.0 && !row.effectively-muted ? Theme.accent : Theme.text-secondary;
+                                    vertical-alignment: center;
+                                }
+
+                                IconButton {
+                                    width: 28px; height: 28px;
+                                    icon: Icons.refresh;
+                                    tip: @tr("Reset to 100%");
+                                    enabled: row-box.row-dirty;
+                                    clicked => { root.reset-row(i); }
+                                }
+
+                                IconButton {
+                                    width: 30px; height: 30px;
+                                    icon: row.muted || row.volume <= 0 ? Icons.volume-off : Icons.speaker;
+                                    tip: row.muted ? @tr("Unmute") : @tr("Mute");
+                                    clicked => { root.toggle-mute(i); }
+                                }
+                            }
+
+                            row-slider := AccentSlider {
+                                height: 24px;
+                                label: row.label;
+                                minimum: 0; maximum: 2;
+                                value: self.pressed ? row-box.row-draft : row.volume;
+                                edited(v) => {
+                                    row-box.row-draft = v;
+                                    root.set-volume(i, v);
+                                }
+                                changed pressed => {
+                                    if (!self.pressed) { root.commit-mixer(); }
+                                }
+                            }
+
+                            if row.detail != "" : Text {
+                                text: row.detail;
+                                font-size: 10.5px;
+                                color: Theme.text-muted;
+                                overflow: elide;
+                            }
+                        }
+
+                        if root.rows.length > 0 && root.imported-audio.length > 0 : Rectangle {
+                            height: 1px;
+                            background: Theme.border-control;
+                        }
+
+                        for item[j] in root.imported-audio : imp-box := VerticalLayout {
+                            height: 58px;
+                            spacing: 2px;
+                            property <float> imp-draft: item.volume;
+                            property <float> shown-vol: imp-slider.pressed ? self.imp-draft : item.volume;
+                            property <bool> imp-dirty: Math.round(self.shown-vol * 100) != 100 || item.muted;
+
+                            HorizontalLayout {
+                                height: 32px;
+                                spacing: 4px;
+
+                                Text {
+                                    text: item.label;
+                                    font-size: 12px;
+                                    font-weight: 600;
+                                    color: item.muted ? Theme.text-muted : #8ce0c4;
+                                    vertical-alignment: center;
+                                    overflow: elide;
+                                    horizontal-stretch: 1;
+                                }
+
+                                Text {
+                                    text: Math.round(imp-box.shown-vol * 100) + "%";
+                                    font-size: 11px;
+                                    font-family: "monospace";
+                                    color: imp-box.shown-vol > 1.0 && !item.muted ? Theme.accent : Theme.text-secondary;
+                                    vertical-alignment: center;
+                                }
+
+                                IconButton {
+                                    width: 28px; height: 28px;
+                                    icon: Icons.refresh;
+                                    tip: @tr("Reset to 100%");
+                                    enabled: imp-box.imp-dirty;
+                                    clicked => { root.reset-imported(item.id); }
+                                }
+
+                                IconButton {
+                                    width: 30px; height: 30px;
+                                    icon: item.muted || item.volume <= 0 ? Icons.volume-off : Icons.speaker;
+                                    tip: item.muted ? @tr("Unmute") : @tr("Mute");
+                                    clicked => { root.toggle-imported-mute(item.id); }
+                                }
+                            }
+
+                            imp-slider := AccentSlider {
+                                height: 24px;
+                                label: item.label;
+                                minimum: 0; maximum: 2;
+                                value: self.pressed ? imp-box.imp-draft : item.volume;
+                                edited(v) => {
+                                    imp-box.imp-draft = v;
+                                    root.set-imported-volume(item.id, v);
+                                }
+                                changed pressed => {
+                                    if (!self.pressed) { root.commit-mixer(); }
+                                }
+                            }
+                        }
                     }
                 }
             }

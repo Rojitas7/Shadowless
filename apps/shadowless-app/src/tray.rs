@@ -44,6 +44,7 @@ mod linux {
     struct DynamicIcon {
         visual: TrayVisual,
         pix24: Vec<u8>,
+        pix32: Vec<u8>,
         pix48: Vec<u8>,
         tooltip: String,
     }
@@ -53,6 +54,7 @@ mod linux {
             Self {
                 visual: TrayVisual::Idle,
                 pix24: render_argb32(24, TrayVisual::Idle),
+                pix32: render_argb32(32, TrayVisual::Idle),
                 pix48: render_argb32(48, TrayVisual::Idle),
                 tooltip: title,
             }
@@ -63,6 +65,7 @@ mod linux {
             if self.visual != visual {
                 self.visual = visual;
                 self.pix24 = render_argb32(24, visual);
+                self.pix32 = render_argb32(32, visual);
                 self.pix48 = render_argb32(48, visual);
                 icon_changed = true;
             }
@@ -92,7 +95,7 @@ mod linux {
         #[zbus(property)] fn icon_name(&self) -> &str { "" }
         #[zbus(property)] fn icon_pixmap(&self) -> Vec<(i32, i32, Vec<u8>)> {
             let g = self.dynamic.lock().unwrap_or_else(|e| e.into_inner());
-            vec![(24, 24, g.pix24.clone()), (48, 48, g.pix48.clone())]
+            vec![(24, 24, g.pix24.clone()), (32, 32, g.pix32.clone()), (48, 48, g.pix48.clone())]
         }
         #[zbus(property)] fn item_is_menu(&self) -> bool { false }
         #[zbus(property)] fn menu(&self) -> zbus::zvariant::ObjectPath<'static> { zbus::zvariant::ObjectPath::from_static_str_unchecked("/MenuBar") }
@@ -180,9 +183,11 @@ mod linux {
         if let Ok(iface) = conn.object_server().interface::<_, Item>("/StatusNotifierItem") {
             let emitter = iface.signal_emitter();
             if icon_changed {
+                let _ = zbus::block_on(iface.get().icon_pixmap_changed(emitter));
                 let _ = zbus::block_on(Item::new_icon(emitter));
             }
             if tip_changed {
+                let _ = zbus::block_on(iface.get().tool_tip_changed(emitter));
                 let _ = zbus::block_on(Item::new_tool_tip(emitter));
             }
         }

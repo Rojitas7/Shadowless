@@ -220,10 +220,38 @@ impl SharedMixer {
         if self.master_muted { 0.0 } else { self.master_volume }
     }
 
-    /// Reset Master, every group, and every stream back to 100% and unmuted.
-    pub fn reset(&mut self) {
+    /// Reset Master back to 100% and unmuted without altering individual tracks.
+    pub fn reset_master(&mut self) {
         self.master_volume = 1.0;
         self.master_muted = false;
+    }
+
+    /// Reset a single visible row (group or stream) back to 100% and unmuted without altering Master or other tracks.
+    pub fn reset_row(&mut self, row_index: usize) {
+        let rows = self.visible_rows();
+        let Some(row) = rows.get(row_index) else { return };
+        if row.is_group {
+            if let Some(id) = MixerGroupId::from_layout_id(&row.id) {
+                if let Some(group) = self.groups.iter_mut().find(|g| g.id == id) {
+                    group.volume = 1.0;
+                    group.muted = false;
+                }
+            }
+        } else if row.stream_ordinal >= 0 {
+            let ordinal = row.stream_ordinal as usize;
+            for group in &mut self.groups {
+                if let Some(stream) = group.streams.iter_mut().find(|s| s.ordinal == ordinal) {
+                    stream.volume = 1.0;
+                    stream.muted = false;
+                    return;
+                }
+            }
+        }
+    }
+
+    /// Reset Master, every group, and every stream back to 100% and unmuted.
+    pub fn reset(&mut self) {
+        self.reset_master();
         for group in &mut self.groups {
             group.volume = 1.0;
             group.muted = false;
@@ -1036,9 +1064,22 @@ mod tests {
         assert!((pc_linear - 0.6).abs() < 0.01, "pc_linear={pc_linear}");
         assert!((mic_linear - 0.4).abs() < 0.01, "mic_linear={mic_linear}");
 
-        // Reset restores Master + all groups/streams to 100% and unmuted (0 dB export).
+        // Independent per-bar resets only touch their own bar.
         mixer.toggle_master_mute();
         mixer.toggle_group_mute(MixerGroupId::Pc);
+        mixer.reset_row(0); // PC only
+        assert!(mixer.master_muted);
+        assert!((mixer.master_volume - 0.5).abs() < 1e-5);
+        assert!((mixer.visible_rows()[0].volume - 1.0).abs() < 1e-5);
+        assert!(!mixer.visible_rows()[0].muted);
+        assert!((mixer.visible_rows()[1].volume - 0.8).abs() < 1e-5);
+
+        mixer.reset_master(); // Master only
+        assert!(!mixer.master_muted);
+        assert!((mixer.master_volume - 1.0).abs() < 1e-5);
+        assert!((mixer.visible_rows()[1].volume - 0.8).abs() < 1e-5);
+
+        // Reset restores Master + all groups/streams to 100% and unmuted (0 dB export).
         mixer.reset();
         assert!((mixer.master_volume - 1.0).abs() < 1e-5);
         assert!(!mixer.master_muted);

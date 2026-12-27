@@ -401,7 +401,9 @@ export component AccentSlider inherits Rectangle {
     accessible-value-minimum: root.minimum;
     accessible-value-maximum: root.maximum;
     property <float> frac: root.maximum > root.minimum ? max(0, min(1, (root.value - root.minimum) / (root.maximum - root.minimum))) : 0;
-    function set-from(x: length) { root.edited(root.minimum + max(0, min(1, x / max(1px, root.width))) * (root.maximum - root.minimum)); }
+    property <length> inset: 8px;
+    property <length> track-w: max(1px, root.width - 2 * root.inset);
+    function set-from(x: length) { root.edited(root.minimum + max(0, min(1, (x - root.inset) / root.track-w)) * (root.maximum - root.minimum)); }
     fs := FocusScope {
         key-pressed(e) => {
             if (e.text == Key.LeftArrow || e.text == Key.DownArrow) { root.edited(max(root.minimum, root.value - 5)); return accept; }
@@ -411,10 +413,10 @@ export component AccentSlider inherits Rectangle {
             reject
         }
     }
-    Rectangle { x: 0px; y: (parent.height - 4px) / 2; height: 4px; width: parent.width; border-radius: 2px; background: Theme.divider; }
-    Rectangle { x: 0px; y: (parent.height - 4px) / 2; height: 4px; width: parent.width * root.frac; border-radius: 2px; background: Theme.accent; }
+    Rectangle { x: root.inset; y: (parent.height - 4px) / 2; height: 4px; width: root.track-w; border-radius: 2px; background: Theme.divider; }
+    Rectangle { x: root.inset; y: (parent.height - 4px) / 2; height: 4px; width: root.track-w * root.frac; border-radius: 2px; background: Theme.accent; }
     Rectangle {
-        x: parent.width * root.frac - self.width / 2; y: (parent.height - self.height) / 2; width: ta.pressed || fs.has-focus ? 16px : 14px; height: self.width; border-radius: self.width / 2;
+        x: root.inset + root.track-w * root.frac - self.width / 2; y: (parent.height - self.height) / 2; width: ta.pressed || fs.has-focus ? 16px : 14px; height: self.width; border-radius: self.width / 2;
         background: ta.has-hover || ta.pressed ? Theme.accent-hover : Theme.accent;
         border-width: fs.has-focus ? 2px : 0px; border-color: Theme.text;
     }

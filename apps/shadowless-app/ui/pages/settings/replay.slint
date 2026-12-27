@@ -1,6 +1,6 @@
 import { Theme } from "../../theme.slint";
 import { SettingsGroup } from "../../controls.slint";
-import { SectionHeader, SettingRow, StackedRow, ToggleRow, SegmentStrip, DarkCombo } from "../../settings-controls.slint";
+import { SectionHeader, SettingRow, StackedRow, ToggleRow, SegmentStrip, DarkCombo, ComboLabels } from "../../settings-controls.slint";
 
 // REPLAY section (SettingsWindow.xaml 779-1000). Rows without a Core key yet are shown disabled (see UI_PARITY U3).
 export component ReplaySection inherits VerticalLayout {
@@ -14,6 +14,21 @@ export component ReplaySection inherits VerticalLayout {
     in property <[string]> prefs;
     in property <bool> presence;
     callback stage(string, string);
+    property <bool> is-preset: root.replay-secs == 15 || root.replay-secs == 30 || root.replay-secs == 60
+        || root.replay-secs == 120 || root.replay-secs == 300 || root.replay-secs == 600 || root.replay-secs == 900;
+    property <bool> custom-selected: !self.is-preset;
+    property <bool> custom-editing: false;
+    property <string> custom-text: "\{root.replay-secs}";
+    property <string> custom-error: "";
+    changed replay-secs => {
+        if (!self.is-preset) {
+            self.custom-selected = true;
+        }
+        if (!self.custom-editing) {
+            self.custom-text = "\{root.replay-secs}";
+            self.custom-error = "";
+        }
+    }
     spacing: 8px;
     SectionHeader { text: @tr("REPLAY"); }
     SettingsGroup {
@@ -32,14 +47,81 @@ export component ReplaySection inherits VerticalLayout {
                     picked(v) => { root.stage("indicator_pos", v); }
                 }
             }
-            StackedRow {
+            SettingRow {
                 label: @tr("Buffer length");
+                hint: root.custom-selected
+                    ? (root.custom-error != "" ? root.custom-error : @tr("Custom duration in seconds (5–900 s)"))
+                    : "";
                 enabled: root.enabled;
-                SegmentStrip {
-                    labels: [@tr("15s"), @tr("30s"), @tr("1m"), @tr("2m"), @tr("5m"), @tr("10m"), @tr("15m")];
-                    values: ["15", "30", "60", "120", "300", "600", "900"];
-                    current: "\{root.replay-secs}";
-                    picked(v) => { root.stage("replay_secs", v); }
+                HorizontalLayout {
+                    spacing: 8px;
+                    alignment: end;
+                    if root.custom-selected : Rectangle {
+                        width: 112px;
+                        height: 32px;
+                        border-radius: 9px;
+                        background: Theme.control;
+                        border-width: 1px;
+                        border-color: root.custom-error != "" ? Theme.error : (custom-input.has-focus ? Theme.accent : Theme.border-control);
+                        HorizontalLayout {
+                            padding-left: 10px;
+                            padding-right: 10px;
+                            spacing: 4px;
+                            custom-input := TextInput {
+                                horizontal-stretch: 1;
+                                vertical-alignment: center;
+                                font-size: 12px;
+                                font-family: "monospace";
+                                color: Theme.text;
+                                selection-background-color: Theme.accent-chip-bg;
+                                selection-foreground-color: Theme.text;
+                                input-type: InputType.number;
+                                single-line: true;
+                                enabled: root.enabled;
+                                text <=> root.custom-text;
+                                accessible-label: @tr("Custom buffer length in seconds");
+                                changed has-focus => { root.custom-editing = self.has-focus; }
+                                edited => {
+                                    let clean = ComboLabels.digits-only(self.text);
+                                    if (clean != self.text) {
+                                        self.text = clean;
+                                    }
+                                    if (clean == "") {
+                                        root.custom-error = @tr("Enter 5–900 seconds");
+                                    } else if (clean.to-float() < 5 || clean.to-float() > 900) {
+                                        root.custom-error = @tr("Must be between 5 and 900 s");
+                                    } else {
+                                        root.custom-error = "";
+                                        root.stage("replay_secs", clean);
+                                    }
+                                }
+                            }
+                            Text {
+                                text: "s";
+                                font-size: 11.5px;
+                                font-family: "monospace";
+                                color: Theme.text-muted;
+                                vertical-alignment: center;
+                            }
+                        }
+                    }
+                    DarkCombo {
+                        labels: [@tr("15s"), @tr("30s"), @tr("1m"), @tr("2m"), @tr("5m"), @tr("10m"), @tr("15m"), @tr("Custom")];
+                        values: ["15", "30", "60", "120", "300", "600", "900", "custom"];
+                        current: root.custom-selected ? "custom" : "\{root.replay-secs}";
+                        enabled: root.enabled;
+                        picked(v) => {
+                            if (v == "custom") {
+                                root.custom-selected = true;
+                                root.custom-text = "\{root.replay-secs}";
+                                root.custom-error = "";
+                            } else {
+                                root.custom-selected = false;
+                                root.custom-error = "";
+                                root.stage("replay_secs", v);
+                            }
+                        }
+                    }
                 }
             }
             SettingRow {

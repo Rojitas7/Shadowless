@@ -42,35 +42,6 @@ export component ShellFrame inherits Rectangle {
             Rectangle { width: 20px; Ring { size: 20px; thickness: 2.4px; dot-size: 5px; spin: root.replay-active; y: (parent.height - 20px) / 2; } }
             Rectangle { width: 10px; }
             Text { text: @tr("Shadowless"); font-size: root.chrome == 1 ? 16px : 20px; font-weight: 800; color: Theme.text; vertical-alignment: center; horizontal-stretch: 1; }
-            Rectangle {
-                width: ov-row.preferred-width + 22px;
-                Rectangle {
-                    y: (parent.height - 32px) / 2;
-                    height: 32px;
-                    border-radius: 9px;
-                    border-width: 1px;
-                    border-color: ov-ta.has-hover ? Theme.accent-dim : (root.overlays-enabled ? Theme.accent-chip-border : Theme.border-control);
-                    background: ov-ta.has-hover ? Theme.chip : (root.overlays-enabled ? Theme.accent-chip-bg : Theme.control);
-                    accessible-role: button;
-                    accessible-label: @tr("Capture overlays");
-                    accessible-action-default => { root.open-overlays(); }
-                    ov-row := HorizontalLayout {
-                        padding-left: 11px; padding-right: 11px; spacing: 7px; alignment: center;
-                        Rectangle {
-                            width: 7px; height: 7px; y: (parent.height - 7px) / 2; border-radius: 3.5px;
-                            background: root.overlays-enabled ? Theme.accent : #6b7780;
-                        }
-                        Text {
-                            text: @tr("Capture overlays");
-                            font-size: 12px; font-weight: 600;
-                            color: root.overlays-enabled ? Theme.text : Theme.text-secondary;
-                            vertical-alignment: center;
-                        }
-                    }
-                    ov-ta := TouchArea { clicked => { root.open-overlays(); } }
-                }
-            }
-            Rectangle { width: 12px; }
             Rectangle {   // LanguageTriggerButton
                 width: 44px;
                 Rectangle {

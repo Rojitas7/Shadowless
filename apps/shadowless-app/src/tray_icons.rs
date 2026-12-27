@@ -1,10 +1,11 @@
-//! Lightweight pre-rendered RGBA/ARGB System Tray frames matching `overlay-common`'s
-//! circular replay-ring indicator (Idle grey, Replay accent, Saving 8-frame spin, Recording red, Error X).
+//! Crisp analytical-SDF RGBA/ARGB System Tray frames faithful to the official Shadowless
+//! circular logo (`shadowless-256.png`: dark disc, slate rim, grey track, 3 round-capped arcs,
+//! and solid center dot) across Idle, Replay (spinning), Saving, Recording, and Error states.
 
-use std::f32::consts::TAU;
+use std::f32::consts::{FRAC_1_SQRT_2, PI, TAU};
 
 pub const SAVING_FRAMES: u8 = 8;
-pub const REPLAY_FRAMES: u8 = 12;
+pub const REPLAY_FRAMES: u8 = 16;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TrayVisual {
@@ -35,8 +36,8 @@ impl TrayVisual {
 
     pub fn step_ms(self) -> u64 {
         match self {
-            Self::Saving { .. } => 125,
-            Self::Replay { .. } | Self::Recording { replay: true, .. } => 183,
+            Self::Saving { .. } => 110,
+            Self::Replay { .. } | Self::Recording { replay: true, .. } => 125,
             _ => 0,
         }
     }
@@ -63,33 +64,25 @@ pub fn accent_rgb_from_name(name: &str) -> [u8; 3] {
     }
 }
 
-/// Renders an RGBA buffer (`size * size * 4`, premultiplied-free straight RGBA) using 2x2 supersampling.
+/// Renders a straight-RGBA buffer (`size * size * 4`) using analytical SDF antialiasing so
+/// 24x24, 32x32, and 48x48 tray icons stay razor-sharp with true round-capped arcs.
 pub fn render_rgba(size: u32, visual: TrayVisual) -> Vec<u8> {
     let mut out = vec![0u8; (size * size * 4) as usize];
     let s = size as f32;
     let half = s * 0.5;
+    // Pixel width in normalized [-1, 1] coordinates (gives smooth ~1px anti-aliased edges).
+    let aa = (2.0 / s).max(0.015);
     for y in 0..size {
         for x in 0..size {
-            let mut acc = [0.0f32; 4];
-            for sy in [0.25f32, 0.75] {
-                for sx in [0.25f32, 0.75] {
-                    let px = (x as f32 + sx - half) / half; // -1..1
-                    let py = (y as f32 + sy - half) / half;
-                    let c = sample(px, py, visual);
-                    acc[0] += c[0] * c[3];
-                    acc[1] += c[1] * c[3];
-                    acc[2] += c[2] * c[3];
-                    acc[3] += c[3];
-                }
-            }
-            let a = (acc[3] * 0.25).clamp(0.0, 1.0);
+            let px = (x as f32 + 0.5 - half) / half;
+            let py = (y as f32 + 0.5 - half) / half;
+            let c = sample_sdf(px, py, aa, visual);
             let idx = ((y * size + x) * 4) as usize;
-            if a > 0.001 {
-                let inv = 1.0 / (a * 4.0);
-                out[idx] = ((acc[0] * inv).clamp(0.0, 1.0) * 255.0).round() as u8;
-                out[idx + 1] = ((acc[1] * inv).clamp(0.0, 1.0) * 255.0).round() as u8;
-                out[idx + 2] = ((acc[2] * inv).clamp(0.0, 1.0) * 255.0).round() as u8;
-                out[idx + 3] = (a * 255.0).round() as u8;
+            if c[3] > 0.001 {
+                out[idx] = (c[0].clamp(0.0, 1.0) * 255.0).round() as u8;
+                out[idx + 1] = (c[1].clamp(0.0, 1.0) * 255.0).round() as u8;
+                out[idx + 2] = (c[2].clamp(0.0, 1.0) * 255.0).round() as u8;
+                out[idx + 3] = (c[3].clamp(0.0, 1.0) * 255.0).round() as u8;
             }
         }
     }
@@ -121,123 +114,169 @@ fn to_f(rgb: [u8; 3]) -> [f32; 3] {
     [rgb[0] as f32 / 255.0, rgb[1] as f32 / 255.0, rgb[2] as f32 / 255.0]
 }
 
-fn blend(dst: [f32; 4], src: [f32; 4]) -> [f32; 4] {
-    let a = src[3] + dst[3] * (1.0 - src[3]);
+fn cov(sd: f32, aa: f32) -> f32 {
+    let t = ((0.5 * aa - sd) / aa).clamp(0.0, 1.0);
+    t * t * (3.0 - 2.0 * t)
+}
+
+fn blend(dst: [f32; 4], rgb: [u8; 3], alpha: f32) -> [f32; 4] {
+    if alpha <= 0.0001 {
+        return dst;
+    }
+    let src = to_f(rgb);
+    let a = alpha + dst[3] * (1.0 - alpha);
     if a <= 0.0001 {
         return [0.0; 4];
     }
     [
-        (src[0] * src[3] + dst[0] * dst[3] * (1.0 - src[3])) / a,
-        (src[1] * src[3] + dst[1] * dst[3] * (1.0 - src[3])) / a,
-        (src[2] * src[3] + dst[2] * dst[3] * (1.0 - src[3])) / a,
+        (src[0] * alpha + dst[0] * dst[3] * (1.0 - alpha)) / a,
+        (src[1] * alpha + dst[1] * dst[3] * (1.0 - alpha)) / a,
+        (src[2] * alpha + dst[2] * dst[3] * (1.0 - alpha)) / a,
         a,
     ]
 }
 
-fn sample(x: f32, y: f32, visual: TrayVisual) -> [f32; 4] {
-    let r = (x * x + y * y).sqrt();
-    if r > 0.96 {
-        return [0.0, 0.0, 0.0, 0.0];
-    }
-    // Dark circular disc (#11171a) + rim (#344047)
-    let mut col = if r > 0.86 {
-        let rim = to_f([0x34, 0x40, 0x47]);
-        [rim[0], rim[1], rim[2], 1.0]
+/// Signed distance to a round-capped circular arc centered at angle `center_ang` with
+/// half angular span `half_span` (radians), ring radius `ring_r`, and stroke half-width `half_w`.
+fn sd_arc(x: f32, y: f32, ring_r: f32, center_ang: f32, half_span: f32, half_w: f32) -> f32 {
+    let (s, c) = center_ang.sin_cos();
+    // Rotate point so arc is symmetric around +X axis.
+    let rx = x * c + y * s;
+    let ry = (-x * s + y * c).abs();
+    let (sh, ch) = half_span.sin_cos();
+    let dist_to_centerline = if ry * ch > rx * sh {
+        let dx = rx - ring_r * ch;
+        let dy = ry - ring_r * sh;
+        (dx * dx + dy * dy).sqrt()
     } else {
-        let bg = to_f([0x11, 0x17, 0x1a]);
-        [bg[0], bg[1], bg[2], 1.0]
+        ((rx * rx + ry * ry).sqrt() - ring_r).abs()
     };
+    dist_to_centerline - half_w
+}
+
+/// Signed distance to a round-capped line segment from `(ax, ay)` to `(bx, by)`.
+fn sd_segment(x: f32, y: f32, ax: f32, ay: f32, bx: f32, by: f32, half_w: f32) -> f32 {
+    let pax = x - ax;
+    let pay = y - ay;
+    let bax = bx - ax;
+    let bay = by - ay;
+    let denom = (bax * bax + bay * bay).max(1e-6);
+    let h = ((pax * bax + pay * bay) / denom).clamp(0.0, 1.0);
+    let dx = pax - bax * h;
+    let dy = pay - bay * h;
+    (dx * dx + dy * dy).sqrt() - half_w
+}
+
+fn sample_sdf(x: f32, y: f32, aa: f32, visual: TrayVisual) -> [f32; 4] {
+    let r = (x * x + y * y).sqrt();
+
+    // Official circular dark disc (#11171a) + sleek slate outer rim (#344047)
+    let disc_outer = 0.95;
+    let disc_inner = 0.865;
+    let disc_a = cov(r - disc_outer, aa);
+    if disc_a <= 0.0001 {
+        return [0.0; 4];
+    }
+    let rim_t = cov(disc_inner - r, aa);
+    let bg_c = to_f([0x11, 0x17, 0x1a]);
+    let rim_c = to_f([0x34, 0x40, 0x47]);
+    let mut col = [
+        bg_c[0] * (1.0 - rim_t) + rim_c[0] * rim_t,
+        bg_c[1] * (1.0 - rim_t) + rim_c[1] * rim_t,
+        bg_c[2] * (1.0 - rim_t) + rim_c[2] * rim_t,
+        disc_a,
+    ];
 
     if matches!(visual, TrayVisual::Error) {
-        // Red X matching overlay-common error state (#ff5f63)
-        let d1 = (x - y).abs() * std::f32::consts::FRAC_1_SQRT_2;
-        let d2 = (x + y).abs() * std::f32::consts::FRAC_1_SQRT_2;
-        if x.abs() <= 0.44 && y.abs() <= 0.44 && (d1 <= 0.11 || d2 <= 0.11) {
-            let err = to_f([0xff, 0x5f, 0x63]);
-            col = blend(col, [err[0], err[1], err[2], 1.0]);
-        }
-        return col;
+        // Crisp round-capped red X matching overlay-common error state (#ff5f63)
+        let e = 0.36;
+        let sd1 = sd_segment(x, y, -e, -e, e, e, 0.085);
+        let sd2 = sd_segment(x, y, -e, e, e, -e, 0.085);
+        let x_a = cov(sd1.min(sd2), aa);
+        return blend(col, [0xff, 0x5f, 0x63], x_a);
     }
 
-    // Subtle track ring
+    // Light grey circular track ring matching shadowless-256.png proportions
     let r_ring = 0.60;
-    if (r - r_ring).abs() <= 0.095 {
-        let tr = to_f([0x50, 0x60, 0x67]);
-        col = blend(col, [tr[0], tr[1], tr[2], 0.30]);
-    }
+    let track_half_w = 0.068;
+    let track_a = cov((r - r_ring).abs() - track_half_w, aa) * 0.58;
+    col = blend(col, [0xcf, 0xd5, 0xda], track_a);
 
-    let idle_grey = [0x8a, 0x96, 0x9e];
+    let idle_grey = [0x94, 0xa0, 0xa8];
     let amber = [0xf2, 0xc2, 0x42];
     let red = [0xef, 0x44, 0x44];
 
-    // Ring dashes
-    let (show_ring, ring_rgb, short_dashes, spin_rad) = match visual {
-        TrayVisual::Idle => (true, idle_grey, false, 0.0),
-        TrayVisual::Replay { accent, frame } => {
-            (true, accent, false, ((frame % REPLAY_FRAMES) as f32 / REPLAY_FRAMES as f32) * TAU)
-        }
-        TrayVisual::Saving { frame, .. } => {
-            (true, amber, true, ((frame % SAVING_FRAMES) as f32 / SAVING_FRAMES as f32) * TAU)
-        }
+    // 3 sleek round-capped arcs (or 6 short spinner dashes when Saving)
+    let (show_ring, ring_rgb, arc_count, half_span, spin_rad) = match visual {
+        TrayVisual::Idle => (true, idle_grey, 3usize, (31.0f32).to_radians(), -0.5 * PI),
+        TrayVisual::Replay { accent, frame } => (
+            true,
+            accent,
+            3usize,
+            (31.0f32).to_radians(),
+            -0.5 * PI + ((frame % REPLAY_FRAMES) as f32 / REPLAY_FRAMES as f32) * TAU,
+        ),
+        TrayVisual::Saving { frame, .. } => (
+            true,
+            amber,
+            6usize,
+            (13.0f32).to_radians(),
+            -0.5 * PI + ((frame % SAVING_FRAMES) as f32 / SAVING_FRAMES as f32) * TAU,
+        ),
         TrayVisual::Recording { accent, replay, frame, .. } => (
             replay,
             accent,
-            false,
-            if replay { ((frame % REPLAY_FRAMES) as f32 / REPLAY_FRAMES as f32) * TAU } else { 0.0 },
+            3usize,
+            (31.0f32).to_radians(),
+            if replay {
+                -0.5 * PI + ((frame % REPLAY_FRAMES) as f32 / REPLAY_FRAMES as f32) * TAU
+            } else {
+                -0.5 * PI
+            },
         ),
-        TrayVisual::Error => (false, idle_grey, false, 0.0),
+        TrayVisual::Error => (false, idle_grey, 0usize, 0.0, 0.0),
     };
 
-    if show_ring && (r - r_ring).abs() <= 0.115 {
-        let mut ang = y.atan2(x) - spin_rad;
-        ang = ang.rem_euclid(TAU);
-        let deg = ang.to_degrees();
-        let on_dash = if short_dashes {
-            (deg % 60.0) <= 34.0
-        } else {
-            (deg % 120.0) <= 84.0
-        };
-        if on_dash {
-            let c = to_f(ring_rgb);
-            col = blend(col, [c[0], c[1], c[2], 1.0]);
+    if show_ring && arc_count > 0 {
+        let arc_half_w = 0.082;
+        let step = TAU / arc_count as f32;
+        let mut min_sd = f32::INFINITY;
+        for k in 0..arc_count {
+            let center = spin_rad + k as f32 * step;
+            min_sd = min_sd.min(sd_arc(x, y, r_ring, center, half_span, arc_half_w));
         }
+        let arc_a = cov(min_sd, aa);
+        col = blend(col, ring_rgb, arc_a);
     }
 
-    // Center glyph: pause bars, red recording dot, or accent/grey dot
+    // Center glyph: pause bars, red recording dot, or crisp official center dot
     match visual {
         TrayVisual::Recording { paused: true, .. } => {
-            if y.abs() <= 0.26 && ((x + 0.14).abs() <= 0.075 || (x - 0.14).abs() <= 0.075) {
-                let c = to_f(amber);
-                col = blend(col, [c[0], c[1], c[2], 1.0]);
-            }
+            let sd_l = sd_segment(x, y, -0.14, -0.19, -0.14, 0.19, 0.07);
+            let sd_r = sd_segment(x, y, 0.14, -0.19, 0.14, 0.19, 0.07);
+            let a = cov(sd_l.min(sd_r), aa);
+            col = blend(col, amber, a);
         }
         TrayVisual::Recording { paused: false, .. } => {
-            if r <= 0.25 {
-                let c = to_f(red);
-                col = blend(col, [c[0], c[1], c[2], 1.0]);
-            }
+            let a = cov(r - 0.23, aa);
+            col = blend(col, red, a);
         }
         TrayVisual::Idle => {
-            if r <= 0.20 {
-                let c = to_f(idle_grey);
-                col = blend(col, [c[0], c[1], c[2], 1.0]);
-            }
+            let a = cov(r - 0.20, aa);
+            col = blend(col, idle_grey, a);
         }
         TrayVisual::Replay { accent, .. } => {
-            if r <= 0.20 {
-                let c = to_f(accent);
-                col = blend(col, [c[0], c[1], c[2], 1.0]);
-            }
+            let a = cov(r - 0.20, aa);
+            col = blend(col, accent, a);
         }
         TrayVisual::Saving { .. } => {
-            if r <= 0.20 {
-                let c = to_f(amber);
-                col = blend(col, [c[0], c[1], c[2], 1.0]);
-            }
+            let a = cov(r - 0.20, aa);
+            col = blend(col, amber, a);
         }
         TrayVisual::Error => {}
     }
 
+    let _ = FRAC_1_SQRT_2;
     col
 }
 

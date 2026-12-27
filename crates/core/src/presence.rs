@@ -18,6 +18,9 @@ const APPLICATION_ID: &str = "1571906955054948393";
 const MAX_PAYLOAD: usize = 64 * 1024;
 const IO_TIMEOUT: Duration = Duration::from_secs(10);
 const RECONNECT_BACKOFF: Duration = Duration::from_secs(10);
+/// Periodic active-capture heartbeat so Discord gateway reconnects or idle IPC timeouts
+/// never leave Rich Presence cleared after ~15 minutes of continuous play.
+const REFRESH_INTERVAL: Duration = Duration::from_secs(60);
 const LARGE_IMAGE: &str = "https://raw.githubusercontent.com/Zefth051/Shadowless/main/apps/shadowless-app/assets/shadowless-256.png";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -285,10 +288,18 @@ pub struct Presence {
 impl Presence {
     /// `detect` returns the focused game's name; it runs on the worker thread every `poll`.
     pub fn start(detect: impl Fn() -> Option<String> + Send + 'static, poll: Duration) -> Self {
+        Self::start_with_refresh(detect, poll, REFRESH_INTERVAL)
+    }
+
+    fn start_with_refresh(
+        detect: impl Fn() -> Option<String> + Send + 'static,
+        poll: Duration,
+        refresh: Duration,
+    ) -> Self {
         let shared = Arc::new(Shared { inner: Mutex::new(Inner { enabled: false, state: PresenceState::Idle, stop: false }), wake: Condvar::new() });
         let worker = {
             let shared = shared.clone();
-            thread::Builder::new().name("shadowless-presence".into()).spawn(move || run(&shared, &detect, poll)).ok()
+            thread::Builder::new().name("shadowless-presence".into()).spawn(move || run(&shared, &detect, poll, refresh)).ok()
         };
         Self { shared, worker }
     }
@@ -314,9 +325,10 @@ impl Drop for Presence {
     }
 }
 
-fn run(shared: &Shared, detect: &dyn Fn() -> Option<String>, poll: Duration) {
+fn run(shared: &Shared, detect: &dyn Fn() -> Option<String>, poll: Duration, refresh: Duration) {
     let mut connection: Option<Connection> = None;
     let mut sent: Option<(PresenceState, Option<String>)> = None;
+    let mut last_sent: Option<Instant> = None;
     let mut next_connect = Instant::now();
     let mut next_detect = Instant::now();
     let mut game: Option<String> = None;
@@ -337,7 +349,11 @@ fn run(shared: &Shared, detect: &dyn Fn() -> Option<String>, poll: Duration) {
             next_detect = Instant::now() + poll;
         }
         let wanted = if enabled && state != PresenceState::Idle { (state, game.clone()) } else { (PresenceState::Idle, None) };
-        if sent.as_ref() == Some(&wanted) || (sent.is_none() && wanted.0 == PresenceState::Idle) {
+        let refresh_due = wanted.0 != PresenceState::Idle
+            && last_sent.is_some_and(|t| t.elapsed() >= refresh);
+        if (!refresh_due && sent.as_ref() == Some(&wanted))
+            || (sent.is_none() && wanted.0 == PresenceState::Idle)
+        {
             continue;
         }
         if connection.is_none() {
@@ -352,11 +368,26 @@ fn run(shared: &Shared, detect: &dyn Fn() -> Option<String>, poll: Duration) {
                 }
             }
         }
-        match connection.as_mut().unwrap().set_activity(wanted.0, wanted.1.as_deref()) {
-            Ok(()) => sent = Some(wanted),
+        let result = connection.as_mut().unwrap().set_activity(wanted.0, wanted.1.as_deref());
+        match result {
+            Ok(()) => {
+                sent = Some(wanted);
+                last_sent = Some(Instant::now());
+            }
             Err(_) => {
+                // Existing IPC socket may have been dropped by Discord after a long idle stretch
+                // or client restart: try one immediate reconnect before backing off.
                 connection = None;
                 sent = None;
+                last_sent = None;
+                if let Ok(mut fresh) = Connection::open() {
+                    if fresh.set_activity(wanted.0, wanted.1.as_deref()).is_ok() {
+                        connection = Some(fresh);
+                        sent = Some(wanted);
+                        last_sent = Some(Instant::now());
+                        continue;
+                    }
+                }
                 next_connect = Instant::now() + RECONNECT_BACKOFF;
             }
         }
@@ -368,6 +399,8 @@ mod tests {
     use super::*;
     #[cfg(unix)]
     use std::os::unix::net::UnixListener;
+    #[cfg(unix)]
+    static DISCORD_IPC_ENV_LOCK: Mutex<()> = Mutex::new(());
 
     #[test]
     fn frame_encodes_a_little_endian_header_and_raw_payload() {
@@ -417,6 +450,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn talks_to_a_fake_discord() {
+        let _guard = DISCORD_IPC_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let dir = std::env::temp_dir().join(format!("sl-disc-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let listener = UnixListener::bind(dir.join("discord-ipc-0")).unwrap();
@@ -451,6 +485,63 @@ mod tests {
         presence.set_state(PresenceState::Idle);
         let cleared = rx.recv_timeout(Duration::from_secs(5)).unwrap();
         assert_eq!(cleared, "null");
+        drop(presence);
+        server.join().unwrap();
+        std::env::remove_var("SHADOWLESS_DISCORD_IPC_DIR");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn reestablishes_and_resends_activity_after_server_drops_connection_while_game_unchanged() {
+        let _guard = DISCORD_IPC_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = std::env::temp_dir().join(format!("sl-disc-reconn-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let listener = UnixListener::bind(dir.join("discord-ipc-0")).unwrap();
+        std::env::set_var("SHADOWLESS_DISCORD_IPC_DIR", &dir);
+        let (tx, rx) = std::sync::mpsc::channel();
+        let server = thread::spawn(move || {
+            // Session 1: accept, handshake, receive initial Minecraft activity, then drop socket!
+            {
+                let (mut s, _) = listener.accept().unwrap();
+                let (op, _) = read_frame(&mut s).unwrap();
+                assert_eq!(op, 0);
+                s.write_all(&frame(1, br#"{"cmd":"DISPATCH","evt":"READY","data":{}}"#).unwrap()).unwrap();
+                let (_, body) = read_frame(&mut s).unwrap();
+                let v: serde_json::Value = serde_json::from_slice(&body).unwrap();
+                tx.send(("conn1", v["args"]["activity"].to_string())).unwrap();
+                let reply = serde_json::json!({"cmd":"SET_ACTIVITY","nonce":v["nonce"]}).to_string();
+                s.write_all(&frame(1, reply.as_bytes()).unwrap()).unwrap();
+                // Simulate Discord dropping the idle IPC socket after ~15 minutes.
+            }
+            // Session 2: Presence must notice on refresh, reconnect, and re-send Minecraft activity!
+            {
+                let (mut s, _) = listener.accept().unwrap();
+                let (op, _) = read_frame(&mut s).unwrap();
+                assert_eq!(op, 0);
+                s.write_all(&frame(1, br#"{"cmd":"DISPATCH","evt":"READY","data":{}}"#).unwrap()).unwrap();
+                let (_, body) = read_frame(&mut s).unwrap();
+                let v: serde_json::Value = serde_json::from_slice(&body).unwrap();
+                tx.send(("conn2", v["args"]["activity"].to_string())).unwrap();
+                let reply = serde_json::json!({"cmd":"SET_ACTIVITY","nonce":v["nonce"]}).to_string();
+                s.write_all(&frame(1, reply.as_bytes()).unwrap()).unwrap();
+            }
+        });
+        let presence = Presence::start_with_refresh(
+            || Some("Minecraft".into()),
+            Duration::from_millis(30),
+            Duration::from_millis(120),
+        );
+        presence.set_enabled(true);
+        presence.set_state(PresenceState::InstantClip);
+        let (c1, act1) = rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert_eq!(c1, "conn1");
+        assert!(act1.contains("Clipping \\\"Minecraft\\\""), "{act1}");
+        // Game and state never change; heartbeat must detect dropped conn1 and restore on conn2.
+        let (c2, act2) = rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert_eq!(c2, "conn2");
+        assert!(act2.contains("Clipping \\\"Minecraft\\\""), "{act2}");
         drop(presence);
         server.join().unwrap();
         std::env::remove_var("SHADOWLESS_DISCORD_IPC_DIR");

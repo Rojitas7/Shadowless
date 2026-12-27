@@ -15,3 +15,15 @@ export struct EditorAudioRow {
 }
 export struct InputDeviceRow { name: string, kind: string, triple: string, readable: bool, selected: bool }
 export struct HudKey { label: string, shape: string, x: float, y: float, w: float, h: float, decoration: bool, down: bool }
+export struct ImportedAudioRow {
+    id: int,
+    label: string,
+    start-ms: float,
+    duration-ms: float,
+    in-trim-ms: float,
+    out-trim-ms: float,
+    volume: float,
+    muted: bool,
+    fade-in-ms: float,
+    fade-out-ms: float,
+}

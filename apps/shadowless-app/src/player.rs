@@ -765,7 +765,25 @@ fn sync_imported_audio_ui(ui: &MainWindow, comp: &AudioComposition, mixer: Optio
             }
         })
         .collect::<Vec<_>>();
-    ui.set_imported_audio(ModelRc::new(VecModel::from(rows)));
+    let current = ui.get_imported_audio();
+    let same_layout = current.row_count() == rows.len()
+        && rows
+            .iter()
+            .enumerate()
+            .all(|(i, r)| current.row_data(i).is_some_and(|c| c.id == r.id));
+    if same_layout {
+        if let Some(model) = current.as_any().downcast_ref::<VecModel<ImportedAudioRow>>() {
+            for (i, row) in rows.into_iter().enumerate() {
+                if current.row_data(i).as_ref() != Some(&row) {
+                    model.set_row_data(i, row);
+                }
+            }
+        } else {
+            ui.set_imported_audio(ModelRc::new(VecModel::from(rows)));
+        }
+    } else {
+        ui.set_imported_audio(ModelRc::new(VecModel::from(rows)));
+    }
     sync_active_export_snapshots(comp, mixer, track_count);
 }
 
@@ -1333,33 +1351,14 @@ pub fn attach(ui: &MainWindow, clips_dir: Option<PathBuf>, core: Option<PathBuf>
         { let c = commit_mixer.clone(); ui.on_shared_mixer_set_volume(move |i, v| c(true, false, &|m| m.set_row_volume(i as usize, v))); }
         { let c = commit_mixer.clone(); ui.on_shared_mixer_toggle_master_mute(move || c(true, true, &|m| m.toggle_master_mute())); }
         { let c = commit_mixer.clone(); ui.on_shared_mixer_set_master_volume(move |v| c(true, false, &|m| m.set_master_volume(v))); }
+        { let c = commit_mixer.clone(); ui.on_shared_mixer_reset_master(move || c(true, true, &|m| m.reset_master())); }
+        { let c = commit_mixer.clone(); ui.on_shared_mixer_reset_row(move |i| c(true, true, &|m| m.reset_row(i as usize))); }
         {
             let (route_pending, apply_route_now) = (route_pending.clone(), apply_route_now.clone());
             ui.on_shared_mixer_commit(move || {
                 if route_pending.get() {
                     apply_route_now();
                 }
-            });
-        }
-        {
-            let (mpv, w, apply_route_now) = (mpv.clone(), ui.as_weak(), apply_route_now.clone());
-            ui.on_shared_mixer_reset(move || {
-                let Some(u) = w.upgrade() else { return };
-                let mut m = mpv.borrow_mut();
-                m.composition.reset_levels();
-                let track_count = m.shared_track_ids.len();
-                if let Some(mixer) = m.shared_mixer.as_mut() {
-                    mixer.reset();
-                    sync_shared_mixer_ui(&u, mixer);
-                    let prefs = mixer.snapshot_prefs();
-                    let file = m.file.clone();
-                    let rev = m.clip_revision;
-                    m.shared_prefs.insert(file, (rev, prefs));
-                }
-                let comp = m.composition.clone();
-                sync_imported_audio_ui(&u, &comp, m.shared_mixer.as_ref(), track_count);
-                drop(m);
-                apply_route_now();
             });
         }
 
@@ -1439,6 +1438,19 @@ pub fn attach(ui: &MainWindow, clips_dir: Option<PathBuf>, core: Option<PathBuf>
             }
         })); }
         { let e = edit_comp.clone(); ui.on_remove_imported_audio(move |id| e(&|c| { c.remove(id as u64); })); }
+        {
+            let (mpv, w, apply_route_now) = (mpv.clone(), ui.as_weak(), apply_route_now.clone());
+            ui.on_reset_imported_audio(move |id| {
+                let Some(u) = w.upgrade() else { return };
+                let mut m = mpv.borrow_mut();
+                m.composition.set_volume(id as u64, 1.0);
+                m.composition.set_muted(id as u64, false);
+                let track_count = m.shared_track_ids.len();
+                sync_imported_audio_ui(&u, &m.composition, m.shared_mixer.as_ref(), track_count);
+                drop(m);
+                apply_route_now();
+            });
+        }
     }
     // Position/duration refresh only while the player page is visible.
     // Editor preview: the same mpv, seek by milliseconds, play/pause and 5 s steps from the editor's keyboard map.

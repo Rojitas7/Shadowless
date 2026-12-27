@@ -3,23 +3,12 @@ import { FitButton, AccentCheck, AccentButton, AccentSlider, IconButton } from "
 import { Icon, Icons } from "../icons.slint";
 import { Theme } from "../theme.slint";
 import { Tr } from "../tr.slint";
-import { EditorAudioRow, TrackRow, EditorMarker } from "../types.slint";
+import { EditorAudioRow, TrackRow, EditorMarker, ImportedAudioRow } from "../types.slint";
 import { AudioMixer, SharedMixerRow } from "../mixer.slint";
 import { Timeline } from "../editor/timeline.slint";
 import { Transport } from "../editor/transport.slint";
 
-export struct ImportedAudioRow {
-    id: int,
-    label: string,
-    start-ms: float,
-    duration-ms: float,
-    in-trim-ms: float,
-    out-trim-ms: float,
-    volume: float,
-    muted: bool,
-    fade-in-ms: float,
-    fade-out-ms: float,
-}
+export { ImportedAudioRow }
 
 // Editor page (extracted from main.slint). Owner of this file owns its Core API; properties/callbacks below are the page contract.
 export component EditorPage inherits Rectangle {
@@ -74,7 +63,9 @@ export component EditorPage inherits Rectangle {
     callback mixer-toggle-master-mute();
     callback mixer-set-master-volume(float);
     callback mixer-commit();
-    callback mixer-reset();
+    callback mixer-reset-master();
+    callback mixer-reset-row(int);
+    callback reset-imported-audio(int);
     // Trim is the default mode; Compose is optional.
     in-out property <bool> compose-mode: false;
     in-out property <bool> show-media-lane: true;
@@ -298,6 +289,7 @@ export component EditorPage inherits Rectangle {
                 if !root.fullscreen : AudioMixer {
                     width: max(236px, min(290px, root.width * 0.22));
                     rows: root.mixer-rows;
+                    imported-audio: root.imported-audio;
                     master-volume <=> root.mixer-master-volume;
                     master-muted: root.mixer-master-muted;
                     limiter-active: root.mixer-limiter-active;
@@ -307,7 +299,11 @@ export component EditorPage inherits Rectangle {
                     toggle-master-mute() => { root.mixer-toggle-master-mute(); }
                     set-master-volume(v) => { root.mixer-set-master-volume(v); }
                     commit-mixer() => { root.mixer-commit(); }
-                    reset-mixer() => { root.mixer-reset(); }
+                    reset-master() => { root.mixer-reset-master(); }
+                    reset-row(i) => { root.mixer-reset-row(i); }
+                    set-imported-volume(id, v) => { root.set-imported-audio-volume(id, v); }
+                    toggle-imported-mute(id) => { root.toggle-imported-audio-mute(id); }
+                    reset-imported(id) => { root.reset-imported-audio(id); }
                 }
             }
             // ===== full-width timeline (Trim default; Compose adds imported audio lane below video) =====

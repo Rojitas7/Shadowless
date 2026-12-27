@@ -69,33 +69,6 @@ export component LibraryPage inherits VerticalLayout {
                 tta := TouchArea { clicked => { root.view-changed(t); } }
             }
             Rectangle { horizontal-stretch: 1; }
-            // Discreet live Game Detection pill + manual override toggle
-            Rectangle {
-                horizontal-stretch: 0;
-                height: 28px;
-                border-radius: 14px;
-                background: root.detected-override ? Theme.accent-chip-bg : Theme.control;
-                border-width: 1px;
-                border-color: root.detected-override ? Theme.accent : Theme.divider;
-                width: det-row.preferred-width + 20px;
-                det-row := HorizontalLayout {
-                    padding-left: 10px; padding-right: 10px; spacing: 6px; alignment: center;
-                    Icon { d: Icons.gamepad; size: 13px; tint: root.detected-override ? Theme.accent : Theme.text-secondary; }
-                    Text {
-                        text: root.detected-game != "" ? root.detected-game : @tr("Desktop");
-                        font-size: 11.5px; font-weight: 600;
-                        color: root.detected-override ? Theme.accent : Theme.text-secondary;
-                        vertical-alignment: center;
-                    }
-                }
-                TouchArea {
-                    clicked => {
-                        root.refresh-game-identity();
-                        root.override-input = root.detected-game == "Desktop" ? "" : root.detected-game;
-                        root.override-open = !root.override-open;
-                    }
-                }
-            }
             if root.selected-count >= 2 : Button {
                 horizontal-stretch: 0;
                 text: @tr("Merge selected");
@@ -137,39 +110,6 @@ export component LibraryPage inherits VerticalLayout {
                 bk := Text { text: "‹ " + @tr("Back"); font-size: 12.5px; color: Theme.text; horizontal-alignment: center; vertical-alignment: center; }
                 bka := TouchArea { clicked => { root.back-from-game(); } } }
             Text { x: 90px; text: root.open-game-title; font-size: 14px; font-weight: 700; color: Theme.text; vertical-alignment: center; }
-        }
-        if root.override-open : Rectangle {
-            height: 44px; vertical-stretch: 0; border-radius: 10px; background: Theme.card; border-width: 1px; border-color: Theme.border;
-            HorizontalLayout {
-                padding-left: 12px; padding-right: 12px; spacing: 8px; alignment: stretch;
-                Text {
-                    horizontal-stretch: 0;
-                    text: root.detected-exe != "" ? (@tr("Game override") + " (" + root.detected-exe + "):") : @tr("Game override:");
-                    font-size: 12px; font-weight: 600; color: Theme.text-secondary; vertical-alignment: center;
-                }
-                LineEdit {
-                    horizontal-stretch: 1;
-                    text <=> root.override-input;
-                    placeholder-text: @tr("Custom game title for active app");
-                }
-                Button {
-                    horizontal-stretch: 0;
-                    text: @tr("Apply");
-                    enabled: root.actions-enabled && root.detected-exe != "" && root.override-input != "";
-                    clicked => { root.set-game-override(root.detected-exe, root.override-input); root.override-open = false; }
-                }
-                if root.detected-override : Button {
-                    horizontal-stretch: 0;
-                    text: @tr("Clear");
-                    enabled: root.actions-enabled;
-                    clicked => { root.clear-game-override(); root.override-open = false; }
-                }
-                Button {
-                    horizontal-stretch: 0;
-                    text: @tr("Close");
-                    clicked => { root.override-open = false; }
-                }
-            }
         }
         if root.recat-clip != "" : Rectangle {
             height: 82px; vertical-stretch: 0; border-radius: 10px; background: Theme.card; border-width: 1px; border-color: Theme.accent;

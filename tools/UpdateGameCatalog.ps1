@@ -1,6 +1,6 @@
 param(
     [string]$Revision = "main",
-    [string]$OutputPath = (Join-Path $PSScriptRoot "..\src\Shadowless\Assets\GameCatalog.json")
+    [string]$OutputPath = (Join-Path $PSScriptRoot "..\assets\GameCatalog.json")
 )
 
 $ErrorActionPreference = "Stop"

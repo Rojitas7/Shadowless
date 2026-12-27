@@ -519,16 +519,44 @@ fn hyprctl(args: &[&str]) -> Option<String> {
     out.status.success().then(|| String::from_utf8_lossy(&out.stdout).trim().to_owned())
 }
 
+/// Returns true when a Hyprland bind entry already belongs to Shadowless's own shortcut `id`
+/// (either via `global` + `<app_id>:<id>`, or via Hyprland Lua `HL.Dispatcher(global)` carrying
+/// our portal description or profile tag).
+fn is_own_bind(bind: &serde_json::Value, app_id: &str, id: &str, description: &str) -> bool {
+    let dispatcher = bind["dispatcher"].as_str().unwrap_or_default();
+    let is_global = dispatcher == "global" || dispatcher == "HL.Dispatcher(global)";
+    if !is_global {
+        return false;
+    }
+    let expected_arg = format!("{app_id}:{id}");
+    if bind["arg"].as_str() == Some(expected_arg.as_str()) {
+        return true;
+    }
+    bind["description"].as_str().is_some_and(|d| {
+        d == description || d == bind_description(app_id, id)
+    })
+}
+
+/// Returns true for legacy/stale `bindp` or Lua binds left behind by an earlier Core of `app_id`.
+fn is_stale_bind(bind: &serde_json::Value, app_id: &str) -> bool {
+    if bind["description"].as_str().is_some_and(|d| is_stale(d, app_id)) {
+        return true;
+    }
+    let prefix = format!("{app_id}:");
+    bind["dispatcher"].as_str() == Some("global")
+        && bind["arg"].as_str().is_some_and(|a| a.starts_with(&prefix))
+}
+
 impl Hypr {
     fn install(&mut self, app_id: &str, triggers: &[String; COUNT]) -> [Slot; COUNT] {
         let binds: Vec<serde_json::Value> =
             hyprctl(&["-j", "binds"]).and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default();
         let mut slots: [Slot; COUNT] = std::array::from_fn(|_| Slot::Unassigned);
         self.table = lua_table(app_id);
-        // Binds left by a Core that died without cleaning up carry our description: drop them first.
+        // Binds left by a Core that died without cleaning up carry our description or app_id arg: drop them first.
         let (stale, binds): (Vec<_>, Vec<_>) = binds
             .into_iter()
-            .partition(|b| b["description"].as_str().is_some_and(|d| is_stale(d, app_id)));
+            .partition(|b| is_stale_bind(b, app_id));
         for b in &stale {
             let mask = b["modmask"].as_u64().unwrap_or(0);
             let mut parts = Vec::new();
@@ -537,17 +565,30 @@ impl Hypr {
                     parts.push(name.to_owned());
                 }
             }
-            parts.push(b["key"].as_str().unwrap_or_default().to_owned());
-            hyprctl(&["eval", &format!("hl.unbind(\"{}\")", parts.join(" + "))]);
+            let key = b["key"].as_str().unwrap_or_default().to_owned();
+            if b["dispatcher"].as_str() == Some("global") {
+                hyprctl(&["keyword", "unbind", &format!("{},{}", parts.join(" "), key)]);
+            } else {
+                parts.push(key);
+                hyprctl(&["eval", &format!("hl.unbind(\"{}\")", parts.join(" + "))]);
+            }
         }
         for (i, text) in triggers.iter().enumerate() {
             let Ok(t) = Trigger::parse(text) else { continue };
             let (mask, key) = (u64::from(t.hypr_mask()), t.key.to_lowercase());
-            let taken = binds.iter().any(|b| {
-                b["modmask"].as_u64() == Some(mask) && b["key"].as_str().is_some_and(|k| k.eq_ignore_ascii_case(&key))
-            });
-            if taken {
-                slots[i] = Slot::Conflict;
+            let matching: Vec<&serde_json::Value> = binds
+                .iter()
+                .filter(|b| {
+                    b["modmask"].as_u64() == Some(mask)
+                        && b["key"].as_str().is_some_and(|k| k.eq_ignore_ascii_case(&key))
+                })
+                .collect();
+            if !matching.is_empty() {
+                if matching.iter().any(|b| is_own_bind(b, app_id, IDS[i], DESCRIPTIONS[i])) {
+                    slots[i] = Slot::Active;
+                } else {
+                    slots[i] = Slot::Conflict;
+                }
                 continue;
             }
             if self.bind(app_id, IDS[i], &t) {
@@ -686,5 +727,39 @@ mod tests {
 
         closing.store(true, Ordering::Release);
         assert!(!should_report_owner_change(&closing, ":1.42", ":1.99"));
+    }
+
+    #[test]
+    fn recognizes_own_hyprland_global_binds_as_active_not_conflict() {
+        let app_id = "io.github.zefth051.Shadowless";
+        let lua_global = serde_json::json!({
+            "modmask": 8,
+            "key": "Z",
+            "description": "Show or hide the Shadowless overlay",
+            "dispatcher": "HL.Dispatcher(global)",
+            "arg": "332"
+        });
+        assert!(is_own_bind(&lua_global, app_id, "toggle-overlay", DESCRIPTIONS[0]));
+        assert!(!is_own_bind(&lua_global, app_id, "save-replay", DESCRIPTIONS[1]));
+
+        let legacy_global = serde_json::json!({
+            "modmask": 0,
+            "key": "F8",
+            "description": "",
+            "dispatcher": "global",
+            "arg": "io.github.zefth051.Shadowless:save-replay"
+        });
+        assert!(is_own_bind(&legacy_global, app_id, "save-replay", DESCRIPTIONS[1]));
+        assert!(is_stale_bind(&legacy_global, app_id));
+
+        let foreign_exec = serde_json::json!({
+            "modmask": 64,
+            "key": "M",
+            "description": "",
+            "dispatcher": "HL.Dispatcher(exec_cmd)",
+            "arg": "30"
+        });
+        assert!(!is_own_bind(&foreign_exec, app_id, "toggle-mic", DESCRIPTIONS[5]));
+        assert!(!is_stale_bind(&foreign_exec, app_id));
     }
 }
