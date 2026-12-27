@@ -215,8 +215,10 @@ impl Resolver {
             }
         }
 
-        // 2. Launchers are deprioritized / filtered to Desktop fallback.
-        if is_launcher(target) {
+        // 2. Launchers (always) and common desktop/system apps (when focused as active window)
+        // are filtered to Desktop fallback. Audio-emitting non-active apps (e.g. Discord Flatpak)
+        // keep their app identity for audio routing.
+        if is_launcher(target) || (target.is_active_window && is_desktop_app(target)) {
             return GameIdentity::desktop(
                 Some(target.pid),
                 target.exe_name.clone(),
@@ -521,6 +523,89 @@ const DESKTOP_SHELLS: &[&str] = &[
     "kwin_x11",
 ];
 
+/// Common desktop/system applications that must never match game catalogs
+/// (e.g. KDE file manager `/usr/bin/dolphin` vs Dolphin Emulator `dolphin-emu`).
+const DESKTOP_APPS: &[&str] = &[
+    // File managers
+    "dolphin",
+    "nautilus",
+    "thunar",
+    "nemo",
+    "pcmanfm",
+    "pcmanfm-qt",
+    "caja",
+    // Browsers
+    "firefox",
+    "firefox-bin",
+    "chromium",
+    "chrome",
+    "google-chrome",
+    "brave",
+    "brave-browser",
+    "vivaldi",
+    "vivaldi-bin",
+    "zen",
+    "zen-bin",
+    "librewolf",
+    "waterfox",
+    "opera",
+    "msedge",
+    "msedge.exe",
+    // Terminals
+    "alacritty",
+    "kitty",
+    "foot",
+    "wezterm",
+    "wezterm-gui",
+    "ghostty",
+    "konsole",
+    "gnome-terminal",
+    "gnome-terminal-server",
+    "tilix",
+    "xterm",
+    "urxvt",
+    "windowsterminal.exe",
+    // Chat / comms
+    "discord",
+    "discord.exe",
+    "discord-phoenix",
+    "vesktop",
+    "armcord",
+    "webcord",
+    "telegram-desktop",
+    "signal-desktop",
+    "slack",
+    "element-desktop",
+    // Editors / media / system
+    "code",
+    "code-oss",
+    "codium",
+    "cursor",
+    "zed",
+    "kate",
+    "gedit",
+    "spotify",
+    "vlc",
+    "mpv",
+    "obs",
+    "systemsettings",
+    "pavucontrol",
+    "shadowless-app",
+    "shadowless-overlay",
+    "shadowless-app.exe",
+];
+
+const DESKTOP_APP_IDS: &[&str] = &[
+    "org.kde.dolphin",
+    "org.gnome.nautilus",
+    "org.mozilla.firefox",
+    "com.discordapp.discord",
+    "dev.vencord.vesktop",
+    "org.telegram.desktop",
+    "com.spotify.client",
+    "io.github.zefth051.shadowless",
+];
+
 const STEAM_WRAPPERS: &[&str] = &[
     "reaper",
     "pressure-vessel",
@@ -541,6 +626,25 @@ fn is_launcher(facts: &ProcessFacts) -> bool {
 fn is_desktop_shell(exe: &str) -> bool {
     let lower = exe.to_ascii_lowercase();
     DESKTOP_SHELLS.contains(&lower.as_str())
+}
+
+pub(crate) fn is_desktop_app(facts: &ProcessFacts) -> bool {
+    if facts.exe_name.as_deref().is_some_and(|exe| {
+        let lower = exe.to_ascii_lowercase();
+        DESKTOP_APPS.contains(&lower.as_str())
+    }) {
+        return true;
+    }
+    for id in [facts.window_class.as_deref(), facts.flatpak_id.as_deref()]
+        .into_iter()
+        .flatten()
+    {
+        let lower = id.trim().to_ascii_lowercase();
+        if DESKTOP_APP_IDS.contains(&lower.as_str()) {
+            return true;
+        }
+    }
+    false
 }
 
 fn detect_osu(

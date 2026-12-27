@@ -35,6 +35,8 @@ export component AudioMixer inherits Rectangle {
     callback set-volume(int, float);
     callback toggle-master-mute();
     callback set-master-volume(float);
+    callback commit-mixer();
+    callback reset-mixer();
 
     background: Theme.card;
     border-color: Theme.border-control;
@@ -74,10 +76,31 @@ export component AudioMixer inherits Rectangle {
                     }
                 }
             }
+            Rectangle {
+                height: 22px;
+                width: rst-lbl.preferred-width + 14px;
+                border-radius: 6px;
+                background: rst-ta.has-hover ? Theme.chip : Theme.control;
+                border-width: 1px;
+                border-color: rst-ta.has-hover ? Theme.accent-dim : Theme.border-control;
+                accessible-role: button;
+                accessible-label: @tr("Reset");
+                accessible-action-default => { root.reset-mixer(); }
+                rst-lbl := Text {
+                    text: @tr("Reset");
+                    font-size: 10.5px;
+                    font-weight: 600;
+                    color: rst-ta.has-hover ? Theme.text : Theme.text-secondary;
+                    horizontal-alignment: center;
+                    vertical-alignment: center;
+                }
+                rst-ta := TouchArea { clicked => { root.reset-mixer(); } }
+            }
         }
 
-        if root.show-master : VerticalLayout {
+        if root.show-master : master-box := VerticalLayout {
             spacing: 4px;
+            property <float> master-draft: root.master-volume;
             HorizontalLayout {
                 height: 32px;
                 spacing: 6px;
@@ -90,10 +113,10 @@ export component AudioMixer inherits Rectangle {
                     horizontal-stretch: 1;
                 }
                 Text {
-                    text: Math.round(root.master-volume * 100) + "%";
+                    text: Math.round((master-slider.pressed ? master-box.master-draft : root.master-volume) * 100) + "%";
                     font-size: 11px;
                     font-family: "monospace";
-                    color: root.master-volume > 1.0 ? Theme.accent : Theme.text-secondary;
+                    color: (master-slider.pressed ? master-box.master-draft : root.master-volume) > 1.0 ? Theme.accent : Theme.text-secondary;
                     vertical-alignment: center;
                 }
                 IconButton {
@@ -103,12 +126,19 @@ export component AudioMixer inherits Rectangle {
                     clicked => { root.toggle-master-mute(); }
                 }
             }
-            AccentSlider {
+            master-slider := AccentSlider {
                 height: 24px;
                 label: @tr("Master volume");
                 minimum: 0; maximum: 2;
-                value: root.master-volume;
-                edited(v) => { root.master-volume = v; root.set-master-volume(v); }
+                value: self.pressed ? master-box.master-draft : root.master-volume;
+                edited(v) => {
+                    master-box.master-draft = v;
+                    root.master-volume = v;
+                    root.set-master-volume(v);
+                }
+                changed pressed => {
+                    if (!self.pressed) { root.commit-mixer(); }
+                }
             }
             Rectangle { height: 1px; background: Theme.border-control; }
         }
@@ -131,10 +161,11 @@ export component AudioMixer inherits Rectangle {
                 width: max(0px, scroll.visible-width - 8px);
                 spacing: 6px;
 
-                for row[i] in root.rows : VerticalLayout {
+                for row[i] in root.rows : row-box := VerticalLayout {
                     height: row.detail != "" ? 74px : 58px;
                     spacing: 2px;
                     padding-left: row.indented ? 16px : 0px;
+                    property <float> row-draft: row.volume;
 
                     HorizontalLayout {
                         height: 32px;
@@ -158,10 +189,10 @@ export component AudioMixer inherits Rectangle {
                         }
 
                         Text {
-                            text: Math.round(row.volume * 100) + "%";
+                            text: Math.round((row-slider.pressed ? row-box.row-draft : row.volume) * 100) + "%";
                             font-size: 11px;
                             font-family: "monospace";
-                            color: row.volume > 1.0 && !row.effectively-muted ? Theme.accent : Theme.text-secondary;
+                            color: (row-slider.pressed ? row-box.row-draft : row.volume) > 1.0 && !row.effectively-muted ? Theme.accent : Theme.text-secondary;
                             vertical-alignment: center;
                         }
 
@@ -173,12 +204,18 @@ export component AudioMixer inherits Rectangle {
                         }
                     }
 
-                    AccentSlider {
+                    row-slider := AccentSlider {
                         height: 24px;
                         label: row.label;
                         minimum: 0; maximum: 2;
-                        value: row.volume;
-                        edited(v) => { root.set-volume(i, v); }
+                        value: self.pressed ? row-box.row-draft : row.volume;
+                        edited(v) => {
+                            row-box.row-draft = v;
+                            root.set-volume(i, v);
+                        }
+                        changed pressed => {
+                            if (!self.pressed) { root.commit-mixer(); }
+                        }
                     }
 
                     if row.detail != "" : Text {

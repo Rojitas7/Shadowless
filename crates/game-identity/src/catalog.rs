@@ -188,7 +188,7 @@ impl OfflineCatalog {
     /// Inspects both `exe_path`/`exe_name` and `cmdline` so Wine/Proton loaders (`wine64-preloader`)
     /// resolve to the Windows `.exe` passed on the command line.
     pub fn lookup(&self, facts: &ProcessFacts) -> Option<CatalogMatch> {
-        if self.is_empty() {
+        if self.is_empty() || crate::is_desktop_app(facts) {
             return None;
         }
         let exe_lower = facts

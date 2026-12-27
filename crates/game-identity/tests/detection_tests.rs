@@ -404,3 +404,37 @@ fn detects_minecraft_java_under_fabric_neoforge_and_official_launcher() {
     assert_eq!(id2.display_name, "Minecraft");
     assert_eq!(id2.confidence, Confidence::High);
 }
+
+#[test]
+fn kde_dolphin_is_denylisted_and_never_matches_dolphin_emulator() {
+    let mut resolver = Resolver::default();
+    resolver.catalog = shadowless_game_identity::catalog::OfflineCatalog::from_json_bytes(
+        br#"{"games":[{"n":"Dolphin","e":["dolphin.exe","dolphin-emu"]}]}"#,
+    )
+    .expect("catalog");
+
+    let kde_dolphin = ProcessFacts {
+        pid: 801,
+        exe_name: Some("dolphin".into()),
+        exe_path: Some("/usr/bin/dolphin".into()),
+        window_class: Some("org.kde.dolphin".into()),
+        window_title: Some("Videos — Dolphin".into()),
+        is_active_window: true,
+        ..Default::default()
+    };
+    let id = resolver.resolve_chain(&[kde_dolphin]);
+    assert!(id.is_desktop(), "expected Desktop fallback, got {id:?}");
+    assert_eq!(id.confidence, Confidence::Unknown);
+
+    let dolphin_emu = ProcessFacts {
+        pid: 802,
+        exe_name: Some("dolphin-emu".into()),
+        exe_path: Some("/usr/bin/dolphin-emu".into()),
+        window_class: Some("dolphin-emu".into()),
+        is_active_window: true,
+        ..Default::default()
+    };
+    let emu_id = resolver.resolve_chain(&[dolphin_emu]);
+    assert_eq!(emu_id.display_name, "Dolphin");
+    assert_eq!(emu_id.confidence, Confidence::Medium);
+}

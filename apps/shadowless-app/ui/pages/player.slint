@@ -46,6 +46,8 @@ export component PlayerPage inherits Rectangle {
     callback shared-mixer-set-volume(int, float);
     callback shared-mixer-toggle-master-mute();
     callback shared-mixer-set-master-volume(float);
+    callback shared-mixer-commit();
+    callback shared-mixer-reset();
     in-out property <float> player-volume;
     in property <float> position;
     // Recorded input (`<clip>.inputs.json`) replayed in sync with the picture; empty keys = no sidecar for this clip.
@@ -262,6 +264,8 @@ export component PlayerPage inherits Rectangle {
         set-volume(i, v) => { root.shared-mixer-set-volume(i, v); }
         toggle-master-mute() => { root.shared-mixer-toggle-master-mute(); }
         set-master-volume(v) => { root.shared-mixer-set-master-volume(v); }
+        commit-mixer() => { root.shared-mixer-commit(); }
+        reset-mixer() => { root.shared-mixer-reset(); }
     }
     if root.mixer-open && root.shared-mixer-rows.length == 0 && root.player-mix-rows.length > 0 : Rectangle {
         width: max(0px, min(500px, root.width - 2 * root.pad - 24px));

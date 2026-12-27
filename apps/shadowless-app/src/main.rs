@@ -1749,11 +1749,19 @@ fn submit_export(window: &MainWindow, actions: &SyncSender<Command>, overwrite: 
     if start < 0.0 || end - window.get_editor_start_ms() < 500.0 { return; }
     let job = JOB_SEQ.with(|j| { j.set(j.get() + 1); j.get() });
     let snapshot = editor_snapshot(window);
-    let audio = EDITOR_AUDIO.with(|state| state.borrow().export(window.get_editor_merge()));
+    let (audio, stream_indices) = EDITOR_AUDIO.with(|state| {
+        let state = state.borrow();
+        (state.export(window.get_editor_merge()), state.stream_indices().to_vec())
+    });
     let options = prepare_export_options(audio.options, overwrite, explicit_confirm);
+    #[cfg(feature = "mpv")]
+    let (tracks, options) = player::apply_shared_mixer_to_export(audio.tracks, options, &stream_indices);
+    #[cfg(not(feature = "mpv"))]
+    let (tracks, options) = (audio.tracks, options);
+    let _ = &stream_indices;
     let command = Command::Trim {
         job, name: window.get_editor_name().to_string(), start_ms: start as u64,
-        end_ms: end as u64, tracks: audio.tracks, options,
+        end_ms: end as u64, tracks, options,
     };
     match actions.try_send(command) {
         Ok(()) => {

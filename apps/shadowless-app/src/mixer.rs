@@ -215,6 +215,60 @@ impl SharedMixer {
         self.master_muted = !self.master_muted;
     }
 
+    /// Effective master multiplier (`0.0` when muted, otherwise `master_volume`).
+    pub fn effective_master_gain(&self) -> f32 {
+        if self.master_muted { 0.0 } else { self.master_volume }
+    }
+
+    /// Reset Master, every group, and every stream back to 100% and unmuted.
+    pub fn reset(&mut self) {
+        self.master_volume = 1.0;
+        self.master_muted = false;
+        for group in &mut self.groups {
+            group.volume = 1.0;
+            group.muted = false;
+            for stream in &mut group.streams {
+                stream.volume = 1.0;
+                stream.muted = false;
+            }
+        }
+    }
+
+    /// Linear gain of a physical stream BEFORE applying Master (`group * stream`, or `0.0` if muted).
+    pub fn track_only_gain(&self, ordinal: usize) -> f32 {
+        for group in &self.groups {
+            if let Some(stream) = group.streams.iter().find(|s| s.ordinal == ordinal) {
+                if group.muted || stream.muted {
+                    return 0.0;
+                }
+                return group.volume * stream.volume;
+            }
+        }
+        0.0
+    }
+
+    /// Export gain parameters matching live multiplicative math (`track * master`) via
+    /// `ExportOptions` dB fields (`master_gain_tenths_db + track_gain_tenths_db`).
+    /// Returns `(master_tenths_db, per_ordinal_track_tenths_db_or_none_if_muted, limiter)`.
+    pub fn export_db_gains(&self, track_count: usize) -> (i16, Vec<Option<i16>>, bool) {
+        if self.master_muted || self.master_volume <= 0.0001 {
+            return (0, vec![None; track_count], false);
+        }
+        let master_db = linear_to_tenths_db(self.master_volume);
+        let mut tracks = Vec::with_capacity(track_count);
+        for ord in 0..track_count {
+            let track_gain = self.track_only_gain(ord);
+            if track_gain <= 0.0001 {
+                tracks.push(None);
+            } else {
+                tracks.push(Some(linear_to_tenths_db(track_gain)));
+            }
+        }
+        let any_changed = master_db != 0 || tracks.iter().any(|g| matches!(g, Some(db) if *db != 0));
+        let limiter = any_changed && self.needs_limiter();
+        (master_db, tracks, limiter)
+    }
+
     pub fn set_group_volume(&mut self, group_id: MixerGroupId, volume: f32) {
         if let Some(group) = self.groups.iter_mut().find(|g| g.id == group_id) {
             group.volume = clamp_gain(volume);
@@ -956,4 +1010,50 @@ mod tests {
         assert!((restored.effective_stream_gain(0) - 1.5).abs() < 1e-5);
         assert!((restored.effective_stream_gain(1) - 0.5).abs() < 1e-5);
     }
+
+    #[test]
+    fn master_scales_tracks_multiplicatively_in_live_and_export_and_reset_restores_unity() {
+        let t = tracks(&["PC", "Microphone"]);
+        let mut mixer = SharedMixer::from_tracks(&t, None);
+        mixer.set_group_volume(MixerGroupId::Pc, 1.2);
+        mixer.set_group_volume(MixerGroupId::Microphone, 0.8);
+        mixer.set_master_volume(0.5);
+
+        // Individual group sliders remain untouched while effective gains multiply by Master.
+        let rows = mixer.visible_rows();
+        assert!((rows[0].volume - 1.2).abs() < 1e-5);
+        assert!((rows[1].volume - 0.8).abs() < 1e-5);
+        assert!((mixer.effective_stream_gain(0) - 0.6).abs() < 1e-5);
+        assert!((mixer.effective_stream_gain(1) - 0.4).abs() < 1e-5);
+
+        // Export dB sum matches live multiplicative gain (`track * master`) within 0.1 dB.
+        let (master_db, track_dbs, limiter) = mixer.export_db_gains(2);
+        assert_eq!(master_db, -60); // 0.5 -> -6.0 dB
+        assert_eq!(track_dbs, vec![Some(16), Some(-19)]); // 1.2 -> +1.6 dB, 0.8 -> -1.9 dB
+        assert!(!limiter);
+        let pc_linear = 10.0f32.powf((master_db + track_dbs[0].unwrap()) as f32 / 200.0);
+        let mic_linear = 10.0f32.powf((master_db + track_dbs[1].unwrap()) as f32 / 200.0);
+        assert!((pc_linear - 0.6).abs() < 0.01, "pc_linear={pc_linear}");
+        assert!((mic_linear - 0.4).abs() < 0.01, "mic_linear={mic_linear}");
+
+        // Reset restores Master + all groups/streams to 100% and unmuted (0 dB export).
+        mixer.toggle_master_mute();
+        mixer.toggle_group_mute(MixerGroupId::Pc);
+        mixer.reset();
+        assert!((mixer.master_volume - 1.0).abs() < 1e-5);
+        assert!(!mixer.master_muted);
+        assert!((mixer.effective_stream_gain(0) - 1.0).abs() < 1e-5);
+        assert!((mixer.effective_stream_gain(1) - 1.0).abs() < 1e-5);
+        assert_eq!(mixer.export_db_gains(2), (0, vec![Some(0), Some(0)], false));
+    }
+}
+
+/// Convert linear gain (`> 0.0`, up to `2.0`) to tenths of a dB within `crates/media`'s
+/// accepted range (`-300..=+120`, i.e. `-30.0..=+12.0 dB`). Unity (`~1.0`) maps to `0`.
+pub fn linear_to_tenths_db(gain: f32) -> i16 {
+    if !gain.is_finite() || (gain - 1.0).abs() < 0.005 {
+        return 0;
+    }
+    let db10 = (20.0 * gain.max(0.0001).log10() * 10.0).round();
+    db10.clamp(-300.0, 120.0) as i16
 }

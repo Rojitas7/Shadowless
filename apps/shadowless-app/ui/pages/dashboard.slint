@@ -69,13 +69,16 @@ export component DashboardPage inherits Rectangle {
 
         // ---------------- left column ----------------
         // Clean notice banner only when there is an active error or Core is disconnected.
+        // Vertically centered against the 540 px Recent replays panel so the dashboard stays balanced.
         property <bool> has-banner: root.error-text != "" || !root.connected;
-        property <length> tiles-y: has-banner ? 76px : 0px;
         property <length> tiles-h: has-banner ? 196px : 216px;
+        property <length> left-h: has-banner ? 412px : 356px;
+        property <length> left-top: (540px - left-h) / 2;
+        property <length> tiles-y: has-banner ? left-top + 76px : left-top;
         property <length> chips-y: tiles-y + tiles-h + 14px;
 
         if has-banner : Rectangle {
-            x: 0px; y: 0px; width: 488px; height: 64px;
+            x: 0px; y: left-top; width: 488px; height: 64px;
             border-radius: 12px;
             background: root.error-text != "" ? #ff5f6318 : Theme.card;
             border-width: 1px;

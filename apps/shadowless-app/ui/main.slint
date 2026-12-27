@@ -136,6 +136,8 @@ export component MainWindow inherits Window {
     callback shared-mixer-set-volume(int, float);
     callback shared-mixer-toggle-master-mute();
     callback shared-mixer-set-master-volume(float);
+    callback shared-mixer-commit();
+    callback shared-mixer-reset();
     // 0.4.1 Quick Editor Compose (imported audio)
     in-out property <[ImportedAudioRow]> imported-audio: [];
     callback request-import-audio();
@@ -616,6 +618,8 @@ export component MainWindow inherits Window {
         shared-mixer-set-volume(i, v) => { root.shared-mixer-set-volume(i, v); }
         shared-mixer-toggle-master-mute() => { root.shared-mixer-toggle-master-mute(); }
         shared-mixer-set-master-volume(v) => { root.shared-mixer-set-master-volume(v); }
+        shared-mixer-commit() => { root.shared-mixer-commit(); }
+        shared-mixer-reset() => { root.shared-mixer-reset(); }
     }
 
     if page == "player" && !root.player-fullscreen : PanelCorners {
@@ -682,6 +686,8 @@ export component MainWindow inherits Window {
         mixer-set-volume(i, v) => { root.shared-mixer-set-volume(i, v); }
         mixer-toggle-master-mute() => { root.shared-mixer-toggle-master-mute(); }
         mixer-set-master-volume(v) => { root.shared-mixer-set-master-volume(v); }
+        mixer-commit() => { root.shared-mixer-commit(); }
+        mixer-reset() => { root.shared-mixer-reset(); }
         imported-audio: root.imported-audio;
         request-import-audio() => { root.request-import-audio(); }
         move-imported-audio(id, ms) => { root.move-imported-audio(id, ms); }

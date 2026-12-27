@@ -141,6 +141,10 @@ impl Selection {
             match row.kind { Kind::Group { enabled, .. } => Some(!enabled), _ => None }
         })).collect()
     }
+
+    pub fn stream_indices(&self) -> &[u32] {
+        &self.indices
+    }
 }
 
 pub(crate) fn source_label(source: &str) -> String {

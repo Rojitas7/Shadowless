@@ -136,15 +136,68 @@ struct Mpv {
 }
 
 thread_local! {
-    /// Active Compose session snapshot for `main.rs` export dispatch (`build_export_plan`).
-    static ACTIVE_COMPOSITION: RefCell<(AudioComposition, Vec<(usize, f32)>)> =
-        RefCell::new((AudioComposition::new(), Vec::new()));
+    /// Active Compose session snapshot for `main.rs` export dispatch (`build_export_plan`):
+    /// `(composition, recorded_gains, effective_master_gain)`.
+    static ACTIVE_COMPOSITION: RefCell<(AudioComposition, Vec<(usize, f32)>, f32)> =
+        RefCell::new((AudioComposition::new(), Vec::new(), 1.0));
+    /// Active SharedMixer export gain snapshot `(master_tenths_db, per_ordinal_track_dbs, limiter)`
+    /// applied to Quick Editor Trim exports so `track * master` matches live mpv playback.
+    static ACTIVE_MIXER_EXPORT: RefCell<Option<(i16, Vec<Option<i16>>, bool)>> =
+        RefCell::new(None);
     /// UI-thread hook invoked when `dialogs::pick_audio` returns a chosen file path.
     static IMPORT_AUDIO_HOOK: RefCell<Option<Box<dyn Fn(&MainWindow, String)>>> =
         RefCell::new(None);
     /// UI-thread hook invoked when a background full-mix preview WAV finishes rendering.
     static PREVIEW_WAV_HOOK: RefCell<Option<Box<dyn Fn(&MainWindow, u64, Result<PathBuf, String>)>>> =
         RefCell::new(None);
+}
+
+/// Apply the active Quick Editor `SharedMixer` gains (multiplicative `track * master` in dB)
+/// and mute states to a `Command::Trim` export's track list and `ExportOptions`.
+pub(crate) fn apply_shared_mixer_to_export(
+    tracks: Option<Vec<u32>>,
+    mut options: shadowless_client::ExportOptions,
+    all_stream_indices: &[u32],
+) -> (Option<Vec<u32>>, shadowless_client::ExportOptions) {
+    let snapshot = ACTIVE_MIXER_EXPORT.with(|cell| cell.borrow().clone());
+    let Some((master_db, track_dbs, limiter)) = snapshot else {
+        return (tracks, options);
+    };
+    if all_stream_indices.is_empty() || track_dbs.len() != all_stream_indices.len() {
+        return (tracks, options);
+    }
+    let mut kept_indices = Vec::new();
+    let mut kept_dbs = Vec::new();
+    for (ord, &stream_index) in all_stream_indices.iter().enumerate() {
+        let already_selected = tracks
+            .as_ref()
+            .is_none_or(|list| list.contains(&stream_index));
+        if !already_selected {
+            continue;
+        }
+        if let Some(db) = track_dbs[ord] {
+            kept_indices.push(stream_index);
+            kept_dbs.push(db);
+        }
+    }
+    if kept_indices.len() < 2 {
+        options.merge_audio = false;
+    }
+    if kept_indices.is_empty() {
+        options.master_gain_tenths_db = 0;
+        options.track_gain_tenths_db.clear();
+        options.limiter = false;
+    } else {
+        options.master_gain_tenths_db = master_db;
+        options.track_gain_tenths_db = if kept_dbs.iter().any(|&db| db != 0) {
+            kept_dbs
+        } else {
+            Vec::new()
+        };
+        options.limiter = limiter;
+    }
+    let final_tracks = (kept_indices.len() != all_stream_indices.len()).then_some(kept_indices);
+    (final_tracks, options)
 }
 
 /// Build an FFmpeg export plan via `crates/media::composition::build_export_plan` when
@@ -159,10 +212,11 @@ pub(crate) fn active_composition_export_plan(
 ) -> Option<Result<FfmpegExportPlan, String>> {
     ACTIVE_COMPOSITION.with(|cell| {
         let guard = cell.borrow();
-        let (comp, gains) = &*guard;
+        let (comp, gains, master_gain) = &*guard;
         if comp.is_empty() {
             return None;
         }
+        let scaled = comp.scaled_by_master(*master_gain);
         let req = CompositionExportRequest {
             source_video: source_video.to_path_buf(),
             output_path: output_path.to_path_buf(),
@@ -171,7 +225,7 @@ pub(crate) fn active_composition_export_plan(
             recorded_streams: gains.clone(),
             allow_video_stream_copy,
         };
-        Some(build_export_plan(&comp, &req).map_err(|e| format!("{e:?}")))
+        Some(build_export_plan(&scaled, &req).map_err(|e| format!("{e:?}")))
     })
 }
 /// Diagnostics must not carry personal paths: clip name only, and $HOME hidden in mpv's own messages.
@@ -644,10 +698,46 @@ fn sync_shared_mixer_ui(ui: &MainWindow, mixer: &SharedMixer) {
             stream_ordinal: r.stream_ordinal,
         })
         .collect::<Vec<_>>();
-    ui.set_shared_mixer_rows(ModelRc::new(VecModel::from(rows)));
+    // Update the existing VecModel in-place whenever row IDs match so Slint never
+    // tears down active AccentSlider TouchAreas mid-drag.
+    let current = ui.get_shared_mixer_rows();
+    let same_layout = current.row_count() == rows.len()
+        && rows
+            .iter()
+            .enumerate()
+            .all(|(i, r)| current.row_data(i).is_some_and(|c| c.id == r.id));
+    if same_layout {
+        if let Some(model) = current.as_any().downcast_ref::<VecModel<SharedMixerRow>>() {
+            for (i, row) in rows.into_iter().enumerate() {
+                if current.row_data(i).as_ref() != Some(&row) {
+                    model.set_row_data(i, row);
+                }
+            }
+        } else {
+            ui.set_shared_mixer_rows(ModelRc::new(VecModel::from(rows)));
+        }
+    } else {
+        ui.set_shared_mixer_rows(ModelRc::new(VecModel::from(rows)));
+    }
     ui.set_shared_mixer_master_volume(mixer.master_volume);
     ui.set_shared_mixer_master_muted(mixer.master_muted);
     ui.set_shared_mixer_limiter_active(mixer.needs_limiter());
+}
+
+fn sync_active_export_snapshots(comp: &AudioComposition, mixer: Option<&SharedMixer>, track_count: usize) {
+    let gains: Vec<(usize, f32)> = (0..track_count)
+        .map(|ord| {
+            let g = mixer.map_or(1.0, |m| m.effective_stream_gain(ord));
+            (ord, g)
+        })
+        .collect();
+    let master_gain = mixer.map_or(1.0, SharedMixer::effective_master_gain);
+    ACTIVE_COMPOSITION.with(|cell| {
+        *cell.borrow_mut() = (comp.clone(), gains, master_gain);
+    });
+    ACTIVE_MIXER_EXPORT.with(|cell| {
+        *cell.borrow_mut() = mixer.map(|m| m.export_db_gains(track_count));
+    });
 }
 
 fn sync_imported_audio_ui(ui: &MainWindow, comp: &AudioComposition, mixer: Option<&SharedMixer>, track_count: usize) {
@@ -676,17 +766,7 @@ fn sync_imported_audio_ui(ui: &MainWindow, comp: &AudioComposition, mixer: Optio
         })
         .collect::<Vec<_>>();
     ui.set_imported_audio(ModelRc::new(VecModel::from(rows)));
-
-    // Keep ACTIVE_COMPOSITION snapshot updated for export (`build_export_plan`).
-    let gains: Vec<(usize, f32)> = (0..track_count)
-        .map(|ord| {
-            let g = mixer.map_or(1.0, |m| m.effective_stream_gain(ord));
-            (ord, g)
-        })
-        .collect();
-    ACTIVE_COMPOSITION.with(|cell| {
-        *cell.borrow_mut() = (comp.clone(), gains);
-    });
+    sync_active_export_snapshots(comp, mixer, track_count);
 }
 
 /// Probe an imported audio file's duration in milliseconds via `ffprobe` (best-effort).
@@ -795,10 +875,11 @@ unsafe fn apply_shared_route(m: &mut Mpv, ui: Option<&MainWindow>) {
         .collect();
 
     if !m.file.is_empty() {
-        let hash = composition_preview_hash(&m.composition, Path::new(&m.file), dur_ms, &recorded_gains);
+        let scaled_comp = m.composition.scaled_by_master(mixer.effective_master_gain());
+        let hash = composition_preview_hash(&scaled_comp, Path::new(&m.file), dur_ms, &recorded_gains);
         let next_wav = preview_wav_path_for_hash(hash);
         if let Some(args) = build_full_mix_preview_wav_plan(
-            &m.composition,
+            &scaled_comp,
             Path::new(&m.file),
             dur_ms,
             &recorded_gains,
@@ -1080,7 +1161,7 @@ pub fn attach(ui: &MainWindow, clips_dir: Option<PathBuf>, core: Option<PathBuf>
                 sync_imported_audio_ui(&u, &m.composition, None, 0);
                 u.window().request_redraw();
             } else {
-                ACTIVE_COMPOSITION.with(|cell| *cell.borrow_mut() = (AudioComposition::new(), Vec::new()));
+                sync_active_export_snapshots(&AudioComposition::new(), None, 0);
             }
         });
     }
@@ -1200,19 +1281,31 @@ pub fn attach(ui: &MainWindow, clips_dir: Option<PathBuf>, core: Option<PathBuf>
             });
         }
         let debounce = Rc::new(slint::Timer::default());
+        let route_pending = Rc::new(Cell::new(false));
         let schedule_route = {
-            let (mpv, debounce, w) = (mpv.clone(), debounce.clone(), ui.as_weak());
+            let (mpv, debounce, route_pending, w) = (mpv.clone(), debounce.clone(), route_pending.clone(), ui.as_weak());
             Rc::new(move || {
-                let (mpv, w) = (mpv.clone(), w.clone());
-                debounce.start(slint::TimerMode::SingleShot, Duration::from_millis(300), move || unsafe {
+                route_pending.set(true);
+                let (mpv, route_pending, w) = (mpv.clone(), route_pending.clone(), w.clone());
+                debounce.start(slint::TimerMode::SingleShot, Duration::from_millis(160), move || unsafe {
+                    route_pending.set(false);
                     let u = w.upgrade();
                     apply_shared_route(&mut mpv.borrow_mut(), u.as_ref());
                 });
             })
         };
+        let apply_route_now = {
+            let (mpv, debounce, route_pending, w) = (mpv.clone(), debounce.clone(), route_pending.clone(), ui.as_weak());
+            Rc::new(move || unsafe {
+                debounce.stop();
+                route_pending.set(false);
+                let u = w.upgrade();
+                apply_shared_route(&mut mpv.borrow_mut(), u.as_ref());
+            })
+        };
         let commit_mixer = {
-            let (mpv, w, schedule_route) = (mpv.clone(), ui.as_weak(), schedule_route.clone());
-            Rc::new(move |apply: bool, edit: &dyn Fn(&mut SharedMixer)| {
+            let (mpv, w, schedule_route, apply_route_now) = (mpv.clone(), ui.as_weak(), schedule_route.clone(), apply_route_now.clone());
+            Rc::new(move |apply: bool, immediate: bool, edit: &dyn Fn(&mut SharedMixer)| {
                 let Some(u) = w.upgrade() else { return };
                 let mut m = mpv.borrow_mut();
                 let Some(mixer) = m.shared_mixer.as_mut() else { return };
@@ -1224,18 +1317,51 @@ pub fn attach(ui: &MainWindow, clips_dir: Option<PathBuf>, core: Option<PathBuf>
                 let track_count = m.shared_track_ids.len();
                 let comp = m.composition.clone();
                 m.shared_prefs.insert(file, (rev, prefs));
-                sync_imported_audio_ui(&u, &comp, m.shared_mixer.as_ref(), track_count);
+                sync_active_export_snapshots(&comp, m.shared_mixer.as_ref(), track_count);
                 drop(m);
                 if apply {
-                    schedule_route();
+                    if immediate {
+                        apply_route_now();
+                    } else {
+                        schedule_route();
+                    }
                 }
             })
         };
-        { let c = commit_mixer.clone(); ui.on_shared_mixer_toggle_expand(move |i| c(false, &|m| m.toggle_row_expand(i as usize))); }
-        { let c = commit_mixer.clone(); ui.on_shared_mixer_toggle_mute(move |i| c(true, &|m| m.toggle_row_mute(i as usize))); }
-        { let c = commit_mixer.clone(); ui.on_shared_mixer_set_volume(move |i, v| c(true, &|m| m.set_row_volume(i as usize, v))); }
-        { let c = commit_mixer.clone(); ui.on_shared_mixer_toggle_master_mute(move || c(true, &|m| m.toggle_master_mute())); }
-        { let c = commit_mixer.clone(); ui.on_shared_mixer_set_master_volume(move |v| c(true, &|m| m.set_master_volume(v))); }
+        { let c = commit_mixer.clone(); ui.on_shared_mixer_toggle_expand(move |i| c(false, false, &|m| m.toggle_row_expand(i as usize))); }
+        { let c = commit_mixer.clone(); ui.on_shared_mixer_toggle_mute(move |i| c(true, true, &|m| m.toggle_row_mute(i as usize))); }
+        { let c = commit_mixer.clone(); ui.on_shared_mixer_set_volume(move |i, v| c(true, false, &|m| m.set_row_volume(i as usize, v))); }
+        { let c = commit_mixer.clone(); ui.on_shared_mixer_toggle_master_mute(move || c(true, true, &|m| m.toggle_master_mute())); }
+        { let c = commit_mixer.clone(); ui.on_shared_mixer_set_master_volume(move |v| c(true, false, &|m| m.set_master_volume(v))); }
+        {
+            let (route_pending, apply_route_now) = (route_pending.clone(), apply_route_now.clone());
+            ui.on_shared_mixer_commit(move || {
+                if route_pending.get() {
+                    apply_route_now();
+                }
+            });
+        }
+        {
+            let (mpv, w, apply_route_now) = (mpv.clone(), ui.as_weak(), apply_route_now.clone());
+            ui.on_shared_mixer_reset(move || {
+                let Some(u) = w.upgrade() else { return };
+                let mut m = mpv.borrow_mut();
+                m.composition.reset_levels();
+                let track_count = m.shared_track_ids.len();
+                if let Some(mixer) = m.shared_mixer.as_mut() {
+                    mixer.reset();
+                    sync_shared_mixer_ui(&u, mixer);
+                    let prefs = mixer.snapshot_prefs();
+                    let file = m.file.clone();
+                    let rev = m.clip_revision;
+                    m.shared_prefs.insert(file, (rev, prefs));
+                }
+                let comp = m.composition.clone();
+                sync_imported_audio_ui(&u, &comp, m.shared_mixer.as_ref(), track_count);
+                drop(m);
+                apply_route_now();
+            });
+        }
 
         // 0.4.1 Quick Editor Compose callbacks (non-destructive imported audio + debounced mpv sync)
         {

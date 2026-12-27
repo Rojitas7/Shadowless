@@ -73,6 +73,8 @@ export component EditorPage inherits Rectangle {
     callback mixer-set-volume(int, float);
     callback mixer-toggle-master-mute();
     callback mixer-set-master-volume(float);
+    callback mixer-commit();
+    callback mixer-reset();
     // Trim is the default mode; Compose is optional.
     in-out property <bool> compose-mode: false;
     in-out property <bool> show-media-lane: true;
@@ -304,6 +306,8 @@ export component EditorPage inherits Rectangle {
                     set-volume(i, v) => { root.mixer-set-volume(i, v); }
                     toggle-master-mute() => { root.mixer-toggle-master-mute(); }
                     set-master-volume(v) => { root.mixer-set-master-volume(v); }
+                    commit-mixer() => { root.mixer-commit(); }
+                    reset-mixer() => { root.mixer-reset(); }
                 }
             }
             // ===== full-width timeline (Trim default; Compose adds imported audio lane below video) =====

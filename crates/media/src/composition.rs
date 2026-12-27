@@ -168,6 +168,29 @@ impl AudioComposition {
         let idx = self.items.iter().position(|i| i.id == id)?;
         Some(self.items.remove(idx))
     }
+
+    /// Reset volume (100%) and mute (off) on every imported audio item.
+    pub fn reset_levels(&mut self) {
+        for item in &mut self.items {
+            item.volume = 1.0;
+            item.muted = false;
+        }
+    }
+
+    /// Return a copy with every imported item's gain scaled by `master_gain`
+    /// (`0.0` mutes all items), preserving the original items' slider values.
+    pub fn scaled_by_master(&self, master_gain: f32) -> Self {
+        let g = if master_gain.is_finite() { master_gain.max(0.0) } else { 1.0 };
+        let mut out = self.clone();
+        for item in &mut out.items {
+            if g <= 0.0001 {
+                item.muted = true;
+            } else {
+                item.volume *= g;
+            }
+        }
+        out
+    }
 }
 
 /// Request parameters for building a non-destructive FFmpeg export plan.
@@ -703,5 +726,25 @@ mod tests {
         assert!(fg.contains("[0:a:2]volume=1.2500[rec1]"));
         assert!(fg.contains("[1:a:0]adelay=15000|15000[imp0]"));
         assert!(fg.contains("amix=inputs=3:duration=first:dropout_transition=0:normalize=0,alimiter=limit=0.95"));
+    }
+
+    #[test]
+    fn scaled_by_master_multiplies_imported_items_and_reset_levels_restores_unity() {
+        let mut comp = AudioComposition::new();
+        let id = comp.add(ImportedAudioItem::new("/sfx/a.wav", 0)).unwrap();
+        comp.set_volume(id, 1.2);
+        let scaled = comp.scaled_by_master(0.5);
+        assert!((scaled.items()[0].volume - 0.6).abs() < 1e-5);
+        assert!(!scaled.items()[0].muted);
+        // Original item slider remains unchanged.
+        assert!((comp.items()[0].volume - 1.2).abs() < 1e-5);
+
+        let muted = comp.scaled_by_master(0.0);
+        assert!(muted.items()[0].muted);
+
+        comp.set_muted(id, true);
+        comp.reset_levels();
+        assert!((comp.items()[0].volume - 1.0).abs() < 1e-5);
+        assert!(!comp.items()[0].muted);
     }
 }

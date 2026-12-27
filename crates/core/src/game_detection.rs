@@ -18,6 +18,8 @@ struct Inner {
     window: Box<dyn ActiveWindowAdapter + Send + Sync>,
     provider: Box<dyn ProcessFactProvider + Send + Sync>,
     started: Instant,
+    /// Last recognised game kept across Alt+Tab while its PID (and `start_time`) remains alive.
+    sticky: Option<(GameIdentity, Option<u64>)>,
 }
 
 /// Thread-safe game detection handle shared between Core IPC, clip filing, and presence.
@@ -55,6 +57,7 @@ impl SharedGameDetector {
                 window,
                 provider,
                 started: Instant::now(),
+                sticky: None,
             })),
         }
     }
@@ -71,11 +74,16 @@ impl SharedGameDetector {
                 window,
                 provider,
                 started: Instant::now(),
+                sticky: None,
             })),
         }
     }
 
     /// Resolve the current capture/active `GameIdentity`.
+    /// Keeps the last recognised game across Alt+Tab while its PID remains alive
+    /// (verified against `start_time` when available to guard against PID reuse),
+    /// switching immediately when another recognised game gains focus and clearing
+    /// once the process exits.
     pub fn detect_identity(&self) -> GameIdentity {
         let Ok(mut guard) = self.inner.lock() else {
             return GameIdentity::desktop(None, None, false);
@@ -83,10 +91,46 @@ impl SharedGameDetector {
         let now_ms = guard.started.elapsed().as_millis() as u64;
         let win = guard.window.active_window();
         let Inner {
-            service, provider, ..
+            service,
+            provider,
+            sticky,
+            ..
         } = &mut *guard;
         let ctx = service.tick(provider.as_ref(), win.as_ref(), &[], now_ms);
-        ctx.capture_identity
+        let candidate = ctx.capture_identity;
+
+        if !candidate.is_desktop() && candidate.confidence >= Confidence::Medium {
+            let start_time = candidate
+                .capture_context
+                .pid
+                .and_then(|pid| provider.read_process_facts(pid))
+                .and_then(|facts| facts.start_time);
+            *sticky = Some((candidate.clone(), start_time));
+            return candidate;
+        }
+
+        if let Some((latched, expected_start)) = sticky.as_ref() {
+            let still_same_process = latched.capture_context.pid.is_some_and(|pid| {
+                if !provider.is_pid_alive(pid) {
+                    return false;
+                }
+                match expected_start {
+                    Some(st) => provider
+                        .read_process_facts(pid)
+                        .and_then(|f| f.start_time)
+                        == Some(*st),
+                    None => true,
+                }
+            });
+            if still_same_process {
+                let mut kept = latched.clone();
+                kept.capture_context.active_window = false;
+                return kept;
+            }
+            *sticky = None;
+        }
+
+        candidate
     }
 
     /// Convenience helper for per-game clip folder naming and presence.
@@ -115,6 +159,7 @@ impl SharedGameDetector {
             guard.service.resolver.overrides.retain(|o| o.id != rule.id);
             guard.service.resolver.overrides.insert(0, rule);
             guard.service.cache = shadowless_game_identity::cache::IdentityCache::default();
+            guard.sticky = None;
         }
     }
 
@@ -122,6 +167,7 @@ impl SharedGameDetector {
         if let Ok(mut guard) = self.inner.lock() {
             guard.service.resolver.overrides.clear();
             guard.service.cache = shadowless_game_identity::cache::IdentityCache::default();
+            guard.sticky = None;
         }
     }
 }
@@ -209,5 +255,150 @@ mod tests {
 
         det.clear_manual_overrides();
         assert_eq!(det.detect_display_name().as_deref(), Some("Counter-Strike 2"));
+    }
+
+    struct DynamicEnv {
+        active: Arc<Mutex<Option<ActiveWindowInfo>>>,
+        procs: Arc<Mutex<std::collections::HashMap<u32, ProcessFacts>>>,
+    }
+
+    struct DynamicWindow(Arc<Mutex<Option<ActiveWindowInfo>>>);
+    impl ActiveWindowAdapter for DynamicWindow {
+        fn adapter_name(&self) -> &'static str {
+            "dynamic-test"
+        }
+        fn active_window(&self) -> Option<ActiveWindowInfo> {
+            self.0.lock().unwrap().clone()
+        }
+    }
+
+    struct DynamicProvider(Arc<Mutex<std::collections::HashMap<u32, ProcessFacts>>>);
+    impl ProcessFactProvider for DynamicProvider {
+        fn read_process_facts(&self, pid: u32) -> Option<ProcessFacts> {
+            self.0.lock().unwrap().get(&pid).cloned()
+        }
+        fn is_pid_alive(&self, pid: u32) -> bool {
+            self.0.lock().unwrap().contains_key(&pid)
+        }
+    }
+
+    #[test]
+    fn sticky_game_survives_alt_tab_switches_to_new_game_and_clears_on_process_exit() {
+        let mut resolver = Resolver::default();
+        resolver.steam_titles.insert(730, "Counter-Strike 2".into());
+        resolver.steam_titles.insert(1245620, "Elden Ring".into());
+        resolver.catalog = OfflineCatalog::from_json_bytes(
+            br#"{"games":[{"n":"Dolphin","e":["dolphin.exe"]}]}"#,
+        )
+        .unwrap();
+
+        let env = DynamicEnv {
+            active: Arc::new(Mutex::new(None)),
+            procs: Arc::new(Mutex::new(std::collections::HashMap::new())),
+        };
+        let det = SharedGameDetector::with_adapters(
+            resolver,
+            Box::new(DynamicWindow(env.active.clone())),
+            Box::new(DynamicProvider(env.procs.clone())),
+        );
+
+        // 1. KDE Dolphin alone must return None.
+        let dolphin = ProcessFacts {
+            pid: 100,
+            start_time: Some(1),
+            exe_name: Some("dolphin".into()),
+            exe_path: Some("/usr/bin/dolphin".into()),
+            window_class: Some("org.kde.dolphin".into()),
+            ..Default::default()
+        };
+        env.procs.lock().unwrap().insert(100, dolphin);
+        *env.active.lock().unwrap() = Some(ActiveWindowInfo {
+            pid: Some(100),
+            address: None,
+            class: Some("org.kde.dolphin".into()),
+            title: Some("Videos — Dolphin".into()),
+        });
+        assert_eq!(det.detect_display_name(), None);
+
+        // 2. Focus Game A (CS2) -> detected.
+        let mut cs2_env = std::collections::BTreeMap::new();
+        cs2_env.insert("SteamAppId".into(), "730".into());
+        env.procs.lock().unwrap().insert(
+            200,
+            ProcessFacts {
+                pid: 200,
+                start_time: Some(20),
+                exe_name: Some("cs2".into()),
+                env: cs2_env,
+                ..Default::default()
+            },
+        );
+        *env.active.lock().unwrap() = Some(ActiveWindowInfo {
+            pid: Some(200),
+            address: None,
+            class: Some("cs2".into()),
+            title: Some("Counter-Strike 2".into()),
+        });
+        assert_eq!(det.detect_display_name().as_deref(), Some("Counter-Strike 2"));
+
+        // 3. Alt+Tab to KDE Dolphin while CS2 PID 200 is still alive -> stays CS2!
+        *env.active.lock().unwrap() = Some(ActiveWindowInfo {
+            pid: Some(100),
+            address: None,
+            class: Some("org.kde.dolphin".into()),
+            title: Some("Videos — Dolphin".into()),
+        });
+        let kept = det.detect_identity();
+        assert_eq!(kept.display_name, "Counter-Strike 2");
+        assert!(!kept.capture_context.active_window);
+
+        // 4. Focus Game B (Elden Ring) -> switches immediately.
+        let mut er_env = std::collections::BTreeMap::new();
+        er_env.insert("SteamAppId".into(), "1245620".into());
+        env.procs.lock().unwrap().insert(
+            300,
+            ProcessFacts {
+                pid: 300,
+                start_time: Some(30),
+                exe_name: Some("eldenring.exe".into()),
+                env: er_env,
+                ..Default::default()
+            },
+        );
+        *env.active.lock().unwrap() = Some(ActiveWindowInfo {
+            pid: Some(300),
+            address: None,
+            class: Some("steam_app_1245620".into()),
+            title: Some("ELDEN RING".into()),
+        });
+        assert_eq!(det.detect_display_name().as_deref(), Some("Elden Ring"));
+
+        // 5. Alt+Tab to Desktop (no focused window) while Elden Ring alive -> stays Elden Ring.
+        *env.active.lock().unwrap() = None;
+        assert_eq!(det.detect_display_name().as_deref(), Some("Elden Ring"));
+
+        // 6. PID 300 reused by another process (different start_time) -> clears immediately!
+        env.procs.lock().unwrap().insert(
+            300,
+            ProcessFacts {
+                pid: 300,
+                start_time: Some(999),
+                exe_name: Some("discord".into()),
+                ..Default::default()
+            },
+        );
+        assert_eq!(det.detect_display_name(), None);
+
+        // 7. Re-latch Game A, then kill its PID -> clears to None.
+        *env.active.lock().unwrap() = Some(ActiveWindowInfo {
+            pid: Some(200),
+            address: None,
+            class: Some("cs2".into()),
+            title: Some("Counter-Strike 2".into()),
+        });
+        assert_eq!(det.detect_display_name().as_deref(), Some("Counter-Strike 2"));
+        *env.active.lock().unwrap() = None;
+        env.procs.lock().unwrap().remove(&200);
+        assert_eq!(det.detect_display_name(), None);
     }
 }
