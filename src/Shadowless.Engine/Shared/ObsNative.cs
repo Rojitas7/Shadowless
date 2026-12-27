@@ -224,6 +224,12 @@ internal static partial class ObsNative
         long value);
 
     [DllImport(Library, CallingConvention = CallingConvention.Cdecl)]
+    internal static extern void obs_data_set_double(
+        nint data,
+        [MarshalAs(UnmanagedType.LPUTF8Str)] string name,
+        double value);
+
+    [DllImport(Library, CallingConvention = CallingConvention.Cdecl)]
     internal static extern void obs_data_set_bool(
         nint data,
         [MarshalAs(UnmanagedType.LPUTF8Str)] string name,

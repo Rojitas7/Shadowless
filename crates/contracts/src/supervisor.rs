@@ -623,6 +623,7 @@ impl<B: CaptureBackend> Worker<B> {
         let changed = requested.changed_keys(&session);
         if changed.iter().all(|key| !matches!(*key,
             "system_gain" | "system_mute" | "mic_gain" | "mic_mute" | "mic_boost_db" |
+            "mic_noise_suppression" | "mic_auto_sensitivity" | "mic_sensitivity_db" |
             "game_gain" | "game_mute" | "music_gain" | "music_mute" |
             "output_device" | "input_device" | "audio_rules" | "audio_app_choices" | "app_audio_disabled"
         )) {
@@ -645,7 +646,8 @@ impl<B: CaptureBackend> Worker<B> {
             }
         }
         replace_live!(live_levels, levels.system_gain, levels.system_mute, levels.mic_gain,
-            levels.mic_mute, levels.mic_boost_db);
+            levels.mic_mute, levels.mic_boost_db,
+            levels.mic_noise_suppression, levels.mic_auto_sensitivity, levels.mic_sensitivity_db);
         if caps.engine_info.is_some() {
             replace_live!(live_levels, levels.game_gain, levels.game_mute, levels.music_gain, levels.music_mute);
         }

@@ -82,7 +82,7 @@ public sealed partial class ObsReplayEngine : IDisposable
     private static nint _obsLibrary;
     private static bool _contextOwned;
 
-    private readonly Config _config;
+    private Config _config;
     private readonly bool _windowsGraphicsCaptureReady;
     private readonly object _saveGate = new();
     private readonly ObsNative.SignalCallback _savedCallback;
@@ -91,6 +91,9 @@ public sealed partial class ObsReplayEngine : IDisposable
     private readonly List<nint> _audioSources = [];
     private nint _systemAudioSource;
     private nint _microphoneSource;
+    private nint _micNoiseSuppressFilter;
+    private nint _micNoiseGateFilter;
+    private nint _micFilterOwner;
     private string _systemAudioDeviceId = "";
     private string _microphoneDeviceId = "";
     private readonly List<nint> _audioEncoders = [];
@@ -1345,6 +1348,7 @@ public sealed partial class ObsReplayEngine : IDisposable
             _audioSources.Add(microphone);
             _microphoneSource = microphone;
             _microphoneDeviceId = deviceId;
+            ApplyMicrophoneFilters();
             ObsNative.obs_set_output_source(2, microphone);
         }
 
@@ -1600,6 +1604,8 @@ public sealed partial class ObsReplayEngine : IDisposable
         ObsNative.obs_set_output_source(channel, replacement);
         if (source != 0)
         {
+            if (source == _microphoneSource)
+                DetachMicrophoneFilters();
             _audioSources.Remove(source);
             ObsNative.obs_source_remove(source);
             ObsNative.obs_source_release(source);
@@ -1640,6 +1646,158 @@ public sealed partial class ObsReplayEngine : IDisposable
             ObsNative.obs_source_set_volume(
                 _microphoneSource,
                 MicrophoneGain);
+            ApplyMicrophoneFilters();
+        }
+        else
+        {
+            DetachMicrophoneFilters();
+        }
+    }
+
+    internal void UpdateAudioControls(
+        int? systemVolume, bool? systemMuted,
+        int? micVolume, bool? micMuted, int? micBoostDb,
+        string? micNoiseSuppression, bool? micAutoSensitivity, int? micSensitivityDb)
+    {
+        _config = _config with
+        {
+            SystemAudioVolume = systemVolume.HasValue ? Math.Clamp(systemVolume.Value, 0, 100) : _config.SystemAudioVolume,
+            SystemAudioMuted = systemMuted ?? _config.SystemAudioMuted,
+            MicrophoneVolume = micVolume.HasValue ? Math.Clamp(micVolume.Value, 0, 100) : _config.MicrophoneVolume,
+            MicrophoneMuted = micMuted ?? _config.MicrophoneMuted,
+            MicrophoneBoostDb = micBoostDb.HasValue ? Math.Clamp(micBoostDb.Value, 0, 20) : _config.MicrophoneBoostDb,
+            MicrophoneNoiseSuppression = micNoiseSuppression is "off" or "standard" or "rnnoise"
+                ? micNoiseSuppression : _config.MicrophoneNoiseSuppression,
+            MicrophoneAutoSensitivity = micAutoSensitivity ?? _config.MicrophoneAutoSensitivity,
+            MicrophoneSensitivityDb = micSensitivityDb.HasValue
+                ? Math.Clamp(micSensitivityDb.Value, -60, 0) : _config.MicrophoneSensitivityDb,
+        };
+        ApplyAudioLevels();
+    }
+
+    private void DetachMicrophoneFilters()
+    {
+        nint owner = _micFilterOwner != 0 ? _micFilterOwner : _microphoneSource;
+        if (_micNoiseSuppressFilter != 0)
+        {
+            if (owner != 0)
+                ObsNative.obs_source_filter_remove(owner, _micNoiseSuppressFilter);
+            ObsNative.obs_source_release(_micNoiseSuppressFilter);
+            _micNoiseSuppressFilter = 0;
+        }
+        if (_micNoiseGateFilter != 0)
+        {
+            if (owner != 0)
+                ObsNative.obs_source_filter_remove(owner, _micNoiseGateFilter);
+            ObsNative.obs_source_release(_micNoiseGateFilter);
+            _micNoiseGateFilter = 0;
+        }
+        _micFilterOwner = 0;
+    }
+
+    // Reuses OBS's built-in obs-filters.dll (noise_suppress_filter with Speex/RNNoise + noise_gate_filter).
+    private void ApplyMicrophoneFilters()
+    {
+        if (_microphoneSource == 0)
+        {
+            DetachMicrophoneFilters();
+            return;
+        }
+        if (_micFilterOwner != 0 && _micFilterOwner != _microphoneSource)
+            DetachMicrophoneFilters();
+
+        string ns = _config.MicrophoneNoiseSuppression;
+        if (ns is "standard" or "rnnoise")
+        {
+            nint s = ObsNative.obs_data_create();
+            if (s != 0)
+            {
+                try
+                {
+                    ObsNative.obs_data_set_string(s, "method", ns == "rnnoise" ? "rnnoise" : "speex");
+                    if (ns == "standard")
+                        ObsNative.obs_data_set_int(s, "suppress_level", -30);
+                    if (_micNoiseSuppressFilter == 0)
+                    {
+                        nint f = ObsNative.obs_source_create(
+                            "noise_suppress_filter", "Shadowless Mic Noise Suppression", s, 0);
+                        if (f != 0)
+                        {
+                            ObsNative.obs_source_filter_add(_microphoneSource, f);
+                            _micNoiseSuppressFilter = f;
+                            _micFilterOwner = _microphoneSource;
+                        }
+                        else
+                        {
+                            Log.Write("OBS noise_suppress_filter unavailable in obs-filters.dll.");
+                        }
+                    }
+                    else
+                    {
+                        ObsNative.obs_source_update(_micNoiseSuppressFilter, s);
+                    }
+                }
+                finally
+                {
+                    ObsNative.obs_data_release(s);
+                }
+            }
+        }
+        else if (_micNoiseSuppressFilter != 0)
+        {
+            ObsNative.obs_source_filter_remove(_microphoneSource, _micNoiseSuppressFilter);
+            ObsNative.obs_source_release(_micNoiseSuppressFilter);
+            _micNoiseSuppressFilter = 0;
+        }
+
+        bool gateOn = _config.MicrophoneAutoSensitivity || _config.MicrophoneSensitivityDb > -60;
+        if (gateOn)
+        {
+            double openDb = _config.MicrophoneAutoSensitivity
+                ? (ns == "rnnoise" ? -48.0 : -42.0)
+                : _config.MicrophoneSensitivityDb;
+            double closeDb = Math.Max(-96.0, openDb - 6.0);
+            nint g = ObsNative.obs_data_create();
+            if (g != 0)
+            {
+                try
+                {
+                    ObsNative.obs_data_set_double(g, "open_threshold", openDb);
+                    ObsNative.obs_data_set_double(g, "close_threshold", closeDb);
+                    ObsNative.obs_data_set_int(g, "attack_time", 15);
+                    ObsNative.obs_data_set_int(g, "hold_time", 200);
+                    ObsNative.obs_data_set_int(g, "release_time", 150);
+                    if (_micNoiseGateFilter == 0)
+                    {
+                        nint f = ObsNative.obs_source_create(
+                            "noise_gate_filter", "Shadowless Mic Noise Gate", g, 0);
+                        if (f != 0)
+                        {
+                            ObsNative.obs_source_filter_add(_microphoneSource, f);
+                            _micNoiseGateFilter = f;
+                            _micFilterOwner = _microphoneSource;
+                        }
+                        else
+                        {
+                            Log.Write("OBS noise_gate_filter unavailable in obs-filters.dll.");
+                        }
+                    }
+                    else
+                    {
+                        ObsNative.obs_source_update(_micNoiseGateFilter, g);
+                    }
+                }
+                finally
+                {
+                    ObsNative.obs_data_release(g);
+                }
+            }
+        }
+        else if (_micNoiseGateFilter != 0)
+        {
+            ObsNative.obs_source_filter_remove(_microphoneSource, _micNoiseGateFilter);
+            ObsNative.obs_source_release(_micNoiseGateFilter);
+            _micNoiseGateFilter = 0;
         }
     }
 
@@ -3026,6 +3184,7 @@ public sealed partial class ObsReplayEngine : IDisposable
             _gameVideoOutputSource = 0;
         }
 
+        DetachMicrophoneFilters();
         if (_desktopVideoSource != 0)
             ObsNative.obs_source_remove(_desktopVideoSource);
         if (_gameVideoSource != 0)

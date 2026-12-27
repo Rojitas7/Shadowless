@@ -2,7 +2,7 @@
 use contracts::{
     planned_tracks, AppIdentity, AudioCapabilities, AudioConfig, AudioEntry, AudioEntryKind,
     AudioMeter, AudioMode, AudioPlan, AudioRouting, AudioTrack, BackendError, Capabilities,
-    EffectiveAudio, PlannedTrack, Range, TrackRole,
+    EffectiveAudio, MicNoiseSuppression, PlannedTrack, Range, TrackRole,
 };
 use serde_json::{json, Value};
 use shadowless_media::{CancellationToken, MediaService, StreamKind, ToolPaths};
@@ -86,6 +86,20 @@ pub(super) fn resolve(
     levels.system_gain.get_or_insert_with(|| level("systemAudioVolume", 100, 100));
     levels.mic_gain.get_or_insert_with(|| level("microphoneVolume", 100, 100));
     levels.mic_boost_db.get_or_insert_with(|| level("microphoneBoostDb", 0, 20));
+    levels.mic_noise_suppression.get_or_insert_with(|| {
+        launch["microphoneNoiseSuppression"]
+            .as_str()
+            .and_then(MicNoiseSuppression::parse)
+            .unwrap_or_default()
+    });
+    levels.mic_auto_sensitivity.get_or_insert_with(|| {
+        launch["microphoneAutoSensitivity"].as_bool().unwrap_or(true)
+    });
+    levels.mic_sensitivity_db.get_or_insert_with(|| {
+        launch["microphoneSensitivityDb"]
+            .as_i64()
+            .map_or(-45, |n| n.clamp(-60, 0) as i8)
+    });
     levels.system_mute.get_or_insert_with(|| launch["systemAudioMuted"] == true);
     levels.mic_mute.get_or_insert_with(|| launch["microphoneMuted"] == true);
     if caps.bitrate_kbps.is_some() {
@@ -334,6 +348,9 @@ fn controls(audio: &AudioConfig) -> Value {
         "microphoneVolume": audio.levels.mic_gain,
         "microphoneMuted": audio.levels.mic_mute,
         "microphoneBoostDb": audio.levels.mic_boost_db,
+        "microphoneNoiseSuppression": audio.levels.mic_noise_suppression.map(|v| v.as_str()),
+        "microphoneAutoSensitivity": audio.levels.mic_auto_sensitivity,
+        "microphoneSensitivityDb": audio.levels.mic_sensitivity_db,
     });
     settings.as_object_mut().unwrap().retain(|_, value| !value.is_null());
     settings

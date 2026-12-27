@@ -1,8 +1,8 @@
 use super::{escape, parse_flag, Settings, Snapshot, StagedSettings};
 use crate::legacy_migration_windows as windows;
 use contracts::{AppAudioChoice, AppAudioGroup, AppAudioPreferences, AppIdentity, AudioConfig,
-    AudioLevels, AudioMode, AudioPlan, AudioRouting, AudioRule, AudioTrack, GroupSet, Separation,
-    TrackRole, WindowsAudioRouting};
+    AudioLevels, AudioMode, AudioPlan, AudioRouting, AudioRule, AudioTrack, GroupSet,
+    MicNoiseSuppression, Separation, TrackRole, WindowsAudioRouting};
 #[cfg(test)]
 use contracts::SourceId;
 use serde_json::{json, Value};
@@ -13,6 +13,7 @@ pub(crate) const AUDIO_KEYS: &[&str] = &[
     "audio_mode", "audio_separate",
     "audio_routes", "audio_groups", "system_audio", "mic", "app_audio", "app_audio_disabled", "isolate_apps", "output_device",
     "input_device", "system_gain", "system_mute", "mic_gain", "mic_mute", "mic_boost_db",
+    "mic_noise_suppression", "mic_auto_sensitivity", "mic_sensitivity_db",
     "audio_codec", "audio_bitrate_kbps",
     "audio_routing", "audio_rules", "audio_app_choices", "game_gain", "game_mute", "music_gain", "music_mute",
     windows::ROUTING_KEY,
@@ -126,6 +127,17 @@ impl AudioPreferences {
                 self.levels.mic_boost_db = Some(value.parse::<u8>().ok().filter(|&n| n <= 20)
                     .ok_or("mic_boost_db must be 0..=20")?);
             }
+            "mic_noise_suppression" => {
+                self.levels.mic_noise_suppression = Some(MicNoiseSuppression::parse(value)
+                    .ok_or("mic_noise_suppression must be off, standard or rnnoise")?);
+            }
+            "mic_auto_sensitivity" => {
+                self.levels.mic_auto_sensitivity = Some(parse_flag(value)?);
+            }
+            "mic_sensitivity_db" => {
+                self.levels.mic_sensitivity_db = Some(value.parse::<i8>().ok().filter(|&n| (-60..=0).contains(&n))
+                    .ok_or("mic_sensitivity_db must be -60..=0")?);
+            }
             "audio_codec" => {
                 self.codec = match value {
                     "auto" => None,
@@ -186,6 +198,7 @@ impl AudioPreferences {
             ("system_audio", self.system_enabled),
             ("system_mute", self.levels.system_mute),
             ("mic_mute", self.levels.mic_mute),
+            ("mic_auto_sensitivity", self.levels.mic_auto_sensitivity),
             ("game_mute", self.levels.game_mute),
             ("music_mute", self.levels.music_mute),
         ] {
@@ -204,6 +217,12 @@ impl AudioPreferences {
             if let Some(n) = value {
                 fields.push(format!("{key}={n}"));
             }
+        }
+        if let Some(ns) = self.levels.mic_noise_suppression {
+            fields.push(format!("mic_noise_suppression={}", ns.as_str()));
+        }
+        if let Some(db) = self.levels.mic_sensitivity_db {
+            fields.push(format!("mic_sensitivity_db={db}"));
         }
         if let Some(codec) = &self.codec {
             fields.push(format!("audio_codec={codec}"));

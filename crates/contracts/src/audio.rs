@@ -96,6 +96,41 @@ pub struct AudioMeter {
     pub peak: u16,
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum MicNoiseSuppression {
+    #[default]
+    Off,
+    Standard,
+    Rnnoise,
+}
+
+impl MicNoiseSuppression {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Off => "off",
+            Self::Standard => "standard",
+            Self::Rnnoise => "rnnoise",
+        }
+    }
+
+    pub fn parse(value: &str) -> Option<Self> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "off" => Some(Self::Off),
+            "standard" | "speex" => Some(Self::Standard),
+            "rnnoise" => Some(Self::Rnnoise),
+            _ => None,
+        }
+    }
+
+    pub fn code(self) -> u8 {
+        match self {
+            Self::Off => 0,
+            Self::Standard => 1,
+            Self::Rnnoise => 2,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct AudioLevels {
     pub system_gain: Option<u8>,
@@ -103,6 +138,9 @@ pub struct AudioLevels {
     pub mic_gain: Option<u8>,
     pub mic_mute: Option<bool>,
     pub mic_boost_db: Option<u8>,
+    pub mic_noise_suppression: Option<MicNoiseSuppression>,
+    pub mic_auto_sensitivity: Option<bool>,
+    pub mic_sensitivity_db: Option<i8>,
     pub game_gain: Option<u8>,
     pub game_mute: Option<bool>,
     pub music_gain: Option<u8>,
@@ -121,7 +159,8 @@ impl LiveGainRoles {
     pub fn supports(self, key: &str) -> bool {
         match key {
             "system_gain" | "system_mute" => self.system,
-            "mic_gain" | "mic_mute" | "mic_boost_db" => self.mic,
+            "mic_gain" | "mic_mute" | "mic_boost_db"
+            | "mic_noise_suppression" | "mic_auto_sensitivity" | "mic_sensitivity_db" => self.mic,
             "game_gain" | "game_mute" => self.game,
             "music_gain" | "music_mute" => self.music,
             _ => true,
@@ -388,6 +427,9 @@ impl AudioConfig {
             "mic_gain" => levels.mic_gain,
             "mic_mute" => levels.mic_mute,
             "mic_boost_db" => levels.mic_boost_db,
+            "mic_noise_suppression" => levels.mic_noise_suppression,
+            "mic_auto_sensitivity" => levels.mic_auto_sensitivity,
+            "mic_sensitivity_db" => levels.mic_sensitivity_db,
             "game_gain" => levels.game_gain,
             "game_mute" => levels.game_mute,
             "music_gain" => levels.music_gain,

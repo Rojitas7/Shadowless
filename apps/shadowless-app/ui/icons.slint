@@ -102,12 +102,11 @@ export component Ring inherits Rectangle {
         stroke: root.tint;
         stroke-width: root.thickness;
         stroke-line-cap: round;
-        MoveTo { x: root.rx(0deg); y: root.ry(0deg); }
+        // Two seamless round-capped arcs: 302.7°..105.9° (163.2°) and 151.4°..257.3° (105.9°)
+        MoveTo { x: root.rx(302.7deg); y: root.ry(302.7deg); }
         ArcTo { x: root.rx(105.9deg); y: root.ry(105.9deg); radius-x: 44; radius-y: 44; sweep: true; }
         MoveTo { x: root.rx(151.4deg); y: root.ry(151.4deg); }
         ArcTo { x: root.rx(257.3deg); y: root.ry(257.3deg); radius-x: 44; radius-y: 44; sweep: true; }
-        MoveTo { x: root.rx(302.7deg); y: root.ry(302.7deg); }
-        ArcTo { x: root.rx(360deg); y: root.ry(360deg); radius-x: 44; radius-y: 44; sweep: true; }
     }
     if !root.dashed : Path {
         width: 100%;

@@ -132,6 +132,8 @@ struct Mpv {
     mix_dirty: bool,
     shared_route_dirty: bool,
     mix_filter_failed: Cell<bool>,
+    live_mix_tracks: Option<Vec<i64>>,
+    frame_ready_for_file: Cell<bool>,
     route: Route,
 }
 
@@ -342,7 +344,7 @@ pub(crate) fn should_use_legacy_editor_tracks_route(
 }
 
 /// Pure helper (unit-tested): map `MpvMixRoute` from `SharedMixer` onto `Route` so
-/// `apply_shared_route` goes through `Mpv::apply_audio` (handling mpv reloads for `lavfi-complex`).
+/// `apply_shared_route` goes through `Mpv::apply_audio`.
 pub(crate) fn route_from_shared_mix(route: MpvMixRoute, track_ids: &[i64]) -> Route {
     match route {
         MpvMixRoute::Silent => Route::Silent,
@@ -351,6 +353,68 @@ pub(crate) fn route_from_shared_mix(route: MpvMixRoute, track_ids: &[i64]) -> Ro
             graph,
             fallback: track_ids.first().copied().unwrap_or(1),
         },
+    }
+}
+
+/// Pure helper (unit-tested): build the static per-clip `(aid, lavfi-complex)` topology
+/// that feeds all recorded audio tracks into the live `--af` mixer graph without ever
+/// rebuilding `lavfi-complex` on volume/mute/reset changes.
+pub(crate) fn build_live_mixer_inputs(track_ids: &[i64], duration_secs: f64) -> (String, String) {
+    match track_ids {
+        [] => ("no".to_owned(), String::new()),
+        [aid] => (aid.to_string(), String::new()),
+        ids => {
+            let apad = if duration_secs.is_finite() && duration_secs > 0.05 {
+                format!(",apad=whole_dur={duration_secs:.3}")
+            } else {
+                String::new()
+            };
+            let mut parts = Vec::with_capacity(ids.len() + 1);
+            let mut labels = String::new();
+            for (i, &aid) in ids.iter().enumerate() {
+                parts.push(format!(
+                    "[aid{aid}]aresample=48000:async=1:first_pts=0,aformat=sample_fmts=fltp:sample_rates=48000:channel_layouts=stereo{apad}[t{i}]"
+                ));
+                labels.push_str(&format!("[t{i}]"));
+            }
+            parts.push(format!("{labels}amerge=inputs={}[ao]", ids.len()));
+            ("no".to_owned(), parts.join(";"))
+        }
+    }
+}
+
+/// Pure helper (unit-tested): build the labeled `@mix:lavfi=[...]` audio filter graph with
+/// named `volume@v{ord}` and `volume@vmaster` filters controllable live via `af-command`.
+pub(crate) fn build_live_mixer_af(mixer: &SharedMixer, track_count: usize) -> String {
+    let master = mixer.effective_master_gain();
+    match track_count {
+        0 => String::new(),
+        1 => format!(
+            "@mix:lavfi=[volume@v0={:.4},volume@vmaster={master:.4},alimiter=limit=0.95:attack=5:release=50:level=disabled]",
+            mixer.track_only_gain(0)
+        ),
+        n => {
+            let mut parts = Vec::with_capacity(n + 2);
+            let mut split_out = String::new();
+            let mut mix_in = String::new();
+            for i in 0..n {
+                split_out.push_str(&format!("[b{i}]"));
+                mix_in.push_str(&format!("[m{i}]"));
+            }
+            parts.push(format!("asplit={n}{split_out}"));
+            for i in 0..n {
+                let g = mixer.track_only_gain(i);
+                parts.push(format!(
+                    "[b{i}]pan=stereo|c0=c{}|c1=c{},volume@v{i}={g:.4}[m{i}]",
+                    2 * i,
+                    2 * i + 1
+                ));
+            }
+            parts.push(format!(
+                "{mix_in}amix=inputs={n}:duration=longest:dropout_transition=0:normalize=0,volume@vmaster={master:.4},alimiter=limit=0.95:attack=5:release=50:level=disabled"
+            ));
+            format!("@mix:lavfi=[{}]", parts.join(";"))
+        }
     }
 }
 
@@ -398,7 +462,9 @@ impl Mpv {
             preview_wav: None,
             preview_gen: 0,
             clip_revision: None, mixes: HashMap::new(),
-            mix_dirty: false, shared_route_dirty: false, mix_filter_failed: Cell::new(false), route: Route::Silent,
+            mix_dirty: false, shared_route_dirty: false, mix_filter_failed: Cell::new(false),
+            live_mix_tracks: None, frame_ready_for_file: Cell::new(false),
+            route: Route::Silent,
         }
     }
     /// GL context must be current (called from the rendering notifier).
@@ -436,12 +502,15 @@ impl Mpv {
         let resume = RESUME_AT.with(|r| r.take());
         RESUME_PENDING.with(|r| r.set(resume));
         self.set_str("lavfi-complex", "");
+        self.set_str("af", "");
         self.set_str("audio-files", "");
         // Hold the picture at the start until the clip's inclusion defaults are known.
         self.set_str("aid", "no");
         self.set_str("start", &resume.map_or_else(|| "none".to_owned(), |t| format!("{t}")));
         self.file = file.to_owned();
         self.route = Route::Silent;
+        self.live_mix_tracks = None;
+        self.frame_ready_for_file.set(false);
         self.mix_dirty = self.mixer.is_some();
         self.shared_route_dirty = self.shared_mixer.is_some();
         self.mix_filter_failed.set(false);
@@ -480,7 +549,31 @@ impl Mpv {
     unsafe fn seek_player(&self, seconds: f64) {
         self.seek_to(seconds, "absolute");
     }
+    unsafe fn push_live_mixer_gains(&self) {
+        if self.live_mix_tracks.is_none() {
+            return;
+        }
+        let Some(mixer) = &self.shared_mixer else { return };
+        for ord in 0..self.shared_track_ids.len() {
+            let gain = format!("{:.4}", mixer.track_only_gain(ord));
+            let target = format!("volume@v{ord}");
+            self.cmd(&["af-command", "mix", "volume", &gain, &target]);
+        }
+        let master = format!("{:.4}", mixer.effective_master_gain());
+        self.cmd(&["af-command", "mix", "volume", &master, "volume@vmaster"]);
+    }
+    /// Refresh the `--af` filter definition before seeking so mpv re-initializes the filter
+    /// graph with current gains instead of reverting to the clip's initial gains.
+    unsafe fn sync_live_mixer_af_property(&self) {
+        if self.live_mix_tracks.is_none() {
+            return;
+        }
+        let Some(mixer) = &self.shared_mixer else { return };
+        let af = build_live_mixer_af(mixer, self.shared_track_ids.len());
+        self.set_str("af", &af);
+    }
     unsafe fn seek_to(&self, seconds: f64, mode: &str) {
+        self.sync_live_mixer_af_property();
         let mut props = self.props.borrow_mut();
         let cur = props.time_pos;
         props.seek_from_eof = props.eof && seconds < props.duration;
@@ -517,7 +610,13 @@ impl Mpv {
                 id if id == mpv_event_id_MPV_EVENT_SET_PROPERTY_REPLY && ev.reply_userdata == TAG_MIX_FILTER => {
                     self.mix_filter_failed.set(ev.error < 0);
                 }
-                id if id == mpv_event_id_MPV_EVENT_PLAYBACK_RESTART => { eprintln!("player: PLAYBACK_RESTART"); if !self.awaiting_start.get() { self.props.borrow_mut().restarted = true; } }
+                id if id == mpv_event_id_MPV_EVENT_PLAYBACK_RESTART => {
+                    eprintln!("player: PLAYBACK_RESTART");
+                    if !self.awaiting_start.get() {
+                        self.props.borrow_mut().restarted = true;
+                        self.push_live_mixer_gains();
+                    }
+                }
                 id if id == mpv_event_id_MPV_EVENT_COMMAND_REPLY => {
                     if ev.error < 0 && ev.reply_userdata == TAG_LOAD {
                         let why = CStr::from_ptr(mpv_error_string(ev.error)).to_string_lossy().into_owned();
@@ -559,7 +658,20 @@ impl Mpv {
     }
     fn time_pos(&self) -> f64 { self.props.borrow().time_pos }
     fn duration(&self) -> f64 { self.props.borrow().duration }
-    fn preview(&self) -> Preview { let c = self.props.borrow(); preview_state(!self.file.is_empty(), c.video_w, c.restarted && c.tracks.iter().any(|t| t.video), c.failed, self.opened.elapsed()) }
+    fn preview(&self) -> Preview {
+        let c = self.props.borrow();
+        let has_video = c.video_w > 0 || (c.restarted && c.tracks.iter().any(|t| t.video));
+        if !self.file.is_empty() && !c.failed && has_video {
+            self.frame_ready_for_file.set(true);
+        }
+        preview_state(
+            !self.file.is_empty(),
+            c.video_w,
+            has_video || self.frame_ready_for_file.get(),
+            c.failed,
+            self.opened.elapsed(),
+        )
+    }
     fn update_mixer(&mut self, ui: &MainWindow) {
         // A fresh slot per clip prevents a late probe from modifying a later clip.
         // Try-lock keeps even the metadata handoff non-blocking on the UI thread.
@@ -619,8 +731,7 @@ impl Mpv {
         self.shared_route_dirty = true;
     }
 
-    /// A change to the complex graph needs a reload to keep the picture visible.
-    /// Native single-track selections can be switched in place.
+    /// Switch audio routing live without stopping or reloading the video pipeline.
     unsafe fn apply_audio(&mut self, next: Route) {
         if self.file.is_empty() { return; }
         let opening_pause = self.opening_pause.take();
@@ -628,36 +739,23 @@ impl Mpv {
             if let Some(paused) = opening_pause { self.pause(paused); }
             return;
         }
-        let needs_reload = matches!(next, Route::Graph { .. }) || matches!(self.route, Route::Graph { .. });
         let aid = match next { Route::Direct(id) => id.to_string(), _ => "no".into() };
         // keep-open leaves a finished clip paused at its end: a track change then replays it.
         let ended = self.props.borrow().eof;
         self.mix_filter_failed.set(false);
-        if needs_reload {
-            let pos = if ended { 0.0 } else { self.time_pos().max(0.0) };
-            let paused = opening_pause.unwrap_or_else(|| !ended && self.is_paused());
-            self.props.borrow_mut().loaded = false;
-            self.cmd(&["stop"]);
-            match &next {
-                Route::Graph { graph, .. } => {
-                    let rc = self.set_str_tagged("lavfi-complex", graph, TAG_MIX_FILTER);
-                    self.mix_filter_failed.set(rc < 0);
-                }
-                _ => self.set_str("lavfi-complex", ""),
+        match &next {
+            Route::Graph { graph, .. } => {
+                let rc = self.set_str_tagged("lavfi-complex", graph, TAG_MIX_FILTER);
+                self.mix_filter_failed.set(rc < 0);
             }
-            self.set_str("aid", &aid);
-            // A route reload is a fresh load: restart the preview timeout, or a reload made >12 s
-            // after opening reports "preview failed" until FILE_LOADED arrives.
-            self.opened = std::time::Instant::now();
-            self.cmd(&["loadfile", &self.file, "replace", "-1", &format!("start={pos:.3},pause={}", if paused { "yes" } else { "no" })]);
-        } else {
-            self.set_str("aid", &aid);
-            if let Some(paused) = opening_pause {
-                self.pause(paused);
-            } else if ended {
-                self.cmd(&["seek", "0", "absolute"]);
-                self.pause(false);
-            }
+            _ => self.set_str("lavfi-complex", ""),
+        }
+        self.set_str("aid", &aid);
+        if let Some(paused) = opening_pause {
+            self.pause(paused);
+        } else if ended {
+            self.cmd(&["seek", "0", "absolute"]);
+            self.pause(false);
         }
         self.route = next;
     }
@@ -962,8 +1060,30 @@ unsafe fn apply_shared_route(m: &mut Mpv, ui: Option<&MainWindow>) {
     m.preview_wav = None;
     cleanup_stale_preview_wavs(None);
     m.set_str("audio-files", "");
-    let route = route_from_shared_mix(mixer.mpv_route(&m.shared_track_ids), &m.shared_track_ids);
-    m.apply_audio(route);
+    if m.live_mix_tracks.as_deref() != Some(&m.shared_track_ids) {
+        let Some(mixer) = &m.shared_mixer else { return };
+        let (aid, lc) = build_live_mixer_inputs(&m.shared_track_ids, m.duration());
+        let af = build_live_mixer_af(mixer, m.shared_track_ids.len());
+        m.mix_filter_failed.set(false);
+        m.set_str("af", &af);
+        let rc = m.set_str_tagged("lavfi-complex", &lc, TAG_MIX_FILTER);
+        m.mix_filter_failed.set(rc < 0);
+        m.set_str("aid", &aid);
+        m.live_mix_tracks = Some(m.shared_track_ids.clone());
+        m.route = if lc.is_empty() {
+            m.shared_track_ids.first().copied().map_or(Route::Silent, Route::Direct)
+        } else {
+            Route::Graph {
+                graph: lc,
+                fallback: m.shared_track_ids.first().copied().unwrap_or(1),
+            }
+        };
+        if let Some(paused) = m.opening_pause.take() {
+            m.pause(paused);
+        }
+    } else {
+        m.push_live_mixer_gains();
+    }
 }
 
 /// Whether libmpv and everything it imports can be loaded. Windows delay-loads libmpv-2.dll (see build.rs), so this
@@ -1094,6 +1214,8 @@ pub fn attach(ui: &MainWindow, clips_dir: Option<PathBuf>, core: Option<PathBuf>
             m.mixer = None;
             m.shared_mixer = None;
             m.shared_route_dirty = false;
+            m.live_mix_tracks = None;
+            m.frame_ready_for_file.set(false);
             m.used_probe = false;
             m.mix_dirty = false;
             m.clip_revision = None;
@@ -1169,10 +1291,13 @@ pub fn attach(ui: &MainWindow, clips_dir: Option<PathBuf>, core: Option<PathBuf>
             m.mixer = None;
             m.shared_mixer = None;
             m.shared_route_dirty = false;
+            m.live_mix_tracks = None;
+            m.frame_ready_for_file.set(false);
             m.preview_gen = m.preview_gen.wrapping_add(1);
             m.preview_wav = None;
             cleanup_stale_preview_wavs(None);
             m.composition = AudioComposition::new();
+            m.set_str("af", "");
             m.set_str("audio-files", "");
             if OVERLAY_HIDDEN.with(|h| h.get()) { m.free_ctx(); }
             if let Some(u) = w.upgrade() {
@@ -1271,6 +1396,8 @@ pub fn attach(ui: &MainWindow, clips_dir: Option<PathBuf>, core: Option<PathBuf>
                             let paused = m.is_paused();
                             eprintln!("player: loading full-mix compose wav={audio_files:?} aid={external_aid} start={pos:.3}s paused={paused}");
                             unsafe {
+                                m.live_mix_tracks = None;
+                                m.set_str("af", "");
                                 m.set_str("lavfi-complex", "");
                                 if !m.file.is_empty() {
                                     m.opened = std::time::Instant::now();
@@ -1334,8 +1461,14 @@ pub fn attach(ui: &MainWindow, clips_dir: Option<PathBuf>, core: Option<PathBuf>
                 let rev = m.clip_revision;
                 let track_count = m.shared_track_ids.len();
                 let comp = m.composition.clone();
+                let live_fast_path = m.composition.is_empty()
+                    && m.live_mix_tracks.as_deref() == Some(&m.shared_track_ids);
                 m.shared_prefs.insert(file, (rev, prefs));
                 sync_active_export_snapshots(&comp, m.shared_mixer.as_ref(), track_count);
+                if apply && live_fast_path {
+                    unsafe { m.push_live_mixer_gains(); }
+                    return;
+                }
                 drop(m);
                 if apply {
                     if immediate {
@@ -1520,7 +1653,9 @@ pub fn attach(ui: &MainWindow, clips_dir: Option<PathBuf>, core: Option<PathBuf>
             let to = crate::editor_session::clamp_seek((u.get_editor_playhead_ms() + delta).clamp(0.0, end) as f64,
                 u.get_editor_start_ms() as f64, u.get_editor_end_ms() as f64) as f32;
             u.set_editor_playhead_ms(to);
-            mpv.borrow().cmd(&["seek", &format!("{}", to as f64 / 1000.0), "absolute+exact"]);
+            let m = mpv.borrow();
+            m.sync_live_mixer_af_property();
+            m.cmd(&["seek", &format!("{}", to as f64 / 1000.0), "absolute+exact"]);
         });
     }
     let tick = slint::Timer::default();
@@ -1544,7 +1679,22 @@ pub fn attach(ui: &MainWindow, clips_dir: Option<PathBuf>, core: Option<PathBuf>
             }
         }
         if !matches!(u.get_page().as_str(), "editor" | "player") {
-            unsafe { let mut m = mpv.borrow_mut(); m.pending = None; if !m.file.is_empty() { m.cmd(&["stop"]); m.release = true; m.file.clear(); m.mixer = None; m.shared_mixer = None; m.shared_route_dirty = false; u.window().request_redraw(); } }
+            unsafe {
+                let mut m = mpv.borrow_mut();
+                m.pending = None;
+                if !m.file.is_empty() {
+                    m.cmd(&["stop"]);
+                    m.set_str("af", "");
+                    m.release = true;
+                    m.file.clear();
+                    m.mixer = None;
+                    m.shared_mixer = None;
+                    m.shared_route_dirty = false;
+                    m.live_mix_tracks = None;
+                    m.frame_ready_for_file.set(false);
+                    u.window().request_redraw();
+                }
+            }
         }
         if std::env::var_os("SHADOWLESS_TRACE_PLAYER").is_some() {
             thread_local! { static N: std::cell::Cell<u32> = const { std::cell::Cell::new(0) }; }
@@ -1854,6 +2004,113 @@ mod tests {
                 fallback: 1,
             }
         );
+    }
+
+    #[test]
+    fn live_mixer_builds_static_inputs_and_named_volume_filters() {
+        assert_eq!(build_live_mixer_inputs(&[], 5.0), ("no".into(), String::new()));
+        assert_eq!(build_live_mixer_inputs(&[1], 5.0), ("1".into(), String::new()));
+        let (aid, lc) = build_live_mixer_inputs(&[1, 2], 8.5);
+        assert_eq!(aid, "no");
+        assert!(lc.contains("[aid1]aresample=48000:async=1:first_pts=0"));
+        assert!(lc.contains("apad=whole_dur=8.500[t0]"));
+        assert!(lc.contains("[t0][t1]amerge=inputs=2[ao]"));
+
+        let tracks = vec![
+            TrackDescriptor { ordinal: 0, title: "PC".into() },
+            TrackDescriptor { ordinal: 1, title: "Microphone".into() },
+        ];
+        let mut mixer = SharedMixer::from_tracks(&tracks, None);
+        mixer.set_row_volume(0, 0.35);
+        mixer.set_row_volume(1, 1.40);
+        mixer.set_master_volume(0.80);
+        let af = build_live_mixer_af(&mixer, 2);
+        assert!(af.starts_with("@mix:lavfi=[asplit=2[b0][b1];"));
+        assert!(af.contains("volume@v0=0.3500[m0]"));
+        assert!(af.contains("volume@v1=1.4000[m1]"));
+        assert!(af.contains("volume@vmaster=0.8000,alimiter=limit=0.95:attack=5:release=50:level=disabled]"));
+    }
+
+    #[test]
+    fn live_mixer_volume_updates_and_seek_do_not_reload_or_blackout_video() {
+        use std::process::Command;
+        use std::time::Instant;
+
+        let dir = tempfile::tempdir().unwrap();
+        let clip = dir.path().join("two-track.mp4");
+        let status = Command::new("ffmpeg")
+            .args([
+                "-y", "-loglevel", "error",
+                "-f", "lavfi", "-i", "testsrc=size=160x90:rate=30:duration=3",
+                "-f", "lavfi", "-i", "sine=frequency=440:duration=3",
+                "-f", "lavfi", "-i", "sine=frequency=880:duration=3",
+                "-map", "0:v", "-map", "1:a", "-map", "2:a",
+                "-c:v", "libx264", "-preset", "ultrafast", "-c:a", "aac",
+                clip.to_str().unwrap(),
+            ])
+            .status()
+            .expect("ffmpeg available");
+        assert!(status.success());
+
+        struct Terminate(*mut mpv_handle);
+        impl Drop for Terminate {
+            fn drop(&mut self) { unsafe { mpv_terminate_destroy(self.0) } }
+        }
+
+        unsafe {
+            let mut m = Mpv::new(|set| {
+                set("ao", "null");
+                set("vo", "null");
+                set("hwdec", "no");
+            });
+            let _terminate = Terminate(m.h);
+            assert!(m.init >= 0);
+
+            let file = clip.to_str().unwrap().to_owned();
+            m.start_load(&file);
+            let deadline = Instant::now() + Duration::from_secs(4);
+            while Instant::now() < deadline {
+                m.pump();
+                if m.props.borrow().loaded && m.preview() == Preview::Ready {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            assert_eq!(m.preview(), Preview::Ready);
+
+            let tracks = vec![
+                TrackDescriptor { ordinal: 0, title: "PC".into() },
+                TrackDescriptor { ordinal: 1, title: "Microphone".into() },
+            ];
+            m.shared_track_ids = vec![1, 2];
+            m.shared_mixer = Some(SharedMixer::from_tracks(&tracks, None));
+            apply_shared_route(&mut m, None);
+            assert_eq!(m.live_mix_tracks.as_deref(), Some(&[1, 2][..]));
+
+            for (pc, mic, master) in [(0.2, 1.0, 1.0), (0.8, 0.3, 0.5), (0.0, 1.5, 1.2)] {
+                if let Some(mixer) = m.shared_mixer.as_mut() {
+                    mixer.set_row_volume(0, pc);
+                    mixer.set_row_volume(1, mic);
+                    mixer.set_master_volume(master);
+                }
+                m.push_live_mixer_gains();
+                m.pump();
+                assert_eq!(m.preview(), Preview::Ready, "video must stay ready on live gain update");
+                assert!(!m.awaiting_start.get(), "live gain update must not reload file");
+            }
+
+            m.seek_to(0.5, "absolute+exact");
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while Instant::now() < deadline {
+                m.pump();
+                assert_eq!(m.preview(), Preview::Ready, "video must stay ready across seek");
+                if m.time_pos() >= 0.4 {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            assert_eq!(m.preview(), Preview::Ready);
+        }
     }
 
     #[test]

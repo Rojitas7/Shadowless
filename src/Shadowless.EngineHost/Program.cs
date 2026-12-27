@@ -312,6 +312,7 @@ public static partial class Program
                     case "recording-set":
                     case "recording-pause":
                     case "capture-overlays":
+                    case "replay-audio-update":
                         await HandleReplayAsync(cmd, request, send);
                         return false;
                     case "engine-start":
@@ -366,6 +367,9 @@ public static partial class Program
                 "recording-pause" => TryReadBool(request, "paused", out bool paused)
                     ? engine.SetPaused(paused) : new("invalid-pause-state"),
                 "capture-overlays" => SetCaptureOverlays(request),
+                "replay-audio-update" => request.TryGetProperty("settings", out var audioSettings) &&
+                    audioSettings.ValueKind == JsonValueKind.Object
+                    ? engine.UpdateAudio(audioSettings) : new("invalid-settings"),
                 _ => engine.ReplayStop(id),
             };
             if (error is not null)

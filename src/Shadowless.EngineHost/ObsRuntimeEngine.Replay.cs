@@ -44,6 +44,18 @@ internal sealed partial class ObsRuntimeEngine
         string warnings = session.Engine.OverlayWarnings;
         return warnings.Length == 0 ? null : new("overlay-load-failed", warnings);
     }, StopDeadline);
+    public EngineError? UpdateAudio(System.Text.Json.JsonElement settings) => Invoke<EngineError?>(() =>
+    {
+        if (_session is not { } session) return new("replay-disabled");
+        int? Int(string k) => settings.TryGetProperty(k, out var v) && v.TryGetInt32(out int i) ? i : null;
+        bool? Bool(string k) => settings.TryGetProperty(k, out var v) && v.ValueKind is System.Text.Json.JsonValueKind.True or System.Text.Json.JsonValueKind.False ? v.GetBoolean() : null;
+        string? Str(string k) => settings.TryGetProperty(k, out var v) && v.ValueKind == System.Text.Json.JsonValueKind.String ? v.GetString() : null;
+        session.Engine.UpdateAudioControls(
+            Int("systemAudioVolume"), Bool("systemAudioMuted"),
+            Int("microphoneVolume"), Bool("microphoneMuted"), Int("microphoneBoostDb"),
+            Str("microphoneNoiseSuppression"), Bool("microphoneAutoSensitivity"), Int("microphoneSensitivityDb"));
+        return null;
+    }, StopDeadline);
     public ReplayStatus Status() => Invoke(ReadReplayStatus, StopDeadline);
 
     private EngineError? ReplayStartCore(Config settings, CaptureSessionMode mode, ModeAudioLaunch? audio)

@@ -67,6 +67,7 @@ export component SettingsPage inherits Rectangle {
     in property <[string]> audio-input-labels;
     in property <string> audio-output-current;
     in property <[string]> audio-output-labels;
+    in property <float> mic-live-db: -60.0;
     in property <string> look-icon;
     in property <bool> look-indicator;
     in property <string> look-ipos;
@@ -244,6 +245,7 @@ export component SettingsPage inherits Rectangle {
         
                         if root.category == 3 : AudioSection {
                             prefs: root.prefs;
+                            mic-live-db: root.mic-live-db;
                             enabled: root.actions-enabled;
                             mic: root.d-mic;
                             isolate: root.d-isolate;

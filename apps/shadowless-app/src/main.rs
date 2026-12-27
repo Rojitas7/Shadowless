@@ -31,6 +31,7 @@ mod input_playback;
 mod worker;
 mod audio_plan;
 mod audio_exclusions;
+mod mic_meter;
 mod editor_audio;
 mod mixer;
 #[cfg(any(feature = "mpv", test))]
@@ -128,6 +129,7 @@ fn run(options: launch::Options) -> Result<(), Box<dyn Error>> {
                 let parked = park_session(&w);
                 if !parked { CLIP_GENERATION.with(|g| g.set(g.get() + 1)); }
                 player::OVERLAY_HIDDEN.with(|h| h.set(true));
+                mic_meter::set_overlay_visible(&w, false, "");
                 w.invoke_leave_player();
                 player::OVERLAY_HIDDEN.with(|h| h.set(false));
                 w.invoke_gallery_cancel();
@@ -810,9 +812,10 @@ const PREF_KEYS: [(&str, &str); 9] = [
 /// Input overlay settings, appended to `prefs` after the display label (indices 10..14); Core stores none by default.
 /// Audio plan inputs, appended after the input keys (indices 15..18): mode and separation are read by the Audio
 /// section; mic and system audio only feed the clip-track summary.
-const AUDIO_PREF_KEYS: [(&str, &str); 6] = [
+const AUDIO_PREF_KEYS: [(&str, &str); 9] = [
     ("audio_mode", "dual"), ("audio_separate", "game,chat,music,mic"), ("mic", "on"), ("system_audio", "on"),
     ("audio_app_choices", ""), ("app_audio_disabled", ""),
+    ("mic_noise_suppression", "off"), ("mic_auto_sensitivity", "on"), ("mic_sensitivity_db", "-45"),
 ];
 
 const INPUT_PREF_KEYS: [(&str, &str); 5] = [
@@ -994,6 +997,7 @@ fn refresh_audio(window: &MainWindow) {
         window.set_audio_output_current(current(&a.output, &default));
         window.set_audio_input_current(current(&a.input, &default));
         window.set_audio_app_text(a.app.as_str().into());
+        mic_meter::sync(window, &a.input);
     });
 }
 
@@ -1028,6 +1032,10 @@ pub(crate) fn apply_audio_choice(window: &MainWindow, actions: &SyncSender<Comma
     // An empty value clears the choice; Core would otherwise read it as a missing argument.
     let value = if value.is_empty() { "default".to_owned() } else { escape_setting(&value) };
     let value = if key == "app_audio" && value == "default" { "-".to_owned() } else { value };
+    if key == "input_device" {
+        let mic_dev = if value == "default" { String::new() } else { unescape_setting(&value) };
+        mic_meter::sync(window, &mic_dev);
+    }
     send_command(window, actions, Command::Setting(key.into(), value));
 }
 
@@ -1501,11 +1509,20 @@ fn bind_actions(window: &MainWindow, actions: SyncSender<Command>) {
         }
     });
     let weak = window.as_weak();
+    window.on_audio_settings_active_changed(move || {
+        if let Some(window) = weak.upgrade() {
+            let input = AUDIO.with(|a| a.borrow().input.clone());
+            mic_meter::sync(&window, &input);
+        }
+    });
+    let weak = window.as_weak();
     window.on_discard_settings(move || {
         if let Some(window) = weak.upgrade() {
             PREFS.with(|p| p.borrow_mut().draft.clear());
             refresh_prefs(&window);
             staging::discard(&window);
+            let input = AUDIO.with(|a| a.borrow().input.clone());
+            mic_meter::sync(&window, &input);
         }
     });
     let weak = window.as_weak();
@@ -2499,6 +2516,8 @@ pub(crate) fn restore_windows_after_dialog(w: &MainWindow) {
     position_windows_overlay(w);
     let _ = w.show();
     apply_windows_overlay_style();
+    let input = AUDIO.with(|a| a.borrow().input.clone());
+    mic_meter::set_overlay_visible(w, true, &input);
 }
 
 #[cfg(windows)]
@@ -2525,6 +2544,7 @@ fn hide_windows_overlay(w: &MainWindow) {
         }
     }
     let _ = w.hide();
+    mic_meter::set_overlay_visible(w, false, "");
     restore_windows_foreground();
     worker::want_overlay(false);
     if let Some(actions) = staging::current_actions() {
@@ -2542,6 +2562,8 @@ fn apply_overlay_visibility(window: &MainWindow, on: bool) {
             position_windows_overlay(window);
         }
         let _ = window.show();
+        let input = AUDIO.with(|a| a.borrow().input.clone());
+        mic_meter::set_overlay_visible(window, true, &input);
         #[cfg(windows)]
         apply_windows_overlay_style();
         match AFTER_SHOW.with(std::cell::Cell::take) {
@@ -2557,7 +2579,10 @@ fn apply_overlay_visibility(window: &MainWindow, on: bool) {
         #[cfg(windows)]
         hide_windows_overlay(window);
         #[cfg(not(windows))]
-        let _ = window.hide();
+        {
+            mic_meter::set_overlay_visible(window, false, "");
+            let _ = window.hide();
+        }
     }
 }
 
@@ -2605,6 +2630,8 @@ fn open_overlay(w: &MainWindow) {
     #[cfg(feature = "layer")]
     if dialogs::suppressed() { return; }
     let _ = w.show();
+    let input = AUDIO.with(|a| a.borrow().input.clone());
+    mic_meter::set_overlay_visible(w, true, &input);
 }
 
 fn tray_action(w: &MainWindow, action: tray::TrayAction) {
@@ -2748,6 +2775,7 @@ fn perform_quit(w: &MainWindow, force: bool) {
     // The tray stays until Core confirms: a refused or failed shutdown must leave a usable app.
     #[cfg(feature = "layer")]
     player::OVERLAY_HIDDEN.with(|h| h.set(true));
+    mic_meter::set_overlay_visible(w, false, "");
     w.invoke_leave_player();
     // No force-kill: if Core does not answer, say so and stay open. The timer belongs to THIS attempt only.
     let weak = w.as_weak();

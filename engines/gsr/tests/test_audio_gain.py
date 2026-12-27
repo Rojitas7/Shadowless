@@ -116,6 +116,50 @@ int main(int argc, char **argv) {
 '''
         self.run_fixture(source, packages=("libavutil",), args=("levels",))
 
+    def test_gain_read_with_dsp_accepts_optional_strict_mic_dsp_line(self):
+        self.run_fixture(r'''
+#include "recorder/audio_gain.h"
+#include <assert.h>
+
+static void write_levels(const char *path, const char *data) {
+    FILE *file = fopen(path, "wb");
+    assert(file && fputs(data, file) >= 0 && fclose(file) == 0);
+}
+
+int main(int argc, char **argv) {
+    assert(argc == 2);
+    gsr_audio_gains gains = {1, 1, 1, 1};
+    gsr_mic_dsp_config dsp = {2, false, -30};
+
+    write_levels(argv[1], "0.5 2\n");
+    assert(gsr_audio_gain_read_with_dsp(argv[1], &gains, &dsp));
+    assert(gains.system == 0.5 && gains.microphone == 2.0);
+    assert(dsp.ns_mode == 0 && dsp.auto_sens && dsp.sens_db == -45);
+
+    write_levels(argv[1], "0.4 1.5 0.3 0.2\nmic_dsp 2 0 -38\n");
+    assert(gsr_audio_gain_read_with_dsp(argv[1], &gains, &dsp));
+    assert(gains.system == 0.4 && gains.microphone == 1.5 && gains.game == 0.3 && gains.music == 0.2);
+    assert(dsp.ns_mode == 2 && !dsp.auto_sens && dsp.sens_db == -38);
+
+    const char *bad[] = {
+        "1 1\n\n",
+        "1 1\nother 1 0 -40\n",
+        "1 1\nmic_dsp 3 0 -40\n",
+        "1 1\nmic_dsp 1 2 -40\n",
+        "1 1\nmic_dsp 1 0 -61\n",
+        "1 1\nmic_dsp 1 0 1\n",
+        "1 1\nmic_dsp 1 0 -40 extra\n",
+        "1 1\nmic_dsp 1 0 -40\nmic_dsp 0 1 -45\n",
+    };
+    for(size_t i = 0; i < sizeof(bad) / sizeof(bad[0]); ++i) {
+        write_levels(argv[1], bad[i]);
+        assert(!gsr_audio_gain_read_with_dsp(argv[1], &gains, &dsp));
+        assert(dsp.ns_mode == 2 && !dsp.auto_sens && dsp.sens_db == -38);
+    }
+    return 0;
+}
+''', packages=("libavutil",), args=("levels",))
+
     def test_levels_file_is_bounded_transactional_and_rate_limited(self):
         self.run_fixture(r'''
 #include "recorder/audio_gain.h"

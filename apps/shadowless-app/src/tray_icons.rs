@@ -90,6 +90,46 @@ pub fn render_rgba(size: u32, visual: TrayVisual) -> Vec<u8> {
     out
 }
 
+/// Renders a supersampled straight-RGBA buffer (`size * size * 4`) using `ss x ss`
+/// grid samples per pixel for crisp master PNG/ICO logo assets.
+#[allow(dead_code)]
+pub fn render_rgba_supersampled(size: u32, ss: u32, visual: TrayVisual) -> Vec<u8> {
+    let ss = ss.max(1);
+    let mut out = vec![0u8; (size * size * 4) as usize];
+    let s = size as f32;
+    let half = s * 0.5;
+    let aa = (1.6 / (s * ss as f32)).max(0.008);
+    let inv = 1.0 / (ss * ss) as f32;
+    for y in 0..size {
+        for x in 0..size {
+            let mut acc_r = 0.0f32;
+            let mut acc_g = 0.0f32;
+            let mut acc_b = 0.0f32;
+            let mut acc_a = 0.0f32;
+            for sy in 0..ss {
+                for sx in 0..ss {
+                    let px = (x as f32 + (sx as f32 + 0.5) / ss as f32 - half) / half;
+                    let py = (y as f32 + (sy as f32 + 0.5) / ss as f32 - half) / half;
+                    let c = sample_sdf(px, py, aa, visual);
+                    acc_r += c[0] * c[3];
+                    acc_g += c[1] * c[3];
+                    acc_b += c[2] * c[3];
+                    acc_a += c[3];
+                }
+            }
+            let a = (acc_a * inv).clamp(0.0, 1.0);
+            if a > 0.001 {
+                let idx = ((y * size + x) * 4) as usize;
+                out[idx] = ((acc_r * inv / a).clamp(0.0, 1.0) * 255.0).round() as u8;
+                out[idx + 1] = ((acc_g * inv / a).clamp(0.0, 1.0) * 255.0).round() as u8;
+                out[idx + 2] = ((acc_b * inv / a).clamp(0.0, 1.0) * 255.0).round() as u8;
+                out[idx + 3] = (a * 255.0).round() as u8;
+            }
+        }
+    }
+    out
+}
+
 /// Network-byte-order ARGB32 pixmap for Linux StatusNotifierItem (`IconPixmap`).
 pub fn render_argb32(size: u32, visual: TrayVisual) -> Vec<u8> {
     let rgba = render_rgba(size, visual);
@@ -197,11 +237,11 @@ fn sample_sdf(x: f32, y: f32, aa: f32, visual: TrayVisual) -> [f32; 4] {
         return blend(col, [0xff, 0x5f, 0x63], x_a);
     }
 
-    // Light grey circular track ring matching shadowless-256.png
+    // Subtle slate circular track ring faithful to overlay.slint (#5060674a) so the 2 arcs read cleanly at all sizes
     let r_ring = 0.59;
     let track_half_w = 0.068;
-    let track_a = cov((r - r_ring).abs() - track_half_w, aa) * 0.78;
-    col = blend(col, [0xcf, 0xd5, 0xda], track_a);
+    let track_a = cov((r - r_ring).abs() - track_half_w, aa) * 0.38;
+    col = blend(col, [0x58, 0x66, 0x6e], track_a);
 
     let idle_grey = [0x94, 0xa0, 0xa8];
     let amber = [0xf2, 0xc2, 0x42];

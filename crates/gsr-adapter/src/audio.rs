@@ -15,7 +15,17 @@ pub(crate) fn write_levels(path: &Path, levels: &AudioLevels) -> io::Result<()> 
     // never leak into them.
     let game = gain(levels.game_gain, levels.game_mute);
     let music = gain(levels.music_gain, levels.music_mute);
-    write_atomic(path, &format!("{system:.6} {mic:.6} {game:.6} {music:.6}\n"))
+    let mut text = format!("{system:.6} {mic:.6} {game:.6} {music:.6}\n");
+    if levels.mic_noise_suppression.is_some()
+        || levels.mic_auto_sensitivity.is_some()
+        || levels.mic_sensitivity_db.is_some()
+    {
+        let ns = levels.mic_noise_suppression.unwrap_or_default().code();
+        let auto = u8::from(levels.mic_auto_sensitivity.unwrap_or(true));
+        let sens_db = levels.mic_sensitivity_db.unwrap_or(-45).clamp(-60, 0);
+        text.push_str(&format!("mic_dsp {ns} {auto} {sens_db}\n"));
+    }
+    write_atomic(path, &text)
 }
 
 pub(crate) fn write_atomic(path: &Path, text: &str) -> io::Result<()> {
@@ -176,6 +186,9 @@ pub(crate) fn report_unavailable_gains(effective: &mut EffectiveAudio, roles: co
     }
     if !roles.mic {
         levels.mic_boost_db = None;
+        levels.mic_noise_suppression = None;
+        levels.mic_auto_sensitivity = None;
+        levels.mic_sensitivity_db = None;
     }
 }
 

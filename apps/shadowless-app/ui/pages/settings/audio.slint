@@ -19,7 +19,14 @@ export component AudioSection inherits VerticalLayout {
     in property <string> app-status;
     in property <string> app-hint;
     in property <[string]> prefs;
+    in property <float> mic-live-db: -60.0;
     pure function boost-label(v: string) -> string { return v == "0" ? "0 dB" : v + " dB"; }
+    property <string> ns-mode: root.prefs.length > 21 ? root.prefs[21] : "off";
+    property <bool> auto-sens: (root.prefs.length > 22 ? root.prefs[22] : "on") != "off";
+    property <float> manual-sens-db: root.prefs.length > 23 ? max(-60, min(0, root.prefs[23].to-float())) : -45;
+    property <float> eff-sens-db: root.auto-sens ? (root.ns-mode == "rnnoise" ? -48 : -42) : root.manual-sens-db;
+    property <float> thresh-pct: max(0, min(1, (root.eff-sens-db + 60) / 60));
+    property <float> level-pct: max(0, min(1, (root.mic-live-db + 60) / 60));
     // Recording mode (prefs[15]) and, for Groups, which categories have their own track (game, chat, music, mic).
     in property <[bool]> separate;
     // "Clip tracks (n): …" computed by the app from the saved mode (contracts::planned_tracks).
@@ -60,6 +67,116 @@ export component AudioSection inherits VerticalLayout {
                 help-body: @tr("Raises microphone gain before encoding. Use it when 100% volume is still quiet. Too much boost also raises noise and can make loud speech distort.");
                 enabled: root.enabled;
                 DarkCombo { labels: ["0 dB", "5 dB", "10 dB", "15 dB", "20 dB"]; values: ["0", "5", "10", "15", "20"]; current: root.boost-label(root.prefs[6]); picked(v) => { root.stage("mic_boost_db", v); } }
+            }
+            SettingRow {
+                label: @tr("Noise suppression");
+                hint: @tr("Reduces background fan, keyboard and room noise");
+                help-body: @tr("Off uses no extra CPU. Standard uses a lightweight spectral suppressor. RNNoise uses a neural speech model for cleaner voice isolation.");
+                enabled: root.enabled;
+                DarkCombo {
+                    labels: [@tr("Off"), @tr("Standard"), @tr("RNNoise")];
+                    values: ["off", "standard", "rnnoise"];
+                    current: root.ns-mode;
+                    menu-width: 190px;
+                    picked(v) => { root.stage("mic_noise_suppression", v); }
+                }
+            }
+            ToggleRow {
+                label: @tr("Automatic input sensitivity");
+                hint: @tr("Automatically mutes background noise when you are not speaking");
+                enabled: root.enabled;
+                checked: root.auto-sens;
+                toggled(v) => { root.stage("mic_auto_sensitivity", v ? "on" : "off"); }
+            }
+            VerticalLayout {
+                opacity: root.enabled ? 1.0 : 0.4;
+                Rectangle { height: 1px; Rectangle { x: 13px; width: parent.width - 26px; background: Theme.divider; } }
+                VerticalLayout {
+                    padding-left: 13px; padding-right: 13px; padding-top: 11px; padding-bottom: 11px; spacing: 8px;
+                    HorizontalLayout {
+                        spacing: 8px;
+                        Text {
+                            text: @tr("Input sensitivity");
+                            font-size: 13px; font-weight: 600; color: Theme.text; vertical-alignment: center; horizontal-stretch: 1;
+                        }
+                        Text {
+                            text: root.auto-sens
+                                ? @tr("Auto · {} dB", Math.round(root.eff-sens-db))
+                                : (root.manual-sens-db <= -60 ? @tr("Gate off") : Math.round(root.manual-sens-db) + " dB");
+                            font-size: 11.5px; font-family: "monospace"; color: Theme.text-secondary; vertical-alignment: center;
+                        }
+                    }
+                    meter-area := Rectangle {
+                        height: 26px;
+                        // Integrated threshold track + live microphone peak meter:
+                        // dimmed grey below threshold, Shadowless accent purple above threshold.
+                        meter-track := Rectangle {
+                            x: 0px;
+                            y: (parent.height - self.height) / 2;
+                            width: parent.width;
+                            height: 12px;
+                            border-radius: 6px;
+                            background: Theme.control;
+                            border-width: 1px;
+                            border-color: Theme.border-control;
+                            clip: true;
+
+                            // Dimmed background region below the gate threshold
+                            Rectangle {
+                                x: 0px; y: 0px; height: parent.height;
+                                width: parent.width * root.thresh-pct;
+                                background: #181d21;
+                            }
+                            // Live meter below threshold (grey / attenuated)
+                            Rectangle {
+                                x: 0px; y: 0px; height: parent.height;
+                                width: parent.width * min(root.level-pct, root.thresh-pct);
+                                background: #525e66;
+                            }
+                            // Live meter above threshold (Shadowless accent violet)
+                            if root.level-pct > root.thresh-pct : Rectangle {
+                                x: parent.width * root.thresh-pct;
+                                y: 0px;
+                                height: parent.height;
+                                width: parent.width * (root.level-pct - root.thresh-pct);
+                                background: Theme.accent;
+                            }
+                            // Vertical threshold divider marker
+                            Rectangle {
+                                x: max(0px, min(parent.width - 2px, parent.width * root.thresh-pct - 1px));
+                                y: 0px; width: 2px; height: parent.height;
+                                background: root.auto-sens ? Theme.text-muted : Theme.text;
+                            }
+                        }
+                        if !root.auto-sens : Rectangle {
+                            x: max(0px, min(parent.width - self.width, parent.width * root.thresh-pct - self.width / 2));
+                            y: (parent.height - self.height) / 2;
+                            width: 14px; height: 14px; border-radius: 7px;
+                            background: Theme.text;
+                            border-width: 2px;
+                            border-color: Theme.accent;
+                        }
+                        TouchArea {
+                            enabled: root.enabled && !root.auto-sens;
+                            mouse-cursor: root.auto-sens ? default : ew-resize;
+                            function commit-at(mx: length) {
+                                let ratio = max(0, min(1, mx / max(1px, meter-area.width)));
+                                let db = Math.round(ratio * 60 - 60);
+                                root.stage("mic_sensitivity_db", "" + db);
+                            }
+                            pointer-event(e) => {
+                                if (e.kind == PointerEventKind.down) { self.commit-at(self.mouse-x); }
+                            }
+                            moved => {
+                                if (self.pressed) { self.commit-at(self.mouse-x); }
+                            }
+                        }
+                    }
+                    HorizontalLayout {
+                        Text { text: "-60 dB"; font-size: 10.5px; color: Theme.text-muted; horizontal-stretch: 1; }
+                        Text { text: "0 dB"; font-size: 10.5px; color: Theme.text-muted; }
+                    }
+                }
             }
             if !root.advanced-app-audio : StackedRow {
                 label: @tr("Recording mode");

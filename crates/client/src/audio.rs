@@ -85,6 +85,9 @@ pub struct EffectiveAudio {
     pub mic_gain: Option<u8>,
     pub mic_mute: Option<bool>,
     pub mic_boost_db: Option<u8>,
+    pub mic_noise_suppression: Option<String>,
+    pub mic_auto_sensitivity: Option<bool>,
+    pub mic_sensitivity_db: Option<i8>,
     pub audio_codec: Option<String>,
     pub audio_bitrate_kbps: Option<u32>,
     pub fallback: Vec<String>,
@@ -274,6 +277,9 @@ fn effective(v: &Value) -> Option<EffectiveAudio> {
         mic_gain: optional(&v["mic_gain"], u8_value)?,
         mic_mute: optional(&v["mic_mute"], Value::as_bool)?,
         mic_boost_db: optional(&v["mic_boost_db"], u8_value)?,
+        mic_noise_suppression: optional(&v["mic_noise_suppression"], string)?,
+        mic_auto_sensitivity: optional(&v["mic_auto_sensitivity"], Value::as_bool)?,
+        mic_sensitivity_db: optional(&v["mic_sensitivity_db"], i8_value)?,
         audio_codec: optional(&v["audio_codec"], string)?,
         audio_bitrate_kbps: optional(&v["audio_bitrate_kbps"], u32_value)?,
         fallback: array(&v["fallback"], string)?,
@@ -302,6 +308,10 @@ fn kind(value: &Value) -> Option<AudioEntryKind> {
 
 fn u8_value(v: &Value) -> Option<u8> {
     u8::try_from(v.as_u64()?).ok()
+}
+
+fn i8_value(v: &Value) -> Option<i8> {
+    i8::try_from(v.as_i64()?).ok()
 }
 
 #[cfg(test)]

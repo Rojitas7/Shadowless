@@ -32,12 +32,15 @@ export component MainWindow inherits Window {
     // Editor layout memory (Rust persists it): -1 auto / 0 closed / 1 open, plus the dragged panel widths.
     callback gallery-cancel();
     callback capture-overlays-page(bool);
+    in-out property <float> mic-live-db: -60.0;
+    callback audio-settings-active-changed();
     changed page => {
         if (root.page != "player") { root.player-fullscreen = false; }
         if (root.page != "settings") { Rebind.id = ""; Rebind.error = ""; }
         Theme.secondary = root.page != "dashboard";
         if (root.page != "editor") { root.gallery-cancel(); }
         root.capture-overlays-page(root.page == "overlays");
+        root.audio-settings-active-changed();
     }
     callback editor-video-rect(length, length, length, length);
     callback filter-changed(string, int, int);
@@ -339,6 +342,7 @@ export component MainWindow inherits Window {
     changed settings-category => {
         if (root.settings-category != 5) { Rebind.id = ""; Rebind.error = ""; }
         if ((root.input-overlay && root.settings-category == 6) || root.settings-category == 7) { root.refresh-system(); }
+        root.audio-settings-active-changed();
     }
     callback capture-shortcut(string, string, bool, bool, bool, bool) -> bool;
     callback rebind-changed(bool);
@@ -775,6 +779,7 @@ export component MainWindow inherits Window {
         audio-input-labels: root.audio-input-labels;
         audio-output-current: root.audio-output-current;
         audio-output-labels: root.audio-output-labels;
+        mic-live-db: root.mic-live-db;
         caps-summary: root.caps-summary;
         error-text: root.error-text;
         look-icon: root.look-icon;

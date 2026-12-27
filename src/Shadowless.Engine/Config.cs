@@ -27,6 +27,9 @@ public sealed record Config
     public int MicrophoneVolume { get; init; } = 100;
     public bool MicrophoneMuted { get; init; }
     public int MicrophoneBoostDb { get; init; }
+    public string MicrophoneNoiseSuppression { get; init; } = "off";
+    public bool MicrophoneAutoSensitivity { get; init; } = true;
+    public int MicrophoneSensitivityDb { get; init; } = -45;
     public string MicrophoneDeviceId { get; init; } = "";
     public int AudioBitrateKbps { get; init; } = 192;
     public string AudioCodec { get; init; } = "aac";
@@ -89,6 +92,8 @@ public sealed record Config
             SystemAudioDeviceId = NormalizeIdentifier(SystemAudioDeviceId),
             MicrophoneVolume = Math.Clamp(MicrophoneVolume, 0, 100),
             MicrophoneBoostDb = Math.Clamp(MicrophoneBoostDb, 0, 20),
+            MicrophoneNoiseSuppression = AllowedText(MicrophoneNoiseSuppression, ["off", "standard", "rnnoise"], "off"),
+            MicrophoneSensitivityDb = Math.Clamp(MicrophoneSensitivityDb, -60, 0),
             MicrophoneDeviceId = NormalizeIdentifier(MicrophoneDeviceId),
             AudioBitrateKbps = Math.Clamp(AudioBitrateKbps, 64, 512),
             AudioCodec = AllowedText(AudioCodec, ["aac", "opus"], "aac"),

@@ -15,6 +15,7 @@ internal interface IEngine : IDisposable
     EngineError? SetRecording(long id, bool on);
     EngineError? SetPaused(bool paused);
     EngineError? SetCaptureOverlays(bool enabled, List<CaptureOverlay> layers);
+    EngineError? UpdateAudio(System.Text.Json.JsonElement settings);
     ReplayStatus Status();
 }
 
@@ -115,6 +116,11 @@ internal sealed class FakeEngine(Version os, bool writeFixtureClips = false, Fak
     {
         if (_state == "stopped" || _effective is null) return new("replay-disabled");
         _effective = _effective with { CaptureOverlaysEnabled = enabled, CaptureOverlays = layers };
+        return null;
+    }
+    public EngineError? UpdateAudio(System.Text.Json.JsonElement settings)
+    {
+        if (_state == "stopped" || _effective is null) return new("replay-disabled");
         return null;
     }
     public object Capabilities()
