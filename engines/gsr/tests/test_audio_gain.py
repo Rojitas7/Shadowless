@@ -342,3 +342,211 @@ int main(void) {
 }
 '''
         RecordingAudioGainTests.run_fixture(self, source, packages=("libavutil",))
+
+    def test_mic_dsp_acoustic_levels_and_attenuation(self):
+        """Exercise real audio_mic_dsp.c + vendored RNNoise on S16/48k, FLTP/48k, and S16/44.1k."""
+        rnnoise_files = sorted(
+            str(p.relative_to(ENGINE)) for p in (ENGINE / "vendor/rnnoise/src").glob("*.c")
+        )
+        source = r'''
+#include "recorder/audio_mic_dsp.h"
+#include <libavutil/channel_layout.h>
+#include <libavutil/frame.h>
+#include <libavutil/samplefmt.h>
+#include <math.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+
+typedef struct {
+    double noise_e[2], click_e[2], tone_e[2];
+    int noise_n, click_n, tone_n;
+    double peak[2];
+} metrics;
+
+static uint32_t g_rng = 0x12345678u;
+static float next_white(void) {
+    g_rng = g_rng * 1664525u + 1013904223u;
+    return ((float)(int32_t)g_rng) / 2147483648.0f;
+}
+
+static double db_energy(double sum, int count) {
+    return count > 0 ? 10.0 * log10(sum / (double)count + 1e-18) : -180.0;
+}
+
+static double db_amp(double peak) {
+    return peak > 1e-9 ? 20.0 * log10(peak) : -180.0;
+}
+
+static void write_stereo(AVFrame *f, int n, const float *l, const float *r) {
+    if (f->format == AV_SAMPLE_FMT_S16) {
+        int16_t *d = (int16_t *)f->extended_data[0];
+        for (int i = 0; i < n; ++i) {
+            d[i * 2 + 0] = (int16_t)lrintf(fmaxf(-1.0f, fminf(1.0f, l[i])) * 32767.0f);
+            d[i * 2 + 1] = (int16_t)lrintf(fmaxf(-1.0f, fminf(1.0f, r[i])) * 32767.0f);
+        }
+    } else if (f->format == AV_SAMPLE_FMT_FLTP) {
+        float *dl = (float *)f->extended_data[0];
+        float *dr = (float *)f->extended_data[1];
+        for (int i = 0; i < n; ++i) { dl[i] = l[i]; dr[i] = r[i]; }
+    }
+}
+
+static void read_stereo(const AVFrame *f, int n, float *l, float *r) {
+    if (f->format == AV_SAMPLE_FMT_S16) {
+        const int16_t *d = (const int16_t *)f->extended_data[0];
+        for (int i = 0; i < n; ++i) {
+            l[i] = (float)d[i * 2 + 0] / 32768.0f;
+            r[i] = (float)d[i * 2 + 1] / 32768.0f;
+        }
+    } else if (f->format == AV_SAMPLE_FMT_FLTP) {
+        const float *dl = (const float *)f->extended_data[0];
+        const float *dr = (const float *)f->extended_data[1];
+        for (int i = 0; i < n; ++i) { l[i] = dl[i]; r[i] = dr[i]; }
+    }
+}
+
+static metrics run_case(enum AVSampleFormat fmt, int sr, int frame_size, int ns_mode, bool auto_sens, int sens_db) {
+    gsr_mic_dsp *dsp = gsr_mic_dsp_create(sr, 2, frame_size);
+    AVFrame *f = av_frame_alloc();
+    f->format = fmt;
+    f->sample_rate = sr;
+    f->nb_samples = frame_size;
+    av_channel_layout_default(&f->ch_layout, 2);
+    if (av_frame_get_buffer(f, 0) < 0) abort();
+
+    g_rng = 0x12345678u;
+    float lp = 0.0f;
+    float in_l[2048], in_r[2048], out_l[2048], out_r[2048];
+    metrics m = {0};
+    const int total_samples = sr * 4;
+    for (int pos = 0; pos < total_samples; pos += frame_size) {
+        for (int i = 0; i < frame_size; ++i) {
+            const int idx = pos + i;
+            const double t = (double)idx / (double)sr;
+            /* Low-passed room noise floor (~ -40 dBFS) so it resembles real mic hiss. */
+            const float w = next_white();
+            lp = 0.85f * lp + 0.15f * w;
+            float s = 0.06f * lp;
+            /* Segment B (1.5s..2.5s): sharp 15 ms keyboard click transients every 180 ms. */
+            if (t >= 1.5 && t < 2.5) {
+                const double local = fmod(t - 1.5, 0.18);
+                if (local < 0.015) {
+                    s += 0.25f * w * expf(-(float)(local / 0.004));
+                }
+            }
+            /* Segment C (2.8s..3.8s): speech-like harmonic tone (~ -16 dBFS). */
+            if (t >= 2.8 && t < 3.8) {
+                s += 0.16f * sinf(2.0f * 3.14159265f * 220.0f * (float)t)
+                   + 0.12f * sinf(2.0f * 3.14159265f * 440.0f * (float)t)
+                   + 0.06f * sinf(2.0f * 3.14159265f * 660.0f * (float)t);
+            }
+            in_l[i] = s;
+            in_r[i] = s;
+        }
+        write_stereo(f, frame_size, in_l, in_r);
+        gsr_mic_dsp_process(dsp, f, ns_mode, auto_sens, sens_db);
+        read_stereo(f, frame_size, out_l, out_r);
+
+        for (int i = 0; i < frame_size; ++i) {
+            const double t = (double)(pos + i) / (double)sr;
+            const double vl = out_l[i], vr = out_r[i];
+            if (fabs(vl) > m.peak[0]) m.peak[0] = fabs(vl);
+            if (fabs(vr) > m.peak[1]) m.peak[1] = fabs(vr);
+            if (t >= 0.4 && t < 1.3) {
+                m.noise_e[0] += vl * vl; m.noise_e[1] += vr * vr; m.noise_n++;
+            } else if (t >= 1.6 && t < 2.4) {
+                const double local = fmod(t - 1.5, 0.18);
+                if (local < 0.025) {
+                    m.click_e[0] += vl * vl; m.click_e[1] += vr * vr; m.click_n++;
+                }
+            } else if (t >= 3.0 && t < 3.6) {
+                m.tone_e[0] += vl * vl; m.tone_e[1] += vr * vr; m.tone_n++;
+            }
+        }
+    }
+    av_frame_free(&f);
+    gsr_mic_dsp_destroy(dsp);
+    return m;
+}
+
+static void check_format(const char *label, enum AVSampleFormat fmt, int sr, int frame_size) {
+    metrics off = run_case(fmt, sr, frame_size, 0, false, -60);
+    metrics std = run_case(fmt, sr, frame_size, 1, false, -60);
+    metrics rnn = run_case(fmt, sr, frame_size, 2, false, -60);
+    metrics gate = run_case(fmt, sr, frame_size, 0, false, -24);
+
+    double off_n = db_energy(off.noise_e[0], off.noise_n);
+    double off_c = db_energy(off.click_e[0], off.click_n);
+    double off_t = db_energy(off.tone_e[0], off.tone_n);
+
+    double std_n = db_energy(std.noise_e[0], std.noise_n);
+    double std_n_r = db_energy(std.noise_e[1], std.noise_n);
+    double std_t = db_energy(std.tone_e[0], std.tone_n);
+    double std_pk = db_amp(fmax(std.peak[0], std.peak[1]));
+
+    double rnn_n = db_energy(rnn.noise_e[0], rnn.noise_n);
+    double rnn_n_r = db_energy(rnn.noise_e[1], rnn.noise_n);
+    double rnn_c = db_energy(rnn.click_e[0], rnn.click_n);
+    double rnn_t = db_energy(rnn.tone_e[0], rnn.tone_n);
+    double rnn_pk = db_amp(fmax(rnn.peak[0], rnn.peak[1]));
+
+    double gate_n = db_energy(gate.noise_e[0], gate.noise_n);
+    double gate_t = db_energy(gate.tone_e[0], gate.tone_n);
+
+    fprintf(stderr,
+        "[%s] OFF: noise=%.2f click=%.2f tone=%.2f pk=%.2f | "
+        "STD: noise=%.2f(R=%.2f, atten=%.2f) tone=%.2f(d=%.2f) pk=%.2f | "
+        "RNN: noise=%.2f(R=%.2f, atten=%.2f) click=%.2f(atten=%.2f) tone=%.2f(d=%.2f) pk=%.2f | "
+        "GATE(-24): noise=%.2f(atten=%.2f) tone=%.2f(d=%.2f)\n",
+        label, off_n, off_c, off_t, db_amp(fmax(off.peak[0], off.peak[1])),
+        std_n, std_n_r, off_n - std_n, std_t, std_t - off_t, std_pk,
+        rnn_n, rnn_n_r, off_n - rnn_n, rnn_c, off_c - rnn_c, rnn_t, rnn_t - off_t, rnn_pk,
+        gate_n, off_n - gate_n, gate_t, gate_t - off_t);
+
+    /* Standard (afftdn): clean unity gain, zero clipping, symmetric stereo, real noise reduction. */
+    if (std_pk >= -0.5) { fprintf(stderr, "FAIL %s: std peak %.2f >= -0.5\n", label, std_pk); exit(1); }
+    if (fabs(std_t - off_t) > 2.5) { fprintf(stderr, "FAIL %s: std tone delta %.2f\n", label, std_t - off_t); exit(1); }
+    if (fabs(std_n - std_n_r) > 0.5) { fprintf(stderr, "FAIL %s: std L/R mismatch\n", label); exit(1); }
+    if (off_n - std_n < 5.0) { fprintf(stderr, "FAIL %s: std noise atten %.2f < 5 dB\n", label, off_n - std_n); exit(1); }
+
+    /* RNNoise: significant noise + transient attenuation, speech preserved, symmetric stereo. */
+    if (rnn_pk >= -0.5) { fprintf(stderr, "FAIL %s: rnn peak %.2f >= -0.5\n", label, rnn_pk); exit(1); }
+    if (fabs(rnn_t - off_t) > 3.5) { fprintf(stderr, "FAIL %s: rnn tone delta %.2f\n", label, rnn_t - off_t); exit(1); }
+    if (fabs(rnn_n - rnn_n_r) > 0.5) { fprintf(stderr, "FAIL %s: rnn L/R mismatch\n", label); exit(1); }
+    if (off_n - rnn_n < 12.0) { fprintf(stderr, "FAIL %s: rnn noise atten %.2f < 12 dB\n", label, off_n - rnn_n); exit(1); }
+    if (off_c - rnn_c < 8.0) { fprintf(stderr, "FAIL %s: rnn click atten %.2f < 8 dB\n", label, off_c - rnn_c); exit(1); }
+
+    /* Manual gate (-24 dB): strongly attenuates noise floor (peaks < -28 dB) while passing -16 dBFS tone. */
+    if (off_n - gate_n < 15.0) { fprintf(stderr, "FAIL %s: gate noise atten %.2f < 15 dB\n", label, off_n - gate_n); exit(1); }
+    if (fabs(gate_t - off_t) > 2.0) { fprintf(stderr, "FAIL %s: gate tone delta %.2f\n", label, gate_t - off_t); exit(1); }
+}
+
+int main(void) {
+    check_format("S16/48k/960", AV_SAMPLE_FMT_S16, 48000, 960);
+    check_format("FLTP/48k/1024", AV_SAMPLE_FMT_FLTP, 48000, 1024);
+    check_format("S16/44.1k/960", AV_SAMPLE_FMT_S16, 44100, 960);
+    return 0;
+}
+'''
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory)
+            (path / "fixture.c").write_text(source)
+            flags = shlex.split(subprocess.check_output(
+                ["pkg-config", "--cflags", "--libs", "libavfilter", "libavutil", "libswresample"], text=True
+            ))
+            subprocess.run(
+                ["cc", "-O2", "-DCOMPILE_OPUS",
+                 "-I", str(ENGINE / "include"), "-I", str(ENGINE / "src"),
+                 "-I", str(ENGINE / "vendor/rnnoise/include"),
+                 "-I", str(ENGINE / "vendor/rnnoise/src"),
+                 str(path / "fixture.c"),
+                 str(ENGINE / "src/recorder/audio_mic_dsp.c"),
+                 str(ENGINE / "src/log.c"),
+                 *(str(ENGINE / name) for name in rnnoise_files),
+                 *flags, "-lm", "-o", str(path / "fixture")],
+                check=True, timeout=60
+            )
+            res = subprocess.run([str(path / "fixture")], capture_output=True, text=True, timeout=30)
+            print(res.stderr, end="")
+            self.assertEqual(res.returncode, 0, res.stderr)

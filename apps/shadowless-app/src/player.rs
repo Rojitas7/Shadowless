@@ -132,6 +132,8 @@ struct Mpv {
     mix_dirty: bool,
     shared_route_dirty: bool,
     mix_filter_failed: Cell<bool>,
+    /// One-shot seek+pause issued after mpv finishes applying the initial `lavfi-complex` graph.
+    opening_seek: Cell<Option<(f64, bool)>>,
     live_mix_tracks: Option<Vec<i64>>,
     frame_ready_for_file: Cell<bool>,
     route: Route,
@@ -463,6 +465,7 @@ impl Mpv {
             preview_gen: 0,
             clip_revision: None, mixes: HashMap::new(),
             mix_dirty: false, shared_route_dirty: false, mix_filter_failed: Cell::new(false),
+            opening_seek: Cell::new(None),
             live_mix_tracks: None, frame_ready_for_file: Cell::new(false),
             route: Route::Silent,
         }
@@ -514,6 +517,7 @@ impl Mpv {
         self.mix_dirty = self.mixer.is_some();
         self.shared_route_dirty = self.shared_mixer.is_some();
         self.mix_filter_failed.set(false);
+        self.opening_seek.set(None);
         { let mut c = self.props.borrow_mut(); let paused = c.paused; *c = Props { paused, ..Props::default() }; }   // nothing of the previous clip may be shown or read
         self.opened = std::time::Instant::now(); self.awaiting_start.set(true);   // property events of the previous clip still in the queue are ignored until START_FILE
         // a clip that needed the software retry must not make every later clip software-decoded
@@ -609,6 +613,12 @@ impl Mpv {
                 }
                 id if id == mpv_event_id_MPV_EVENT_SET_PROPERTY_REPLY && ev.reply_userdata == TAG_MIX_FILTER => {
                     self.mix_filter_failed.set(ev.error < 0);
+                    if let Some((start_at, paused)) = self.opening_seek.take() {
+                        if ev.error >= 0 {
+                            self.cmd(&["seek", &format!("{start_at:.6}"), "absolute+exact"]);
+                        }
+                        self.pause(paused);
+                    }
                 }
                 id if id == mpv_event_id_MPV_EVENT_PLAYBACK_RESTART => {
                     eprintln!("player: PLAYBACK_RESTART");
@@ -743,16 +753,26 @@ impl Mpv {
         // keep-open leaves a finished clip paused at its end: a track change then replays it.
         let ended = self.props.borrow().eof;
         self.mix_filter_failed.set(false);
+        self.opening_seek.set(None);
         match &next {
             Route::Graph { graph, .. } => {
+                if let Some(paused) = opening_pause {
+                    let start_at = RESUME_PENDING.with(|r| r.get()).unwrap_or(0.0);
+                    self.opening_seek.set(Some((start_at, paused)));
+                }
                 let rc = self.set_str_tagged("lavfi-complex", graph, TAG_MIX_FILTER);
-                self.mix_filter_failed.set(rc < 0);
+                if rc < 0 {
+                    self.opening_seek.set(None);
+                    self.mix_filter_failed.set(true);
+                }
             }
             _ => self.set_str("lavfi-complex", ""),
         }
         self.set_str("aid", &aid);
         if let Some(paused) = opening_pause {
-            self.pause(paused);
+            if !matches!(&next, Route::Graph { .. }) {
+                self.pause(paused);
+            }
         } else if ended {
             self.cmd(&["seek", "0", "absolute"]);
             self.pause(false);
@@ -1066,8 +1086,16 @@ unsafe fn apply_shared_route(m: &mut Mpv, ui: Option<&MainWindow>) {
         let af = build_live_mixer_af(mixer, m.shared_track_ids.len());
         m.mix_filter_failed.set(false);
         m.set_str("af", &af);
+        let paused_after = m.opening_pause.take();
+        if !lc.is_empty() && (paused_after.is_some() || (m.opened.elapsed() < Duration::from_secs(2) && m.time_pos() < 0.5)) {
+            let start_at = RESUME_PENDING.with(|r| r.get()).unwrap_or(0.0);
+            m.opening_seek.set(Some((start_at, paused_after.unwrap_or_else(|| m.is_paused()))));
+        }
         let rc = m.set_str_tagged("lavfi-complex", &lc, TAG_MIX_FILTER);
-        m.mix_filter_failed.set(rc < 0);
+        if rc < 0 {
+            m.opening_seek.set(None);
+            m.mix_filter_failed.set(true);
+        }
         m.set_str("aid", &aid);
         m.live_mix_tracks = Some(m.shared_track_ids.clone());
         m.route = if lc.is_empty() {
@@ -1078,8 +1106,10 @@ unsafe fn apply_shared_route(m: &mut Mpv, ui: Option<&MainWindow>) {
                 fallback: m.shared_track_ids.first().copied().unwrap_or(1),
             }
         };
-        if let Some(paused) = m.opening_pause.take() {
-            m.pause(paused);
+        if let Some(paused) = paused_after {
+            if !matches!(m.route, Route::Graph { .. }) {
+                m.pause(paused);
+            }
         }
     } else {
         m.push_live_mixer_gains();
@@ -1208,6 +1238,8 @@ pub fn attach(ui: &MainWindow, clips_dir: Option<PathBuf>, core: Option<PathBuf>
             u.set_player_mix_rows(ModelRc::default());
             u.set_player_mix_error(false);
             u.set_player_overlap(false);
+            u.set_position(0.0);
+            u.set_editor_playhead_ms(0.0);
             let mut m = mpv.borrow_mut();
             m.player_page = u.get_page() == "player";
             m.opening_pause = None;
@@ -2154,5 +2186,72 @@ mod tests {
             page.contains("root.mixer-open = false; root.fullscreen = false; root.leave-player(); root.page = root.prev-page == \"library\" ? \"library\" : \"dashboard\";"),
             "Back button must clear transient player state and exit deterministically on one click"
         );
+    }
+
+    #[test]
+    fn player_lavfi_open_starts_at_zero_on_two_second_gop_clip() {
+        use std::time::Instant;
+
+        let dir = tempfile::tempdir().unwrap();
+        let mp4 = dir.path().join("gop2s.mp4");
+        let status = std::process::Command::new("ffmpeg")
+            .args([
+                "-y", "-loglevel", "error",
+                "-f", "lavfi", "-i", "color=c=blue:s=320x180:r=30:d=6",
+                "-f", "lavfi", "-i", "sine=frequency=440:duration=6",
+                "-f", "lavfi", "-i", "sine=frequency=880:duration=6",
+                "-map", "0:v", "-map", "1:a", "-map", "2:a",
+                "-c:v", "libx264", "-preset", "ultrafast", "-g", "60", "-keyint_min", "60", "-sc_threshold", "0",
+                "-c:a", "aac", "-b:a", "96k",
+                mp4.to_str().unwrap(),
+            ])
+            .status()
+            .expect("ffmpeg required for 2s GOP test");
+        assert!(status.success());
+
+        struct Terminate(*mut mpv_handle);
+        impl Drop for Terminate {
+            fn drop(&mut self) { unsafe { mpv_terminate_destroy(self.0) } }
+        }
+
+        unsafe {
+            let mut m = Mpv::new(|set| {
+                set("ao", "null");
+                set("vo", "null");
+                set("hwdec", "no");
+            });
+            let _terminate = Terminate(m.h);
+            assert!(m.init >= 0);
+            m.player_page = true;
+            m.start_load(mp4.to_str().unwrap());
+
+            let deadline = Instant::now() + Duration::from_secs(4);
+            while Instant::now() < deadline {
+                m.pump();
+                let p = m.props.borrow();
+                if p.loaded && p.tracks.iter().filter(|t| t.audio).count() >= 2 {
+                    break;
+                }
+                drop(p);
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            let ids: Vec<(i64, i32)> = m.props.borrow().tracks.iter()
+                .filter(|t| t.audio)
+                .map(|t| (t.id, 0))
+                .collect();
+            assert!(ids.len() >= 2, "expected 2 audio tracks");
+            m.apply_audio(Route::from_tracks(&ids));
+
+            let settle = Instant::now() + Duration::from_millis(600);
+            while Instant::now() < settle {
+                m.pump();
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            let pos = m.time_pos();
+            assert!(
+                pos < 0.85,
+                "Player jumped forward on open with lavfi-complex! time_pos={pos:.3}s (expected ~0.55-0.65s after 600ms playback from 0.000s)"
+            );
+        }
     }
 }

@@ -175,8 +175,7 @@ fn dynamic_recording_exports_the_session_contract_and_updates_choices_and_levels
     candidate.levels.music_mute = Some(true);
     assert!(backend.update_audio(&effective, &candidate).unwrap_err().to_string().contains("music_mute"));
     let levels = fs::read_to_string(dir.file("levels-path")).unwrap();
-    assert_eq!(fs::read_to_string(&levels).unwrap(), "1.000000 1.000000 1.000000 1.000000
-");
+    assert_eq!(fs::read_to_string(&levels).unwrap(), "1.000000 1.000000 1.000000 1.000000\nmic_dsp 0 1 -45\n");
     candidate.levels.music_mute = None;
     backend.update_audio(&effective, &candidate).unwrap();
     let apps = fs::read_to_string(dir.file("apps-path")).unwrap();
@@ -184,7 +183,7 @@ fn dynamic_recording_exports_the_session_contract_and_updates_choices_and_levels
     assert!(choices.contains(r#""Discord \"🚀\"":{"game":true,"included":false}"#));
     assert!(!choices.contains(r#""discord"#));
     let levels = fs::read_to_string(dir.file("levels-path")).unwrap();
-    assert_eq!(fs::read_to_string(levels).unwrap(), "0.400000 5.000000 0.900000 1.000000\n");
+    assert_eq!(fs::read_to_string(levels).unwrap(), "0.400000 5.000000 0.900000 1.000000\nmic_dsp 0 1 -45\n");
     let terminal = backend.stop_with_events().unwrap();
     assert!(terminal.contains(&Event::FinalizationProgress));
     assert!(matches!(terminal.iter().find(|event| matches!(event, Event::DynamicAudio(_))),

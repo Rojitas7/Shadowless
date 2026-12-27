@@ -573,6 +573,9 @@ impl CaptureBackend for GsrBackend {
             levels.mic_gain.get_or_insert(100);
             levels.mic_mute.get_or_insert(false);
             levels.mic_boost_db.get_or_insert(0);
+            levels.mic_noise_suppression.get_or_insert_default();
+            levels.mic_auto_sensitivity.get_or_insert(true);
+            levels.mic_sensitivity_db.get_or_insert(-45);
             effective.config.codec.get_or_insert_with(|| "opus".into());
             effective.config.bitrate_kbps.get_or_insert(0);
         }

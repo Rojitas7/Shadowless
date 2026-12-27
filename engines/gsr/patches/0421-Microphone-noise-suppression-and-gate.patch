@@ -1,4 +1,4 @@
-From e143250f2964aa56413059ddf877ed3c76dcbff1 Mon Sep 17 00:00:00 2001
+From b7d5e67ce23a1a54fd6f421b434f9e8b855c0254 Mon Sep 17 00:00:00 2001
 From: Shadowless <engine@shadowless.invalid>
 Date: Sun, 27 Dec 2026 12:14:40 -0500
 Subject: [PATCH] Microphone noise suppression (afftdn/RNNoise) and gate
@@ -9,7 +9,7 @@ Subject: [PATCH] Microphone noise suppression (afftdn/RNNoise) and gate
  include/recorder/audio_mic_dsp.h    |    18 +
  meson.build                         |    13 +-
  src/recorder/audio_capture.c        |    22 +-
- src/recorder/audio_mic_dsp.c        |   296 +
+ src/recorder/audio_mic_dsp.c        |   590 ++
  vendor/rnnoise/include/rnnoise.h    |    71 +
  vendor/rnnoise/src/_kiss_fft_guts.h |   182 +
  vendor/rnnoise/src/arch.h           |   261 +
@@ -28,7 +28,7 @@ Subject: [PATCH] Microphone noise suppression (afftdn/RNNoise) and gate
  vendor/rnnoise/src/rnn_data.h       |    34 +
  vendor/rnnoise/src/rnn_reader.c     |   168 +
  vendor/rnnoise/src/tansig_table.h   |    45 +
- 24 files changed, 15208 insertions(+), 26 deletions(-)
+ 24 files changed, 15502 insertions(+), 26 deletions(-)
  create mode 100644 external_licenses/rnnoise/COPYING
  create mode 100644 include/recorder/audio_mic_dsp.h
  create mode 100644 src/recorder/audio_mic_dsp.c
@@ -415,10 +415,10 @@ index 0131b91..b572f3b 100644
      return NULL;
 diff --git a/src/recorder/audio_mic_dsp.c b/src/recorder/audio_mic_dsp.c
 new file mode 100644
-index 0000000..2a12d58
+index 0000000..7de942e
 --- /dev/null
 +++ b/src/recorder/audio_mic_dsp.c
-@@ -0,0 +1,296 @@
+@@ -0,0 +1,590 @@
 +#include "../../include/recorder/audio_mic_dsp.h"
 +#include "../../include/log.h"
 +#include "rnnoise.h"
@@ -430,32 +430,48 @@ index 0000000..2a12d58
 +#include <libavutil/opt.h>
 +#include <libavutil/samplefmt.h>
 +#include <libavutil/version.h>
++#include <libswresample/swresample.h>
 +#include <math.h>
 +#include <stdlib.h>
 +#include <string.h>
 +
 +#define GSR_MIC_DSP_MAX_CH 2
++#define GSR_RNN_SAMPLE_RATE 48000
 +#define GSR_RNN_FRAME 480
-+#define GSR_RNN_BUF_CAP 4096
++#define GSR_DSP_MAX_SAMPLES 4096
++#define GSR_RNN_BUF_CAP 8192
 +
 +struct gsr_mic_dsp {
 +    int sample_rate;
 +    int channels;
 +    int frame_size;
 +
-+    /* Standard mode: FFmpeg afftdn */
++    /* Shared planar-float working buffer (all formats normalize here). */
++    float work[GSR_MIC_DSP_MAX_CH][GSR_DSP_MAX_SAMPLES];
++
++    /* Standard mode: FFmpeg afftdn constrained to planar float32 */
 +    AVFilterGraph *ff_graph;
 +    AVFilterContext *ff_src;
 +    AVFilterContext *ff_sink;
++    AVFrame *ff_in;
 +    AVFrame *ff_out;
++    int ff_sr;
++    int ff_ch;
++    int ff_frame_size;
 +
-+    /* RNNoise mode: Xiph RNNoise (BSD-3-Clause) */
++    /* RNNoise mode: Xiph RNNoise (BSD-3-Clause, 48 kHz / 480-sample frames) */
 +    DenoiseState *rnn[GSR_MIC_DSP_MAX_CH];
++    int rnn_ch;
++    int rnn_sr;
 +    float rnn_in[GSR_MIC_DSP_MAX_CH][GSR_RNN_BUF_CAP];
 +    float rnn_out[GSR_MIC_DSP_MAX_CH][GSR_RNN_BUF_CAP];
 +    int rnn_in_len;
 +    int rnn_out_len;
 +    float rnn_work[GSR_RNN_FRAME];
++    SwrContext *rnn_swr_up;
++    SwrContext *rnn_swr_down;
++    float rnn_rs_in[GSR_MIC_DSP_MAX_CH][GSR_RNN_BUF_CAP];
++    float rnn_rs_out[GSR_MIC_DSP_MAX_CH][GSR_RNN_BUF_CAP];
 +
 +    /* Noise gate state (matching OBS noise-gate-filter.c envelope) */
 +    bool gate_open;
@@ -468,6 +484,129 @@ index 0000000..2a12d58
 +    return powf(10.0f, db / 20.0f);
 +}
 +
++static inline float sanitize_sample(float v) {
++    return isfinite(v) ? v : 0.0f;
++}
++
++static bool extract_frame_to_fltp(const AVFrame *frame, float dst[GSR_MIC_DSP_MAX_CH][GSR_DSP_MAX_SAMPLES], int ch, int n) {
++    if(ch <= 0 || ch > GSR_MIC_DSP_MAX_CH || n <= 0 || n > GSR_DSP_MAX_SAMPLES)
++        return false;
++
++    const enum AVSampleFormat fmt = (enum AVSampleFormat)frame->format;
++    switch(fmt) {
++        case AV_SAMPLE_FMT_FLTP:
++            for(int c = 0; c < ch; ++c) {
++                const float *src = (const float *)frame->extended_data[c];
++                for(int i = 0; i < n; ++i)
++                    dst[c][i] = sanitize_sample(src[i]);
++            }
++            return true;
++        case AV_SAMPLE_FMT_FLT: {
++            const float *src = (const float *)frame->extended_data[0];
++            for(int i = 0; i < n; ++i)
++                for(int c = 0; c < ch; ++c)
++                    dst[c][i] = sanitize_sample(src[i * ch + c]);
++            return true;
++        }
++        case AV_SAMPLE_FMT_S16: {
++            const int16_t *src = (const int16_t *)frame->extended_data[0];
++            for(int i = 0; i < n; ++i)
++                for(int c = 0; c < ch; ++c)
++                    dst[c][i] = (float)src[i * ch + c] / 32768.0f;
++            return true;
++        }
++        case AV_SAMPLE_FMT_S16P:
++            for(int c = 0; c < ch; ++c) {
++                const int16_t *src = (const int16_t *)frame->extended_data[c];
++                for(int i = 0; i < n; ++i)
++                    dst[c][i] = (float)src[i] / 32768.0f;
++            }
++            return true;
++        case AV_SAMPLE_FMT_S32: {
++            const int32_t *src = (const int32_t *)frame->extended_data[0];
++            for(int i = 0; i < n; ++i)
++                for(int c = 0; c < ch; ++c)
++                    dst[c][i] = (float)((double)src[i * ch + c] / 2147483648.0);
++            return true;
++        }
++        case AV_SAMPLE_FMT_S32P:
++            for(int c = 0; c < ch; ++c) {
++                const int32_t *src = (const int32_t *)frame->extended_data[c];
++                for(int i = 0; i < n; ++i)
++                    dst[c][i] = (float)((double)src[i] / 2147483648.0);
++            }
++            return true;
++        default:
++            return false;
++    }
++}
++
++static inline int16_t float_to_s16(float v) {
++    v = fmaxf(-1.0f, fminf(1.0f, sanitize_sample(v)));
++    const long s = lrintf(v * 32767.0f);
++    if(s < -32768L) return -32768;
++    if(s > 32767L) return 32767;
++    return (int16_t)s;
++}
++
++static inline int32_t float_to_s32(float v) {
++    const double scaled = fmax(-1.0, fmin(1.0, (double)sanitize_sample(v))) * 2147483647.0;
++    const long long s = llround(scaled);
++    if(s < -2147483648LL) return INT32_MIN;
++    if(s > 2147483647LL) return INT32_MAX;
++    return (int32_t)s;
++}
++
++static void write_fltp_to_frame(AVFrame *frame, const float src[GSR_MIC_DSP_MAX_CH][GSR_DSP_MAX_SAMPLES], int ch, int n) {
++    const enum AVSampleFormat fmt = (enum AVSampleFormat)frame->format;
++    switch(fmt) {
++        case AV_SAMPLE_FMT_FLTP:
++            for(int c = 0; c < ch; ++c) {
++                float *dst = (float *)frame->extended_data[c];
++                for(int i = 0; i < n; ++i)
++                    dst[i] = sanitize_sample(src[c][i]);
++            }
++            break;
++        case AV_SAMPLE_FMT_FLT: {
++            float *dst = (float *)frame->extended_data[0];
++            for(int i = 0; i < n; ++i)
++                for(int c = 0; c < ch; ++c)
++                    dst[i * ch + c] = sanitize_sample(src[c][i]);
++            break;
++        }
++        case AV_SAMPLE_FMT_S16: {
++            int16_t *dst = (int16_t *)frame->extended_data[0];
++            for(int i = 0; i < n; ++i)
++                for(int c = 0; c < ch; ++c)
++                    dst[i * ch + c] = float_to_s16(src[c][i]);
++            break;
++        }
++        case AV_SAMPLE_FMT_S16P:
++            for(int c = 0; c < ch; ++c) {
++                int16_t *dst = (int16_t *)frame->extended_data[c];
++                for(int i = 0; i < n; ++i)
++                    dst[i] = float_to_s16(src[c][i]);
++            }
++            break;
++        case AV_SAMPLE_FMT_S32: {
++            int32_t *dst = (int32_t *)frame->extended_data[0];
++            for(int i = 0; i < n; ++i)
++                for(int c = 0; c < ch; ++c)
++                    dst[i * ch + c] = float_to_s32(src[c][i]);
++            break;
++        }
++        case AV_SAMPLE_FMT_S32P:
++            for(int c = 0; c < ch; ++c) {
++                int32_t *dst = (int32_t *)frame->extended_data[c];
++                for(int i = 0; i < n; ++i)
++                    dst[i] = float_to_s32(src[c][i]);
++            }
++            break;
++        default:
++            break;
++    }
++}
++
 +static void destroy_afftdn(gsr_mic_dsp *dsp) {
 +    if(dsp->ff_graph) {
 +        avfilter_graph_free(&dsp->ff_graph);
@@ -475,15 +614,23 @@ index 0000000..2a12d58
 +        dsp->ff_src = NULL;
 +        dsp->ff_sink = NULL;
 +    }
++    if(dsp->ff_in) {
++        av_frame_free(&dsp->ff_in);
++        dsp->ff_in = NULL;
++    }
 +    if(dsp->ff_out) {
 +        av_frame_free(&dsp->ff_out);
 +        dsp->ff_out = NULL;
 +    }
++    dsp->ff_sr = 0;
++    dsp->ff_ch = 0;
++    dsp->ff_frame_size = 0;
 +}
 +
-+static bool init_afftdn(gsr_mic_dsp *dsp, const AVFrame *frame) {
-+    if(dsp->ff_graph)
++static bool init_afftdn(gsr_mic_dsp *dsp, int sr, int ch, int n) {
++    if(dsp->ff_graph && dsp->ff_sr == sr && dsp->ff_ch == ch && dsp->ff_frame_size == n)
 +        return true;
++    destroy_afftdn(dsp);
 +
 +    AVFilterGraph *graph = avfilter_graph_alloc();
 +    if(!graph)
@@ -491,52 +638,78 @@ index 0000000..2a12d58
 +
 +    const AVFilter *abuffer = avfilter_get_by_name("abuffer");
 +    const AVFilter *afftdn = avfilter_get_by_name("afftdn");
++    const AVFilter *aformat = avfilter_get_by_name("aformat");
 +    const AVFilter *abuffersink = avfilter_get_by_name("abuffersink");
-+    if(!abuffer || !afftdn || !abuffersink) {
++    if(!abuffer || !afftdn || !aformat || !abuffersink) {
 +        avfilter_graph_free(&graph);
 +        return false;
 +    }
 +
++    const char *layout_str = (ch == 1) ? "mono" : "stereo";
++    char aformat_args[128];
++    snprintf(aformat_args, sizeof(aformat_args), "sample_fmts=fltp:channel_layouts=%s:sample_rates=%d", layout_str, sr);
++
 +    AVFilterContext *src = avfilter_graph_alloc_filter(graph, abuffer, "mic_src");
 +    AVFilterContext *dn = NULL;
++    AVFilterContext *fmt = NULL;
 +    AVFilterContext *sink = avfilter_graph_alloc_filter(graph, abuffersink, "mic_sink");
 +    if(!src || !sink) {
 +        avfilter_graph_free(&graph);
 +        return false;
 +    }
 +
-+    char ch_layout[64] = {0};
-+#if LIBAVUTIL_VERSION_MAJOR < 58
-+    av_get_channel_layout_string(ch_layout, sizeof(ch_layout), 0, frame->channel_layout);
-+#else
-+    av_channel_layout_describe(&frame->ch_layout, ch_layout, sizeof(ch_layout));
-+#endif
-+    AVRational tb = {1, frame->sample_rate > 0 ? frame->sample_rate : dsp->sample_rate};
-+    av_opt_set(src, "channel_layout", ch_layout, AV_OPT_SEARCH_CHILDREN);
-+    av_opt_set(src, "sample_fmt", av_get_sample_fmt_name((enum AVSampleFormat)frame->format), AV_OPT_SEARCH_CHILDREN);
++    AVRational tb = {1, sr};
++    av_opt_set(src, "channel_layout", layout_str, AV_OPT_SEARCH_CHILDREN);
++    av_opt_set(src, "sample_fmt", "fltp", AV_OPT_SEARCH_CHILDREN);
 +    av_opt_set_q(src, "time_base", tb, AV_OPT_SEARCH_CHILDREN);
-+    av_opt_set_int(src, "sample_rate", tb.den, AV_OPT_SEARCH_CHILDREN);
++    av_opt_set_int(src, "sample_rate", sr, AV_OPT_SEARCH_CHILDREN);
 +
 +    if(avfilter_init_str(src, NULL) < 0 ||
-+       avfilter_graph_create_filter(&dn, afftdn, "mic_afftdn", "nr=18:nf=-45:tn=1", NULL, graph) < 0 ||
++       avfilter_graph_create_filter(&dn, afftdn, "mic_afftdn", "nr=20:nf=-35:rf=-60:tn=1", NULL, graph) < 0 ||
++       avfilter_graph_create_filter(&fmt, aformat, "mic_aformat", aformat_args, NULL, graph) < 0 ||
 +       avfilter_init_str(sink, NULL) < 0 ||
 +       avfilter_link(src, 0, dn, 0) < 0 ||
-+       avfilter_link(dn, 0, sink, 0) < 0 ||
++       avfilter_link(dn, 0, fmt, 0) < 0 ||
++       avfilter_link(fmt, 0, sink, 0) < 0 ||
 +       avfilter_graph_config(graph, NULL) < 0) {
 +        avfilter_graph_free(&graph);
 +        gsr_log(GSR_LOG_LEVEL_WARNING, "mic DSP: could not initialize afftdn filter; passing dry audio");
 +        return false;
 +    }
-+    av_buffersink_set_frame_size(sink, frame->nb_samples);
++    av_buffersink_set_frame_size(sink, n);
 +
-+    dsp->ff_out = av_frame_alloc();
-+    if(!dsp->ff_out) {
++    AVFrame *ff_in = av_frame_alloc();
++    AVFrame *ff_out = av_frame_alloc();
++    if(!ff_in || !ff_out) {
++        av_frame_free(&ff_in);
++        av_frame_free(&ff_out);
 +        avfilter_graph_free(&graph);
 +        return false;
 +    }
++    ff_in->format = AV_SAMPLE_FMT_FLTP;
++    ff_in->sample_rate = sr;
++    ff_in->nb_samples = n;
++#if LIBAVUTIL_VERSION_MAJOR < 58
++    ff_in->channel_layout = (ch == 1) ? AV_CH_LAYOUT_MONO : AV_CH_LAYOUT_STEREO;
++    ff_in->channels = ch;
++#else
++    av_channel_layout_default(&ff_in->ch_layout, ch);
++#endif
++    if(av_frame_get_buffer(ff_in, 0) < 0) {
++        av_frame_free(&ff_in);
++        av_frame_free(&ff_out);
++        avfilter_graph_free(&graph);
++        return false;
++    }
++
 +    dsp->ff_graph = graph;
 +    dsp->ff_src = src;
 +    dsp->ff_sink = sink;
++    dsp->ff_in = ff_in;
++    dsp->ff_out = ff_out;
++    dsp->ff_sr = sr;
++    dsp->ff_ch = ch;
++    dsp->ff_frame_size = n;
 +    return true;
 +}
 +
@@ -547,14 +720,47 @@ index 0000000..2a12d58
 +            dsp->rnn[c] = NULL;
 +        }
 +    }
++    if(dsp->rnn_swr_up) {
++        swr_free(&dsp->rnn_swr_up);
++        dsp->rnn_swr_up = NULL;
++    }
++    if(dsp->rnn_swr_down) {
++        swr_free(&dsp->rnn_swr_down);
++        dsp->rnn_swr_down = NULL;
++    }
++    dsp->rnn_ch = 0;
++    dsp->rnn_sr = 0;
 +    dsp->rnn_in_len = 0;
 +    dsp->rnn_out_len = 0;
 +}
 +
-+static bool init_rnnoise(gsr_mic_dsp *dsp, int channels) {
-+    if(dsp->rnn[0])
++static SwrContext *create_fltp_resampler(int ch, int in_sr, int out_sr) {
++    SwrContext *swr = NULL;
++#if LIBAVUTIL_VERSION_MAJOR < 58
++    const int64_t layout = (ch == 1) ? AV_CH_LAYOUT_MONO : AV_CH_LAYOUT_STEREO;
++    swr = swr_alloc_set_opts(NULL, layout, AV_SAMPLE_FMT_FLTP, out_sr,
++                             layout, AV_SAMPLE_FMT_FLTP, in_sr, 0, NULL);
++    if(!swr)
++        return NULL;
++#else
++    AVChannelLayout layout;
++    av_channel_layout_default(&layout, ch);
++    if(swr_alloc_set_opts2(&swr, &layout, AV_SAMPLE_FMT_FLTP, out_sr,
++                           &layout, AV_SAMPLE_FMT_FLTP, in_sr, 0, NULL) < 0)
++        return NULL;
++#endif
++    if(swr_init(swr) < 0) {
++        swr_free(&swr);
++        return NULL;
++    }
++    return swr;
++}
++
++static bool init_rnnoise(gsr_mic_dsp *dsp, int sr, int ch, int n) {
++    if(dsp->rnn[0] && dsp->rnn_ch == ch && dsp->rnn_sr == sr)
 +        return true;
-+    int ch = channels > GSR_MIC_DSP_MAX_CH ? GSR_MIC_DSP_MAX_CH : channels;
++    destroy_rnnoise(dsp);
++
 +    for(int c = 0; c < ch; ++c) {
 +        dsp->rnn[c] = rnnoise_create(NULL);
 +        if(!dsp->rnn[c]) {
@@ -562,10 +768,22 @@ index 0000000..2a12d58
 +            return false;
 +        }
 +    }
-+    /* Prime one small block of silence so every incoming AVFrame yields exact nb_samples out. */
-+    memset(dsp->rnn_out, 0, sizeof(dsp->rnn_out));
++    if(sr != GSR_RNN_SAMPLE_RATE) {
++        dsp->rnn_swr_up = create_fltp_resampler(ch, sr, GSR_RNN_SAMPLE_RATE);
++        dsp->rnn_swr_down = create_fltp_resampler(ch, GSR_RNN_SAMPLE_RATE, sr);
++        if(!dsp->rnn_swr_up || !dsp->rnn_swr_down) {
++            destroy_rnnoise(dsp);
++            gsr_log(GSR_LOG_LEVEL_WARNING, "mic DSP: could not initialize RNNoise resampler for %d Hz", sr);
++            return false;
++        }
++    }
++
++    dsp->rnn_ch = ch;
++    dsp->rnn_sr = sr;
 +    dsp->rnn_in_len = 0;
-+    dsp->rnn_out_len = GSR_RNN_FRAME;
++    memset(dsp->rnn_out, 0, sizeof(dsp->rnn_out));
++    /* Opus uses 960 = 2 * 480 (zero extra prime); AAC uses 1024 (prime one 480-sample block). */
++    dsp->rnn_out_len = (sr == GSR_RNN_SAMPLE_RATE && (n % GSR_RNN_FRAME) == 0) ? 0 : GSR_RNN_FRAME;
 +    return true;
 +}
 +
@@ -573,7 +791,7 @@ index 0000000..2a12d58
 +    gsr_mic_dsp *dsp = calloc(1, sizeof(*dsp));
 +    if(!dsp)
 +        return NULL;
-+    dsp->sample_rate = sample_rate > 0 ? sample_rate : 48000;
++    dsp->sample_rate = sample_rate > 0 ? sample_rate : GSR_RNN_SAMPLE_RATE;
 +    dsp->channels = channels > 0 ? channels : 1;
 +    dsp->frame_size = frame_size > 0 ? frame_size : 960;
 +    dsp->gate_attenuation = 1.0f;
@@ -588,37 +806,46 @@ index 0000000..2a12d58
 +    free(dsp);
 +}
 +
-+static void process_afftdn(gsr_mic_dsp *dsp, AVFrame *frame) {
-+    if(!init_afftdn(dsp, frame))
++static void process_afftdn(gsr_mic_dsp *dsp, int sr, int ch, int n) {
++    if(!init_afftdn(dsp, sr, ch, n))
 +        return;
-+    if(av_buffersrc_write_frame(dsp->ff_src, frame) < 0)
++    if(av_frame_make_writable(dsp->ff_in) < 0)
++        return;
++    for(int c = 0; c < ch; ++c)
++        memcpy(dsp->ff_in->extended_data[c], dsp->work[c], (size_t)n * sizeof(float));
++    if(av_buffersrc_write_frame(dsp->ff_src, dsp->ff_in) < 0)
 +        return;
 +    if(av_buffersink_get_frame(dsp->ff_sink, dsp->ff_out) >= 0) {
-+        const int ch = frame->ch_layout.nb_channels;
-+        const int planes = av_sample_fmt_is_planar((enum AVSampleFormat)frame->format) ? ch : 1;
-+        const int bytes = frame->nb_samples * av_get_bytes_per_sample((enum AVSampleFormat)frame->format) * (planes == 1 ? ch : 1);
-+        for(int p = 0; p < planes; ++p)
-+            memcpy(frame->extended_data[p], dsp->ff_out->extended_data[p], (size_t)bytes);
++        if(dsp->ff_out->format == AV_SAMPLE_FMT_FLTP &&
++           dsp->ff_out->nb_samples == n &&
++#if LIBAVUTIL_VERSION_MAJOR < 58
++           dsp->ff_out->channels == ch
++#else
++           dsp->ff_out->ch_layout.nb_channels == ch
++#endif
++        ) {
++            for(int c = 0; c < ch; ++c)
++                memcpy(dsp->work[c], dsp->ff_out->extended_data[c], (size_t)n * sizeof(float));
++        }
 +        av_frame_unref(dsp->ff_out);
++    } else {
++        /* First priming frame: emit silence rather than leaking uninitialized or raw loud audio. */
++        for(int c = 0; c < ch; ++c)
++            memset(dsp->work[c], 0, (size_t)n * sizeof(float));
 +    }
 +}
 +
-+static void process_rnnoise_fltp(gsr_mic_dsp *dsp, AVFrame *frame) {
-+    const int n = frame->nb_samples;
-+    int ch = frame->ch_layout.nb_channels;
-+    if(ch > GSR_MIC_DSP_MAX_CH)
-+        ch = GSR_MIC_DSP_MAX_CH;
-+    if(n <= 0 || n > GSR_RNN_BUF_CAP / 2 || !init_rnnoise(dsp, ch))
++static void rnnoise_feed_and_drain(gsr_mic_dsp *dsp, int ch, const float *const *in_ptrs, int in_n) {
++    if(in_n <= 0 || in_n > GSR_RNN_BUF_CAP / 2)
 +        return;
-+
-+    if(dsp->rnn_in_len + n > GSR_RNN_BUF_CAP)
++    if(dsp->rnn_in_len + in_n > GSR_RNN_BUF_CAP)
 +        dsp->rnn_in_len = 0;
 +    for(int c = 0; c < ch; ++c) {
-+        const float *src = (const float *)frame->extended_data[c];
-+        for(int i = 0; i < n; ++i)
++        const float *src = in_ptrs[c];
++        for(int i = 0; i < in_n; ++i)
 +            dsp->rnn_in[c][dsp->rnn_in_len + i] = src[i] * 32768.0f;
 +    }
-+    dsp->rnn_in_len += n;
++    dsp->rnn_in_len += in_n;
 +
 +    while(dsp->rnn_in_len >= GSR_RNN_FRAME && dsp->rnn_out_len + GSR_RNN_FRAME <= GSR_RNN_BUF_CAP) {
 +        for(int c = 0; c < ch; ++c) {
@@ -633,21 +860,77 @@ index 0000000..2a12d58
 +        }
 +        dsp->rnn_out_len += GSR_RNN_FRAME;
 +    }
-+
-+    if(dsp->rnn_out_len >= n) {
-+        for(int c = 0; c < ch; ++c) {
-+            float *dst = (float *)frame->extended_data[c];
-+            memcpy(dst, dsp->rnn_out[c], (size_t)n * sizeof(float));
-+        }
-+        dsp->rnn_out_len -= n;
-+        if(dsp->rnn_out_len > 0) {
-+            for(int c = 0; c < ch; ++c)
-+                memmove(dsp->rnn_out[c], dsp->rnn_out[c] + n, (size_t)dsp->rnn_out_len * sizeof(float));
-+        }
-+    }
 +}
 +
-+static void process_gate(gsr_mic_dsp *dsp, AVFrame *frame, int ns_mode, bool auto_sens, int sens_db) {
++static void process_rnnoise(gsr_mic_dsp *dsp, int sr, int ch, int n) {
++    if(!init_rnnoise(dsp, sr, ch, n))
++        return;
++
++    if(sr == GSR_RNN_SAMPLE_RATE) {
++        const float *in_ptrs[GSR_MIC_DSP_MAX_CH];
++        for(int c = 0; c < ch; ++c)
++            in_ptrs[c] = dsp->work[c];
++        rnnoise_feed_and_drain(dsp, ch, in_ptrs, n);
++        if(dsp->rnn_out_len >= n) {
++            for(int c = 0; c < ch; ++c)
++                memcpy(dsp->work[c], dsp->rnn_out[c], (size_t)n * sizeof(float));
++            dsp->rnn_out_len -= n;
++            if(dsp->rnn_out_len > 0) {
++                for(int c = 0; c < ch; ++c)
++                    memmove(dsp->rnn_out[c], dsp->rnn_out[c] + n, (size_t)dsp->rnn_out_len * sizeof(float));
++            }
++        } else {
++            for(int c = 0; c < ch; ++c)
++                memset(dsp->work[c], 0, (size_t)n * sizeof(float));
++        }
++        return;
++    }
++
++    /* Non-48 kHz (e.g. 44.1 kHz): resample up to 48 kHz, run RNNoise on both channels, resample back. */
++    const uint8_t *up_in[GSR_MIC_DSP_MAX_CH];
++    uint8_t *up_out[GSR_MIC_DSP_MAX_CH];
++    for(int c = 0; c < ch; ++c) {
++        up_in[c] = (const uint8_t *)dsp->work[c];
++        up_out[c] = (uint8_t *)dsp->rnn_rs_in[c];
++    }
++    const int up_n = swr_convert(dsp->rnn_swr_up, up_out, GSR_RNN_BUF_CAP / 2, up_in, n);
++    if(up_n > 0) {
++        const float *in_ptrs[GSR_MIC_DSP_MAX_CH];
++        for(int c = 0; c < ch; ++c)
++            in_ptrs[c] = dsp->rnn_rs_in[c];
++        rnnoise_feed_and_drain(dsp, ch, in_ptrs, up_n);
++    }
++
++    if(dsp->rnn_out_len > 0) {
++        const uint8_t *dn_in[GSR_MIC_DSP_MAX_CH];
++        uint8_t *dn_out[GSR_MIC_DSP_MAX_CH];
++        for(int c = 0; c < ch; ++c) {
++            dn_in[c] = (const uint8_t *)dsp->rnn_out[c];
++            dn_out[c] = (uint8_t *)dsp->rnn_rs_out[c];
++        }
++        const int consume = dsp->rnn_out_len > GSR_RNN_BUF_CAP / 2 ? GSR_RNN_BUF_CAP / 2 : dsp->rnn_out_len;
++        const int dn_n = swr_convert(dsp->rnn_swr_down, dn_out, n, dn_in, consume);
++        dsp->rnn_out_len -= consume;
++        if(dsp->rnn_out_len > 0) {
++            for(int c = 0; c < ch; ++c)
++                memmove(dsp->rnn_out[c], dsp->rnn_out[c] + consume, (size_t)dsp->rnn_out_len * sizeof(float));
++        }
++        if(dn_n > 0) {
++            const int copy_n = dn_n < n ? dn_n : n;
++            const int pad = n - copy_n;
++            for(int c = 0; c < ch; ++c) {
++                if(pad > 0)
++                    memset(dsp->work[c], 0, (size_t)pad * sizeof(float));
++                memcpy(dsp->work[c] + pad, dsp->rnn_rs_out[c], (size_t)copy_n * sizeof(float));
++            }
++            return;
++        }
++    }
++    for(int c = 0; c < ch; ++c)
++        memset(dsp->work[c], 0, (size_t)n * sizeof(float));
++}
++
++static void process_gate(gsr_mic_dsp *dsp, int sr, int ch, int n, int ns_mode, bool auto_sens, int sens_db) {
 +    if(!auto_sens && sens_db <= -60) {
 +        dsp->gate_open = true;
 +        dsp->gate_attenuation = 1.0f;
@@ -658,22 +941,17 @@ index 0000000..2a12d58
 +    const float close_db = fmaxf(-96.0f, open_db - 6.0f);
 +    const float open_thr = db_to_lin(open_db);
 +    const float close_thr = db_to_lin(close_db);
-+    const float sr = (float)(frame->sample_rate > 0 ? frame->sample_rate : dsp->sample_rate);
-+    const float sr_i = 1.0f / sr;
-+    const float attack_rate = 1.0f / (0.015f * sr);
-+    const float release_rate = 1.0f / (0.150f * sr);
-+    const float decay_rate = (open_thr - close_thr) / ((1.0f / 75.0f) * sr);
++    const float sr_f = (float)sr;
++    const float sr_i = 1.0f / sr_f;
++    const float attack_rate = 1.0f / (0.015f * sr_f);
++    const float release_rate = 1.0f / (0.150f * sr_f);
++    const float decay_rate = (open_thr - close_thr) / ((1.0f / 75.0f) * sr_f);
 +    const float hold_time = 0.200f;
-+    const int ch = frame->ch_layout.nb_channels;
-+    const int n = frame->nb_samples;
-+    if(av_get_packed_sample_fmt((enum AVSampleFormat)frame->format) != AV_SAMPLE_FMT_FLT ||
-+       !av_sample_fmt_is_planar((enum AVSampleFormat)frame->format))
-+        return;
 +
 +    for(int i = 0; i < n; ++i) {
 +        float cur = 0.0f;
 +        for(int c = 0; c < ch; ++c) {
-+            float v = fabsf(((float *)frame->extended_data[c])[i]);
++            float v = fabsf(dsp->work[c][i]);
 +            if(v > cur) cur = v;
 +        }
 +        if(cur > open_thr && !dsp->gate_open)
@@ -682,7 +960,7 @@ index 0000000..2a12d58
 +            dsp->gate_held_time = 0.0f;
 +            dsp->gate_open = false;
 +        }
-+        dsp->gate_level = fmaxf(dsp->gate_level, cur) - decay_rate;
++        dsp->gate_level = fmaxf(0.0f, fmaxf(dsp->gate_level, cur) - decay_rate);
 +        if(dsp->gate_open) {
 +            dsp->gate_attenuation = fminf(1.0f, dsp->gate_attenuation + attack_rate);
 +        } else {
@@ -691,7 +969,7 @@ index 0000000..2a12d58
 +                dsp->gate_attenuation = fmaxf(0.0f, dsp->gate_attenuation - release_rate);
 +        }
 +        for(int c = 0; c < ch; ++c)
-+            ((float *)frame->extended_data[c])[i] *= dsp->gate_attenuation;
++            dsp->work[c][i] *= dsp->gate_attenuation;
 +    }
 +}
 +
@@ -706,14 +984,30 @@ index 0000000..2a12d58
 +    if(ns_mode == 0 && !gate_on) {
 +        dsp->gate_open = true;
 +        dsp->gate_attenuation = 1.0f;
++        dsp->gate_held_time = 0.0f;
 +        return;
 +    }
++
++#if LIBAVUTIL_VERSION_MAJOR < 58
++    const int raw_ch = frame->channels;
++#else
++    const int raw_ch = frame->ch_layout.nb_channels;
++#endif
++    const int ch = raw_ch > GSR_MIC_DSP_MAX_CH ? GSR_MIC_DSP_MAX_CH : raw_ch;
++    const int n = frame->nb_samples;
++    const int sr = frame->sample_rate > 0 ? frame->sample_rate : dsp->sample_rate;
++    if(!extract_frame_to_fltp(frame, dsp->work, ch, n))
++        return;
++
 +    if(ns_mode == 1)
-+        process_afftdn(dsp, frame);
-+    else if(ns_mode == 2 && frame->format == AV_SAMPLE_FMT_FLTP)
-+        process_rnnoise_fltp(dsp, frame);
++        process_afftdn(dsp, sr, ch, n);
++    else if(ns_mode == 2)
++        process_rnnoise(dsp, sr, ch, n);
++
 +    if(gate_on)
-+        process_gate(dsp, frame, ns_mode, auto_sens, sens_db);
++        process_gate(dsp, sr, ch, n, ns_mode, auto_sens, sens_db);
++
++    write_fltp_to_frame(frame, dsp->work, ch, n);
 +}
 diff --git a/vendor/rnnoise/include/rnnoise.h b/vendor/rnnoise/include/rnnoise.h
 new file mode 100644
