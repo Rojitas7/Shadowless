@@ -57,21 +57,22 @@ mod linux {
                 tooltip: title,
             }
         }
-        fn update(&mut self, visual: TrayVisual, tooltip: Option<&str>) -> bool {
-            let mut changed = false;
+        fn update(&mut self, visual: TrayVisual, tooltip: Option<&str>) -> (bool, bool) {
+            let mut icon_changed = false;
+            let mut tip_changed = false;
             if self.visual != visual {
                 self.visual = visual;
                 self.pix24 = render_argb32(24, visual);
                 self.pix48 = render_argb32(48, visual);
-                changed = true;
+                icon_changed = true;
             }
             if let Some(tip) = tooltip {
                 if self.tooltip != tip {
                     self.tooltip = tip.to_owned();
-                    changed = true;
+                    tip_changed = true;
                 }
             }
-            changed
+            (icon_changed, tip_changed)
         }
     }
 
@@ -175,11 +176,15 @@ mod linux {
         }
     }
 
-    fn emit_sni_refresh(conn: &Connection) {
+    fn emit_sni_refresh(conn: &Connection, icon_changed: bool, tip_changed: bool) {
         if let Ok(iface) = conn.object_server().interface::<_, Item>("/StatusNotifierItem") {
             let emitter = iface.signal_emitter();
-            let _ = zbus::block_on(Item::new_icon(emitter));
-            let _ = zbus::block_on(Item::new_tool_tip(emitter));
+            if icon_changed {
+                let _ = zbus::block_on(Item::new_icon(emitter));
+            }
+            if tip_changed {
+                let _ = zbus::block_on(Item::new_tool_tip(emitter));
+            }
         }
     }
 
@@ -194,14 +199,14 @@ mod linux {
         }
 
         pub fn set_state(&self, visual: TrayVisual, tooltip: &str) {
-            let changed = self
+            let (icon_changed, tip_changed) = self
                 .dynamic
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .update(visual, Some(tooltip));
-            if changed {
+            if icon_changed || tip_changed {
                 if let Some(conn) = &self.conn {
-                    emit_sni_refresh(conn);
+                    emit_sni_refresh(conn, icon_changed, tip_changed);
                 }
             }
         }

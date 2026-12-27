@@ -193,7 +193,8 @@ impl Resolver {
         let runtime = detect_runtime(chain);
         let steam_env_id = find_steam_env_id(chain);
         let compatdata_id = find_compatdata_app_id(chain);
-        let resolved_steam_id = steam_env_id.or(compatdata_id);
+        let window_steam_id = find_steam_window_class_id(chain);
+        let resolved_steam_id = steam_env_id.or(compatdata_id).or(window_steam_id);
 
         // 1. Manual override always wins.
         for ov in &self.overrides {
@@ -262,10 +263,10 @@ impl Resolver {
             };
         }
 
-        if is_minecraft_prism(chain) {
+        if let Some((id, name)) = detect_minecraft(chain) {
             return GameIdentity {
-                id: "minecraft:prism".to_owned(),
-                display_name: "Minecraft".to_owned(),
+                id: id.to_owned(),
+                display_name: name.to_owned(),
                 steam_app_id: None,
                 confidence: Confidence::High,
                 provenance: Provenance::KnownRule,
@@ -294,7 +295,7 @@ impl Resolver {
             };
         }
 
-        // 5. Steam native / Proton / Wine via env or compatdata.
+        // 5. Steam native / Proton / Wine via env, compatdata, or Hyprland `steam_app_<id>` window class.
         if let Some(app_id) = resolved_steam_id {
             let provenance = if steam_env_id.is_some() {
                 if target.env.contains_key("SteamAppId") || target.env.contains_key("SteamGameId") {
@@ -302,8 +303,10 @@ impl Resolver {
                 } else {
                     Provenance::ProcessTree
                 }
-            } else {
+            } else if compatdata_id.is_some() {
                 Provenance::SteamCompatdata
+            } else {
+                Provenance::WindowSignal
             };
             let display_name = self
                 .steam_titles
@@ -586,19 +589,18 @@ fn detect_osu(
     None
 }
 
-fn is_minecraft_prism(chain: &[ProcessFacts]) -> bool {
-    let Some(target) = chain.first() else {
-        return false;
-    };
+fn detect_minecraft(chain: &[ProcessFacts]) -> Option<(&'static str, &'static str)> {
+    let target = chain.first()?;
     let is_java = target.exe_name.as_deref().is_some_and(|e| {
         let l = e.to_ascii_lowercase();
-        l == "java" || l == "javaw" || l == "javaw.exe"
+        l == "java" || l == "javaw" || l == "javaw.exe" || l == "java.exe"
     });
     if !is_java {
-        return false;
+        return None;
     }
 
-    let mut has_prism_or_mc = false;
+    let mut is_prism = false;
+    let mut is_mc = false;
     for p in chain {
         if p.exe_name
             .as_deref()
@@ -607,7 +609,17 @@ fn is_minecraft_prism(chain: &[ProcessFacts]) -> bool {
                 .as_deref()
                 .is_some_and(|id| id.eq_ignore_ascii_case("org.prismlauncher.PrismLauncher"))
         {
-            has_prism_or_mc = true;
+            is_prism = true;
+            is_mc = true;
+        }
+        for win_hint in [p.window_class.as_deref(), p.window_title.as_deref()]
+            .into_iter()
+            .flatten()
+        {
+            let l = win_hint.trim().to_ascii_lowercase();
+            if l.starts_with("minecraft") {
+                is_mc = true;
+            }
         }
         let paths = p
             .cwd
@@ -617,15 +629,50 @@ fn is_minecraft_prism(chain: &[ProcessFacts]) -> bool {
             .chain(p.cmdline.iter());
         for text in paths {
             let l = text.to_ascii_lowercase();
-            if l.contains("prismlauncher/instances")
-                || l.contains("prismlauncher\\instances")
-                || l.contains("net.minecraft.client.main.main")
+            if l.contains("prismlauncher/instances") || l.contains("prismlauncher\\instances") {
+                is_prism = true;
+                is_mc = true;
+            } else if l.contains("net.minecraft")
+                || l.contains("com.mojang")
+                || l.contains("/.minecraft")
+                || l.contains("\\.minecraft")
+                || l.contains("net.fabricmc")
+                || l.contains("net.minecraftforge")
+                || l.contains("net.neoforged")
+                || l.contains("org.quiltmc")
+                || l.contains("cpw.mods.bootstraplauncher")
+                || l.contains("modrinth")
+                || l.contains("multimc")
+                || l.contains("atlauncher")
+                || l.contains("gdlauncher")
             {
-                has_prism_or_mc = true;
+                is_mc = true;
             }
         }
     }
-    has_prism_or_mc
+    if is_prism {
+        Some(("minecraft:prism", "Minecraft"))
+    } else if is_mc {
+        Some(("minecraft:java", "Minecraft"))
+    } else {
+        None
+    }
+}
+
+fn find_steam_window_class_id(chain: &[ProcessFacts]) -> Option<u32> {
+    for p in chain {
+        if let Some(class) = p.window_class.as_deref() {
+            let lower = class.trim().to_ascii_lowercase();
+            if let Some(rest) = lower.strip_prefix("steam_app_") {
+                if let Ok(id) = rest.parse::<u32>() {
+                    if id > 0 {
+                        return Some(id);
+                    }
+                }
+            }
+        }
+    }
+    None
 }
 
 fn detect_runtime(chain: &[ProcessFacts]) -> RuntimeKind {

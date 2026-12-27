@@ -32,6 +32,25 @@ const GENERIC_BARE_EXES: &[&str] = &[
     "nw.exe",
 ];
 
+const WRAPPER_EXES: &[&str] = &[
+    "wine",
+    "wine64",
+    "wine-preloader",
+    "wine64-preloader",
+    "wineserver",
+    "proton",
+    "reaper",
+    "pressure-vessel",
+    "pv-bwrap",
+    "gamemoderun",
+    "mangohud",
+    "env",
+    "sh",
+    "bash",
+    "python",
+    "python3",
+];
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CatalogMatch {
     pub id: String,
@@ -166,89 +185,137 @@ impl OfflineCatalog {
 
     /// Match a process against the offline catalog using path suffixes first (highest specificity),
     /// then single-exe lookup with install-path disambiguation on collisions.
+    /// Inspects both `exe_path`/`exe_name` and `cmdline` so Wine/Proton loaders (`wine64-preloader`)
+    /// resolve to the Windows `.exe` passed on the command line.
     pub fn lookup(&self, facts: &ProcessFacts) -> Option<CatalogMatch> {
         if self.is_empty() {
             return None;
         }
-        let norm_full_path = facts
-            .exe_path
+        let exe_lower = facts
+            .exe_name
             .as_deref()
-            .or_else(|| facts.cmdline.first().map(String::as_str))
-            .map(normalize_full_path);
+            .map(|s| s.trim().to_ascii_lowercase());
+        let is_wrapper = exe_lower
+            .as_deref()
+            .is_none_or(|e| WRAPPER_EXES.contains(&e));
+
+        let mut candidate_paths: Vec<String> = Vec::new();
+        if let Some(p) = facts.exe_path.as_deref().filter(|s| !s.trim().is_empty()) {
+            candidate_paths.push(normalize_full_path(p));
+        }
+        if is_wrapper {
+            for (idx, arg) in facts.cmdline.iter().enumerate() {
+                let trimmed = arg.trim();
+                if trimmed.is_empty() || trimmed.starts_with('-') {
+                    continue;
+                }
+                let lower = trimmed.to_ascii_lowercase();
+                if idx == 0 || trimmed.contains('/') || trimmed.contains('\\') || lower.ends_with(".exe") {
+                    candidate_paths.push(normalize_full_path(trimmed));
+                }
+            }
+        } else if facts.exe_path.is_none() {
+            if let Some(first) = facts.cmdline.first().map(|s| s.trim()).filter(|s| !s.is_empty()) {
+                candidate_paths.push(normalize_full_path(first));
+            }
+        }
 
         // 1. Multi-segment suffix match (Adsum-style path match, e.g. `.../bin/win64/game.exe`).
-        if let Some(full) = norm_full_path.as_deref() {
-            let mut best: Option<(&str, usize)> = None;
+        let mut best_suffix: Option<(&str, usize)> = None;
+        for full in &candidate_paths {
             for (suffix, name) in &self.suffixes {
                 if full.ends_with(suffix.as_str()) {
                     let len = suffix.len();
-                    if best.is_none_or(|(_, prev)| len > prev) {
-                        best = Some((name.as_str(), len));
+                    if best_suffix.is_none_or(|(_, prev)| len > prev) {
+                        best_suffix = Some((name.as_str(), len));
                     }
                 }
             }
-            if let Some((name, _)) = best {
-                return Some(CatalogMatch {
-                    id: format!("catalog:{}", slug(name)),
-                    display_name: name.to_owned(),
-                    path_specific: true,
-                });
-            }
         }
-
-        // 2. Single executable basename lookup.
-        let exe_key = facts
-            .exe_name
-            .as_deref()
-            .or_else(|| {
-                norm_full_path
-                    .as_deref()
-                    .and_then(|p| p.rsplit('/').next())
-            })
-            .map(|s| s.trim().to_ascii_lowercase())?;
-
-        if exe_key.is_empty() {
-            return None;
-        }
-        let candidates = self.by_exe.get(&exe_key)?;
-        if candidates.len() == 1 && !GENERIC_BARE_EXES.contains(&exe_key.as_str()) {
-            let name = &candidates[0];
+        if let Some((name, _)) = best_suffix {
             return Some(CatalogMatch {
                 id: format!("catalog:{}", slug(name)),
-                display_name: name.clone(),
-                path_specific: false,
+                display_name: name.to_owned(),
+                path_specific: true,
             });
         }
 
-        // 3. Collision or generic-exe disambiguation via install path / cwd.
-        let context_haystack = [
-            norm_full_path.as_deref().unwrap_or(""),
-            &facts
-                .cwd
-                .as_deref()
-                .map(normalize_full_path)
-                .unwrap_or_default(),
-        ]
-        .join(" ");
-        let hay_slug = slug(&context_haystack);
-        if hay_slug.is_empty() {
-            return None;
+        // 2. Single executable basename lookup (skipping runtime wrappers like wine64-preloader).
+        let mut basenames: Vec<String> = Vec::new();
+        let mut push_base = |raw: &str| {
+            let base = raw
+                .trim()
+                .replace('\\', "/")
+                .rsplit('/')
+                .next()
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            if base.is_empty() || WRAPPER_EXES.contains(&base.as_str()) {
+                return;
+            }
+            if !basenames.iter().any(|existing| existing == &base) {
+                basenames.push(base);
+            }
+        };
+        if let Some(exe) = facts.exe_name.as_deref() {
+            push_base(exe);
         }
-        let mut matched: Option<&str> = None;
-        for cand in candidates {
-            let cand_slug = slug(cand);
-            if cand_slug.len() >= 4 && hay_slug.contains(&cand_slug) {
-                if matched.is_some() {
-                    return None; // Still ambiguous
+        for path in &candidate_paths {
+            push_base(path);
+        }
+
+        let mut context_parts: Vec<&str> = candidate_paths.iter().map(String::as_str).collect();
+        let norm_cwd = facts.cwd.as_deref().map(normalize_full_path);
+        if let Some(cwd) = norm_cwd.as_deref() {
+            context_parts.push(cwd);
+        }
+        let hay_slug = slug(&context_parts.join(" "));
+
+        for base in &basenames {
+            let mut keys = vec![base.as_str()];
+            let with_exe = (!base.ends_with(".exe")).then(|| format!("{base}.exe"));
+            if let Some(ref exe_key) = with_exe {
+                keys.push(exe_key.as_str());
+            }
+            for key in keys {
+                let Some(candidates) = self.by_exe.get(key) else {
+                    continue;
+                };
+                if candidates.len() == 1 && !GENERIC_BARE_EXES.contains(&key) {
+                    let name = &candidates[0];
+                    return Some(CatalogMatch {
+                        id: format!("catalog:{}", slug(name)),
+                        display_name: name.clone(),
+                        path_specific: false,
+                    });
                 }
-                matched = Some(cand.as_str());
+                if hay_slug.is_empty() {
+                    continue;
+                }
+                let mut matched: Option<&str> = None;
+                let mut ambiguous = false;
+                for cand in candidates {
+                    let cand_slug = slug(cand);
+                    if cand_slug.len() >= 4 && hay_slug.contains(&cand_slug) {
+                        if matched.is_some() {
+                            ambiguous = true;
+                            break;
+                        }
+                        matched = Some(cand.as_str());
+                    }
+                }
+                if !ambiguous {
+                    if let Some(name) = matched {
+                        return Some(CatalogMatch {
+                            id: format!("catalog:{}", slug(name)),
+                            display_name: name.to_owned(),
+                            path_specific: true,
+                        });
+                    }
+                }
             }
         }
-        matched.map(|name| CatalogMatch {
-            id: format!("catalog:{}", slug(name)),
-            display_name: name.to_owned(),
-            path_specific: true,
-        })
+        None
     }
 }
 

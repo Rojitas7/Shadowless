@@ -30,7 +30,7 @@ export component VideoSection inherits VerticalLayout {
             SettingRow {
                 divider: false;
                 label: @tr("Display");
-                hint: @tr("Records the whole selected monitor. Game-only capture is planned for 0.4.1.");
+                hint: @tr("Records the whole selected monitor. Game-only capture is planned for a future release.");
                 help-body: @tr("Automatic records the primary display. A monitor that is unplugged later falls back to Automatic when recording starts. Applies to the next capture start.");
                 enabled: root.enabled;
                 DarkCombo { menu-width: 320px; labels: root.display-labels; values: root.display-ids; current: root.prefs[9]; picked(v) => { root.stage("capture_source", v); } }

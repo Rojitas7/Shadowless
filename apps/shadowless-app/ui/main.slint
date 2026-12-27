@@ -406,6 +406,7 @@ export component MainWindow inherits Window {
         chrome: (root.page == "editor" && root.editor-fullscreen) || (root.page == "player" && root.player-fullscreen) ? 2 : root.page == "editor" ? 1 : 0;
         settings-open: root.page == "settings";
         busy: root.committing;
+        replay-active: root.replay;
         overlays-enabled: root.capture-overlays-enabled;
         language: root.language;
         version-text: root.version-text;
@@ -893,7 +894,7 @@ export component MainWindow inherits Window {
         open: root.audio-exclusions-fingerprint != "";
         scroll-message: true;
         title: @tr("Application exclusions");
-        message: @tr("Application exclusions are unavailable in 0.4.0. When PC audio is enabled, it will include these apps: {}", root.audio-exclusions-names);
+        message: @tr("Application exclusions are unavailable in this version. When PC audio is enabled, it will include these apps: {}", root.audio-exclusions-names);
         confirm-text: @tr("Continue");
         cancel-text: @tr("Cancel");
         confirmed() => { root.audio-exclusions-acknowledged(root.audio-exclusions-fingerprint); }

@@ -1055,8 +1055,8 @@ fn apply_dashboard(window: &MainWindow, dashboard: Dashboard) {
 
 fn sync_tray_state(window: &MainWindow) {
     thread_local! {
-        static SAVING_TIMER: RefCell<Option<slint::Timer>> = const { RefCell::new(None) };
-        static SAVING_FRAME: std::cell::Cell<u8> = const { std::cell::Cell::new(0) };
+        static TRAY_TIMER: RefCell<Option<(slint::Timer, u64)>> = const { RefCell::new(None) };
+        static TRAY_FRAME: std::cell::Cell<u8> = const { std::cell::Cell::new(0) };
     }
     let error = window.get_error_text();
     let accent_name = window.global::<Theme>().get_accent_name();
@@ -1065,17 +1065,24 @@ fn sync_tray_state(window: &MainWindow) {
     let recording = window.get_recording();
     let paused = window.get_capture_paused();
     let saving = window.get_action_pending() && replay && error.is_empty();
+    let frame = TRAY_FRAME.with(|f| f.get());
 
     let (visual, tip) = if !error.is_empty() {
         (tray_icons::TrayVisual::Error, format!("Shadowless — Error: {error}"))
     } else if saving {
-        let frame = SAVING_FRAME.with(|f| f.get());
-        (tray_icons::TrayVisual::Saving { accent, frame }, "Shadowless — Saving replay…".into())
+        (
+            tray_icons::TrayVisual::Saving { accent, frame: frame % tray_icons::SAVING_FRAMES },
+            "Shadowless — Saving replay…".into(),
+        )
     } else if recording {
         let label = if paused { "Shadowless — Recording paused" } else { "Shadowless — Recording" };
-        (tray_icons::TrayVisual::Recording { accent, replay, paused }, label.into())
+        let rec_frame = if replay { frame % tray_icons::REPLAY_FRAMES } else { 0 };
+        (tray_icons::TrayVisual::Recording { accent, replay, paused, frame: rec_frame }, label.into())
     } else if replay {
-        (tray_icons::TrayVisual::Replay { accent }, "Shadowless — Instant Replay active".into())
+        (
+            tray_icons::TrayVisual::Replay { accent, frame: frame % tray_icons::REPLAY_FRAMES },
+            "Shadowless — Instant Replay active".into(),
+        )
     } else {
         (tray_icons::TrayVisual::Idle, "Shadowless".into())
     };
@@ -1087,21 +1094,24 @@ fn sync_tray_state(window: &MainWindow) {
     });
 
     if visual.is_animated() {
-        SAVING_TIMER.with(|slot| {
-            if slot.borrow().is_none() {
+        let step_ms = visual.step_ms();
+        let steps = visual.frame_count();
+        TRAY_TIMER.with(|slot| {
+            let needs_timer = slot.borrow().as_ref().is_none_or(|(_, ms)| *ms != step_ms);
+            if needs_timer {
                 let timer = slint::Timer::default();
                 let weak = window.as_weak();
-                timer.start(slint::TimerMode::Repeated, Duration::from_millis(125), move || {
+                timer.start(slint::TimerMode::Repeated, Duration::from_millis(step_ms), move || {
                     let Some(w) = weak.upgrade() else { return };
-                    SAVING_FRAME.with(|f| f.set((f.get().wrapping_add(1)) % 8));
+                    TRAY_FRAME.with(|f| f.set((f.get().wrapping_add(1)) % steps));
                     sync_tray_state(&w);
                 });
-                *slot.borrow_mut() = Some(timer);
+                *slot.borrow_mut() = Some((timer, step_ms));
             }
         });
     } else {
-        SAVING_TIMER.with(|slot| { *slot.borrow_mut() = None; });
-        SAVING_FRAME.with(|f| f.set(0));
+        TRAY_TIMER.with(|slot| { *slot.borrow_mut() = None; });
+        TRAY_FRAME.with(|f| f.set(0));
     }
 }
 

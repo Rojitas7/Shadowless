@@ -104,19 +104,8 @@ impl HyprlandAdapter {
         if trimmed.is_empty() || trimmed == "{}" {
             return None;
         }
-        let pid = extract_json_u32(trimmed, "pid");
-        let address = extract_json_string(trimmed, "address");
-        let class = extract_json_string(trimmed, "class");
-        let title = extract_json_string(trimmed, "title");
-        if pid.is_none() && address.is_none() && class.is_none() {
-            return None;
-        }
-        Some(ActiveWindowInfo {
-            pid,
-            address,
-            class,
-            title,
-        })
+        let value: serde_json::Value = serde_json::from_str(trimmed).ok()?;
+        active_window_from_value(&value)
     }
 
     /// Query `.socket.sock` with `j/activewindow` (hyprctl-equivalent).
@@ -466,18 +455,37 @@ fn normalize_hypr_address(addr: &str) -> String {
         .to_ascii_lowercase()
 }
 
+fn active_window_from_value(value: &serde_json::Value) -> Option<ActiveWindowInfo> {
+    let obj = value.as_object()?;
+    let pid = obj
+        .get("pid")
+        .and_then(|v| v.as_u64())
+        .and_then(|n| u32::try_from(n).ok())
+        .filter(|&n| n > 0);
+    let str_field = |k: &str| {
+        obj.get(k)
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+    };
+    let address = str_field("address");
+    let class = str_field("class");
+    let title = str_field("title");
+    if pid.is_none() && address.is_none() && class.is_none() {
+        return None;
+    }
+    Some(ActiveWindowInfo {
+        pid,
+        address,
+        class,
+        title,
+    })
+}
+
 fn find_client_by_address(clients_json: &str, normalized_addr: &str) -> Option<ActiveWindowInfo> {
-    // Split top-level objects in `j/clients` array by `"address"` occurrences.
-    let mut start = 0;
-    while let Some(pos) = clients_json[start..].find("\"address\"") {
-        let abs = start + pos;
-        let obj_start = clients_json[..abs].rfind('{').unwrap_or(abs);
-        let next_obj = clients_json[abs + 9..]
-            .find("\"address\"")
-            .map(|rel| abs + 9 + rel)
-            .unwrap_or(clients_json.len());
-        let slice = &clients_json[obj_start..next_obj];
-        if let Some(info) = HyprlandAdapter::parse_activewindow_json(slice) {
+    let clients: Vec<serde_json::Value> = serde_json::from_str(clients_json).ok()?;
+    for entry in &clients {
+        if let Some(info) = active_window_from_value(entry) {
             if info
                 .address
                 .as_deref()
@@ -486,50 +494,6 @@ fn find_client_by_address(clients_json: &str, normalized_addr: &str) -> Option<A
                 return Some(info);
             }
         }
-        start = abs + 9;
-    }
-    None
-}
-
-fn extract_json_u32(json: &str, key: &str) -> Option<u32> {
-    let needle = format!("\"{key}\"");
-    let pos = json.find(&needle)?;
-    let rest = &json[pos + needle.len()..];
-    let colon = rest.find(':')?;
-    let after = rest[colon + 1..].trim_start();
-    let digits: String = after.chars().take_while(|c| c.is_ascii_digit()).collect();
-    if digits.is_empty() {
-        return None;
-    }
-    let val = digits.parse::<u32>().ok()?;
-    if val == 0 { None } else { Some(val) }
-}
-
-fn extract_json_string(json: &str, key: &str) -> Option<String> {
-    let needle = format!("\"{key}\"");
-    let pos = json.find(&needle)?;
-    let rest = &json[pos + needle.len()..];
-    let colon = rest.find(':')?;
-    let after = rest[colon + 1..].trim_start();
-    if !after.starts_with('"') {
-        return None;
-    }
-    let mut out = String::new();
-    let mut escaped = false;
-    for ch in after[1..].chars() {
-        if escaped {
-            out.push(ch);
-            escaped = false;
-            continue;
-        }
-        if ch == '\\' {
-            escaped = true;
-            continue;
-        }
-        if ch == '"' {
-            return Some(out);
-        }
-        out.push(ch);
     }
     None
 }

@@ -290,3 +290,117 @@ fn windows_provider_stub_is_safe_noop() {
     assert!(!win.is_pid_alive(1234));
     assert!(win.read_process_facts(1234).is_none());
 }
+
+#[test]
+fn wine_and_native_games_match_offline_catalog_via_cmdline_and_exe_fallback() {
+    let mut resolver = Resolver::default();
+    resolver.catalog = shadowless_game_identity::catalog::OfflineCatalog::from_json_bytes(
+        br#"{"games":[
+            {"n":"Rocket League","e":["Binaries/Win64/RocketLeague.exe","RocketLeague.exe"]},
+            {"n":"Elden Ring","e":["eldenring.exe"]}
+        ]}"#,
+    )
+    .expect("catalog");
+
+    let wine_rl = ProcessFacts {
+        pid: 601,
+        exe_name: Some("wine64-preloader".into()),
+        exe_path: Some("/usr/bin/wine64-preloader".into()),
+        cmdline: vec![
+            r"Z:\games\RocketLeague\Binaries\Win64\RocketLeague.exe".into(),
+            "-dx11".into(),
+        ],
+        ..Default::default()
+    };
+    let id = resolver.resolve_chain(&[wine_rl]);
+    assert_eq!(id.display_name, "Rocket League");
+    assert_eq!(id.confidence, Confidence::High);
+    assert_eq!(id.provenance, Provenance::OfflineCatalog);
+
+    let native_er = ProcessFacts {
+        pid: 602,
+        exe_name: Some("eldenring".into()),
+        exe_path: Some("/opt/games/eldenring".into()),
+        ..Default::default()
+    };
+    let id2 = resolver.resolve_chain(&[native_er]);
+    assert_eq!(id2.display_name, "Elden Ring");
+    assert_eq!(id2.confidence, Confidence::Medium);
+    assert_eq!(id2.provenance, Provenance::OfflineCatalog);
+
+    // Non-wrapper apps passing a game filename as an argument must NOT false-positive.
+    let editor = ProcessFacts {
+        pid: 603,
+        exe_name: Some("firefox".into()),
+        exe_path: Some("/usr/lib/firefox/firefox".into()),
+        cmdline: vec!["/usr/lib/firefox/firefox".into(), "/tmp/RocketLeague.exe".into()],
+        ..Default::default()
+    };
+    let id3 = resolver.resolve_chain(&[editor]);
+    assert_ne!(id3.display_name, "Rocket League");
+    assert_eq!(id3.confidence, Confidence::Low);
+}
+
+#[test]
+fn hyprland_steam_app_window_class_and_nested_workspace_json_resolve_game() {
+    let json = r#"{
+        "address": "0x564d95f8c010",
+        "workspace": { "address": "1", "id": 1, "name": "1" },
+        "class": "steam_app_730",
+        "title": "Counter-Strike 2 \"pid\": 999",
+        "pid": 4321
+    }"#;
+    let info = shadowless_game_identity::window::HyprlandAdapter::parse_activewindow_json(json)
+        .expect("hyprland window");
+    assert_eq!(info.pid, Some(4321));
+    assert_eq!(info.address.as_deref(), Some("0x564d95f8c010"));
+    assert_eq!(info.class.as_deref(), Some("steam_app_730"));
+
+    let mut resolver = Resolver::default();
+    resolver.steam_titles.insert(730, "Counter-Strike 2".into());
+    let facts = ProcessFacts {
+        pid: 4321,
+        exe_name: Some("cs2".into()),
+        window_class: info.class,
+        window_title: info.title,
+        is_active_window: true,
+        ..Default::default()
+    };
+    let id = resolver.resolve_chain(&[facts]);
+    assert_eq!(id.id, "steam:730");
+    assert_eq!(id.display_name, "Counter-Strike 2");
+    assert_eq!(id.confidence, Confidence::High);
+    assert_eq!(id.provenance, Provenance::WindowSignal);
+}
+
+#[test]
+fn detects_minecraft_java_under_fabric_neoforge_and_official_launcher() {
+    let resolver = Resolver::default();
+
+    let fabric = ProcessFacts {
+        pid: 701,
+        exe_name: Some("java".into()),
+        cmdline: vec![
+            "/usr/lib/jvm/java-21/bin/java".into(),
+            "-Xmx4G".into(),
+            "net.fabricmc.loader.impl.launch.knot.KnotClient".into(),
+        ],
+        ..Default::default()
+    };
+    let id = resolver.resolve_chain(&[fabric]);
+    assert_eq!(id.id, "minecraft:java");
+    assert_eq!(id.display_name, "Minecraft");
+    assert_eq!(id.confidence, Confidence::High);
+
+    let official = ProcessFacts {
+        pid: 702,
+        exe_name: Some("java".into()),
+        cwd: Some("/home/user/.minecraft".into()),
+        cmdline: vec!["java".into(), "cpw.mods.bootstraplauncher.BootstrapLauncher".into()],
+        ..Default::default()
+    };
+    let id2 = resolver.resolve_chain(&[official]);
+    assert_eq!(id2.id, "minecraft:java");
+    assert_eq!(id2.display_name, "Minecraft");
+    assert_eq!(id2.confidence, Confidence::High);
+}

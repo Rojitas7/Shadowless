@@ -7,6 +7,7 @@ import { LanguagePopup, AboutPopup } from "popups.slint";
 export component ShellFrame inherits Rectangle {
     in property <bool> settings-open;
     in property <bool> busy;                 // Done is applying changes        // gear pressed: Cancel + Done replace the gear
+    in property <bool> replay-active: false;
     in property <bool> overlays-enabled: false;
     in property <string> language: "en";
     in property <string> version-text: "v0.0.0";
@@ -38,7 +39,7 @@ export component ShellFrame inherits Rectangle {
             padding-left: root.side;
             padding-right: root.side;
             spacing: 0px;
-            Rectangle { width: 20px; Ring { size: 20px; thickness: 2.4px; dot-size: 5px; y: (parent.height - 20px) / 2; } }
+            Rectangle { width: 20px; Ring { size: 20px; thickness: 2.4px; dot-size: 5px; spin: root.replay-active; y: (parent.height - 20px) / 2; } }
             Rectangle { width: 10px; }
             Text { text: @tr("Shadowless"); font-size: root.chrome == 1 ? 16px : 20px; font-weight: 800; color: Theme.text; vertical-alignment: center; horizontal-stretch: 1; }
             Rectangle {

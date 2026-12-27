@@ -3,23 +3,51 @@
 
 use std::f32::consts::TAU;
 
+pub const SAVING_FRAMES: u8 = 8;
+pub const REPLAY_FRAMES: u8 = 12;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TrayVisual {
     Idle,
-    Replay { accent: [u8; 3] },
+    Replay { accent: [u8; 3], frame: u8 },
     Saving { accent: [u8; 3], frame: u8 },
-    Recording { accent: [u8; 3], replay: bool, paused: bool },
+    Recording { accent: [u8; 3], replay: bool, paused: bool, frame: u8 },
     Error,
 }
 
 impl TrayVisual {
     pub fn is_animated(self) -> bool {
-        matches!(self, Self::Saving { .. })
+        matches!(
+            self,
+            Self::Saving { .. }
+                | Self::Replay { .. }
+                | Self::Recording { replay: true, .. }
+        )
+    }
+
+    pub fn frame_count(self) -> u8 {
+        match self {
+            Self::Saving { .. } => SAVING_FRAMES,
+            Self::Replay { .. } | Self::Recording { replay: true, .. } => REPLAY_FRAMES,
+            _ => 1,
+        }
+    }
+
+    pub fn step_ms(self) -> u64 {
+        match self {
+            Self::Saving { .. } => 125,
+            Self::Replay { .. } | Self::Recording { replay: true, .. } => 183,
+            _ => 0,
+        }
     }
 
     pub fn with_frame(self, frame: u8) -> Self {
         match self {
-            Self::Saving { accent, .. } => Self::Saving { accent, frame: frame % 8 },
+            Self::Saving { accent, .. } => Self::Saving { accent, frame: frame % SAVING_FRAMES },
+            Self::Replay { accent, .. } => Self::Replay { accent, frame: frame % REPLAY_FRAMES },
+            Self::Recording { accent, replay: true, paused, .. } => {
+                Self::Recording { accent, replay: true, paused, frame: frame % REPLAY_FRAMES }
+            }
             other => other,
         }
     }
@@ -145,9 +173,18 @@ fn sample(x: f32, y: f32, visual: TrayVisual) -> [f32; 4] {
     // Ring dashes
     let (show_ring, ring_rgb, short_dashes, spin_rad) = match visual {
         TrayVisual::Idle => (true, idle_grey, false, 0.0),
-        TrayVisual::Replay { accent } => (true, accent, false, 0.0),
-        TrayVisual::Saving { frame, .. } => (true, amber, true, (frame as f32 / 8.0) * TAU),
-        TrayVisual::Recording { accent, replay, .. } => (replay, accent, false, 0.0),
+        TrayVisual::Replay { accent, frame } => {
+            (true, accent, false, ((frame % REPLAY_FRAMES) as f32 / REPLAY_FRAMES as f32) * TAU)
+        }
+        TrayVisual::Saving { frame, .. } => {
+            (true, amber, true, ((frame % SAVING_FRAMES) as f32 / SAVING_FRAMES as f32) * TAU)
+        }
+        TrayVisual::Recording { accent, replay, frame, .. } => (
+            replay,
+            accent,
+            false,
+            if replay { ((frame % REPLAY_FRAMES) as f32 / REPLAY_FRAMES as f32) * TAU } else { 0.0 },
+        ),
         TrayVisual::Error => (false, idle_grey, false, 0.0),
     };
 
@@ -186,7 +223,7 @@ fn sample(x: f32, y: f32, visual: TrayVisual) -> [f32; 4] {
                 col = blend(col, [c[0], c[1], c[2], 1.0]);
             }
         }
-        TrayVisual::Replay { accent } => {
+        TrayVisual::Replay { accent, .. } => {
             if r <= 0.20 {
                 let c = to_f(accent);
                 col = blend(col, [c[0], c[1], c[2], 1.0]);
@@ -210,17 +247,31 @@ mod tests {
 
     #[test]
     fn renders_distinct_tray_frames_for_idle_replay_saving_recording_and_error() {
+        let accent = [0x63, 0xe0, 0xbd];
         let idle = render_argb32(24, TrayVisual::Idle);
-        let replay = render_argb32(24, TrayVisual::Replay { accent: [0x63, 0xe0, 0xbd] });
-        let saving0 = render_argb32(24, TrayVisual::Saving { accent: [0x63, 0xe0, 0xbd], frame: 0 });
-        let saving3 = render_argb32(24, TrayVisual::Saving { accent: [0x63, 0xe0, 0xbd], frame: 3 });
-        let rec = render_argb32(24, TrayVisual::Recording { accent: [0xb6, 0x9a, 0xf7], replay: false, paused: false });
+        let replay0 = render_argb32(24, TrayVisual::Replay { accent, frame: 0 });
+        let replay3 = render_argb32(24, TrayVisual::Replay { accent, frame: 3 });
+        let saving0 = render_argb32(24, TrayVisual::Saving { accent, frame: 0 });
+        let saving3 = render_argb32(24, TrayVisual::Saving { accent, frame: 3 });
+        let rec_only = TrayVisual::Recording { accent: [0xb6, 0x9a, 0xf7], replay: false, paused: false, frame: 0 };
+        let rec_replay0 = TrayVisual::Recording { accent: [0xb6, 0x9a, 0xf7], replay: true, paused: false, frame: 0 };
+        let rec_replay3 = rec_replay0.with_frame(3);
+        let rec = render_argb32(24, rec_only);
         let err = render_argb32(24, TrayVisual::Error);
 
         assert_eq!(idle.len(), 24 * 24 * 4);
-        assert_ne!(idle, replay);
+        assert_ne!(idle, replay0);
+        assert_ne!(replay0, replay3);
         assert_ne!(saving0, saving3);
-        assert_ne!(rec, replay);
+        assert_ne!(render_argb32(24, rec_replay0), render_argb32(24, rec_replay3));
+        assert_ne!(rec, replay0);
         assert_ne!(err, idle);
+
+        assert!(!TrayVisual::Idle.is_animated());
+        assert!(!TrayVisual::Error.is_animated());
+        assert!(!rec_only.is_animated());
+        assert!(TrayVisual::Replay { accent, frame: 0 }.is_animated());
+        assert!(rec_replay0.is_animated());
+        assert!(TrayVisual::Saving { accent, frame: 0 }.is_animated());
     }
 }
