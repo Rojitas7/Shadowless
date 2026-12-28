@@ -18,7 +18,7 @@ pub use audio::{
 };
 pub use capture::{ApplyError, CaptureCapabilities, CaptureCatalogEntry, CaptureCatalogPage, CaptureStorage, CaptureState, EffectiveCapture, EncoderDetails, WindowsCaptureCapabilities, WindowsGpu};
 pub use contracts::{group_wire, Group, GroupIssue, GroupSet, SourceId, MAX_APPS_PER_GROUP, MAX_GROUPS};
-pub use contracts::{planned_tracks, AudioMode, MicNoiseSuppression, PlannedTrack, Separation, ADVANCED_APP_AUDIO,
+pub use contracts::{parse_mic_noise_suppression, planned_tracks, AudioMode, PlannedTrack, Separation, ADVANCED_APP_AUDIO,
     AUDIO_EXCLUSIONS_ACK_REQUIRED, INPUT_OVERLAY, OWN_PLAYER_AUDIO_NAME};
 pub use event::{AudioSourceState, CoreEvent};
 pub use markers::MarkerAdded;

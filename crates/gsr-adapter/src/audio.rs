@@ -20,7 +20,7 @@ pub(crate) fn write_levels(path: &Path, levels: &AudioLevels) -> io::Result<()> 
         || levels.mic_auto_sensitivity.is_some()
         || levels.mic_sensitivity_db.is_some()
     {
-        let ns = levels.mic_noise_suppression.unwrap_or_default().code();
+        let ns = u8::from(levels.mic_noise_suppression.unwrap_or(false));
         let auto = u8::from(levels.mic_auto_sensitivity.unwrap_or(true));
         let sens_db = levels.mic_sensitivity_db.unwrap_or(-45).clamp(-60, 0);
         text.push_str(&format!("mic_dsp {ns} {auto} {sens_db}\n"));
@@ -230,6 +230,12 @@ mod level_tests {
         let levels = AudioLevels { system_gain: Some(40), game_mute: Some(true), music_gain: Some(70), ..Default::default() };
         write_levels(&path, &levels).unwrap();
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "0.400000 1.000000 0.000000 0.700000\n");
+        let on = AudioLevels { mic_noise_suppression: Some(true), ..Default::default() };
+        write_levels(&path, &on).unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "1.000000 1.000000 1.000000 1.000000\nmic_dsp 1 1 -45\n");
+        let off = AudioLevels { mic_noise_suppression: Some(false), ..Default::default() };
+        write_levels(&path, &off).unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "1.000000 1.000000 1.000000 1.000000\nmic_dsp 0 1 -45\n");
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }

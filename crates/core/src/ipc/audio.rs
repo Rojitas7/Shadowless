@@ -462,7 +462,7 @@ fn effective_json(effective: &EffectiveAudio) -> Value {
         "system_gain": config.levels.system_gain, "system_mute": config.levels.system_mute,
         "mic_gain": config.levels.mic_gain, "mic_mute": config.levels.mic_mute,
         "mic_boost_db": config.levels.mic_boost_db,
-        "mic_noise_suppression": config.levels.mic_noise_suppression.map(|v| v.as_str()),
+        "mic_noise_suppression": config.levels.mic_noise_suppression,
         "mic_auto_sensitivity": config.levels.mic_auto_sensitivity,
         "mic_sensitivity_db": config.levels.mic_sensitivity_db,
         "game_gain": config.levels.game_gain, "game_mute": config.levels.game_mute,

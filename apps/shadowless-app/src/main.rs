@@ -839,6 +839,10 @@ fn pref_value(p: &Prefs, key: &str, default: &str) -> String {
         (_, None) => default.to_owned(),
         // Only the two plain sources are offered; anything else (auto, a chosen monitor) shows as Desktop.
         ("capture_source", Some(v)) => { let v = unescape_setting(v); if v.starts_with("monitor:") { v } else { "auto".into() } }
+        ("mic_noise_suppression", Some(v)) => match shadowless_client::parse_mic_noise_suppression(v) {
+            Some(true) => "on".into(),
+            _ => "off".into(),
+        },
         ("output_root" | "capture_gpu", Some(v)) => unescape_setting(v),
         (_, Some(v)) => v.to_owned(),
     }

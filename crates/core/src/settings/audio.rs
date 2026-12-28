@@ -2,7 +2,7 @@ use super::{escape, parse_flag, Settings, Snapshot, StagedSettings};
 use crate::legacy_migration_windows as windows;
 use contracts::{AppAudioChoice, AppAudioGroup, AppAudioPreferences, AppIdentity, AudioConfig,
     AudioLevels, AudioMode, AudioPlan, AudioRouting, AudioRule, AudioTrack, GroupSet,
-    MicNoiseSuppression, Separation, TrackRole, WindowsAudioRouting};
+    Separation, TrackRole, WindowsAudioRouting};
 #[cfg(test)]
 use contracts::SourceId;
 use serde_json::{json, Value};
@@ -128,8 +128,8 @@ impl AudioPreferences {
                     .ok_or("mic_boost_db must be 0..=20")?);
             }
             "mic_noise_suppression" => {
-                self.levels.mic_noise_suppression = Some(MicNoiseSuppression::parse(value)
-                    .ok_or("mic_noise_suppression must be off, standard or rnnoise")?);
+                self.levels.mic_noise_suppression = Some(contracts::parse_mic_noise_suppression(value)
+                    .ok_or("mic_noise_suppression must be on or off")?);
             }
             "mic_auto_sensitivity" => {
                 self.levels.mic_auto_sensitivity = Some(parse_flag(value)?);
@@ -198,6 +198,7 @@ impl AudioPreferences {
             ("system_audio", self.system_enabled),
             ("system_mute", self.levels.system_mute),
             ("mic_mute", self.levels.mic_mute),
+            ("mic_noise_suppression", self.levels.mic_noise_suppression),
             ("mic_auto_sensitivity", self.levels.mic_auto_sensitivity),
             ("game_mute", self.levels.game_mute),
             ("music_mute", self.levels.music_mute),
@@ -217,9 +218,6 @@ impl AudioPreferences {
             if let Some(n) = value {
                 fields.push(format!("{key}={n}"));
             }
-        }
-        if let Some(ns) = self.levels.mic_noise_suppression {
-            fields.push(format!("mic_noise_suppression={}", ns.as_str()));
         }
         if let Some(db) = self.levels.mic_sensitivity_db {
             fields.push(format!("mic_sensitivity_db={db}"));
@@ -827,5 +825,25 @@ mod group_tests {
         assert_eq!(tracks.iter().map(|track| track.number.get()).collect::<Vec<_>>(), [1, 2]);
         assert_eq!(tracks[1].role, TrackRole::System);
         assert_eq!(audio.track_names.iter().map(|(_, name)| name.as_str()).collect::<Vec<_>>(), ["Game.exe", "PC"]);
+    }
+
+    #[test]
+    fn legacy_noise_suppression_values_migrate_to_bool() {
+        let mut settings = Settings::default();
+        for (raw, expected_bool, expected_wire) in [
+            ("off", false, "mic_noise_suppression=off"),
+            ("false", false, "mic_noise_suppression=off"),
+            ("0", false, "mic_noise_suppression=off"),
+            ("on", true, "mic_noise_suppression=on"),
+            ("true", true, "mic_noise_suppression=on"),
+            ("standard", true, "mic_noise_suppression=on"),
+            ("speex", true, "mic_noise_suppression=on"),
+            ("rnnoise", true, "mic_noise_suppression=on"),
+        ] {
+            settings.set("mic_noise_suppression", raw).unwrap();
+            assert_eq!(settings.audio.levels.mic_noise_suppression, Some(expected_bool), "raw={raw}");
+            assert!(settings.audio.fields().iter().any(|f| f == expected_wire), "raw={raw}");
+        }
+        assert!(settings.set("mic_noise_suppression", "bogus").is_err());
     }
 }

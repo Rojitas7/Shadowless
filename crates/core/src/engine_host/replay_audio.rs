@@ -2,7 +2,7 @@
 use contracts::{
     planned_tracks, AppIdentity, AudioCapabilities, AudioConfig, AudioEntry, AudioEntryKind,
     AudioMeter, AudioMode, AudioPlan, AudioRouting, AudioTrack, BackendError, Capabilities,
-    EffectiveAudio, MicNoiseSuppression, PlannedTrack, Range, TrackRole,
+    EffectiveAudio, PlannedTrack, Range, TrackRole,
 };
 use serde_json::{json, Value};
 use shadowless_media::{CancellationToken, MediaService, StreamKind, ToolPaths};
@@ -88,9 +88,9 @@ pub(super) fn resolve(
     levels.mic_boost_db.get_or_insert_with(|| level("microphoneBoostDb", 0, 20));
     levels.mic_noise_suppression.get_or_insert_with(|| {
         launch["microphoneNoiseSuppression"]
-            .as_str()
-            .and_then(MicNoiseSuppression::parse)
-            .unwrap_or_default()
+            .as_bool()
+            .or_else(|| launch["microphoneNoiseSuppression"].as_str().and_then(contracts::parse_mic_noise_suppression))
+            .unwrap_or(false)
     });
     levels.mic_auto_sensitivity.get_or_insert_with(|| {
         launch["microphoneAutoSensitivity"].as_bool().unwrap_or(true)
@@ -348,7 +348,7 @@ fn controls(audio: &AudioConfig) -> Value {
         "microphoneVolume": audio.levels.mic_gain,
         "microphoneMuted": audio.levels.mic_mute,
         "microphoneBoostDb": audio.levels.mic_boost_db,
-        "microphoneNoiseSuppression": audio.levels.mic_noise_suppression.map(|v| v.as_str()),
+        "microphoneNoiseSuppression": audio.levels.mic_noise_suppression,
         "microphoneAutoSensitivity": audio.levels.mic_auto_sensitivity,
         "microphoneSensitivityDb": audio.levels.mic_sensitivity_db,
     });

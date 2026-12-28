@@ -21,10 +21,10 @@ export component AudioSection inherits VerticalLayout {
     in property <[string]> prefs;
     in property <float> mic-live-db: -60.0;
     pure function boost-label(v: string) -> string { return v == "0" ? "0 dB" : v + " dB"; }
-    property <string> ns-mode: root.prefs.length > 21 ? root.prefs[21] : "off";
+    property <bool> ns-enabled: (root.prefs.length > 21 ? root.prefs[21] : "off") != "off";
     property <bool> auto-sens: (root.prefs.length > 22 ? root.prefs[22] : "on") != "off";
     property <float> manual-sens-db: root.prefs.length > 23 ? max(-60, min(0, root.prefs[23].to-float())) : -45;
-    property <float> eff-sens-db: root.auto-sens ? (root.ns-mode == "rnnoise" ? -48 : -42) : root.manual-sens-db;
+    property <float> eff-sens-db: root.auto-sens ? (root.ns-enabled ? -48 : -42) : root.manual-sens-db;
     property <float> thresh-pct: max(0, min(1, (root.eff-sens-db + 60) / 60));
     property <float> level-pct: max(0, min(1, (root.mic-live-db + 60) / 60));
     // Recording mode (prefs[15]) and, for Groups, which categories have their own track (game, chat, music, mic).
@@ -68,18 +68,13 @@ export component AudioSection inherits VerticalLayout {
                 enabled: root.enabled;
                 DarkCombo { labels: ["0 dB", "5 dB", "10 dB", "15 dB", "20 dB"]; values: ["0", "5", "10", "15", "20"]; current: root.boost-label(root.prefs[6]); picked(v) => { root.stage("mic_boost_db", v); } }
             }
-            SettingRow {
+            ToggleRow {
                 label: @tr("Noise suppression");
                 hint: @tr("Reduces background fan, keyboard and room noise");
-                help-body: @tr("Off uses no extra CPU. Standard uses a lightweight spectral suppressor. RNNoise uses a neural speech model for cleaner voice isolation.");
+                help-body: @tr("Uses DeepFilterNet3 neural noise suppression to remove background and keyboard noise while preserving your voice. Off uses no extra CPU.");
                 enabled: root.enabled;
-                DarkCombo {
-                    labels: [@tr("Off"), @tr("Standard"), @tr("RNNoise")];
-                    values: ["off", "standard", "rnnoise"];
-                    current: root.ns-mode;
-                    menu-width: 190px;
-                    picked(v) => { root.stage("mic_noise_suppression", v); }
-                }
+                checked: root.ns-enabled;
+                toggled(v) => { root.stage("mic_noise_suppression", v ? "on" : "off"); }
             }
             ToggleRow {
                 label: @tr("Automatic input sensitivity");

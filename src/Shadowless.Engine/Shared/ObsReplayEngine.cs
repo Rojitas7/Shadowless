@@ -1657,7 +1657,7 @@ public sealed partial class ObsReplayEngine : IDisposable
     internal void UpdateAudioControls(
         int? systemVolume, bool? systemMuted,
         int? micVolume, bool? micMuted, int? micBoostDb,
-        string? micNoiseSuppression, bool? micAutoSensitivity, int? micSensitivityDb)
+        bool? micNoiseSuppression, bool? micAutoSensitivity, int? micSensitivityDb)
     {
         _config = _config with
         {
@@ -1666,8 +1666,7 @@ public sealed partial class ObsReplayEngine : IDisposable
             MicrophoneVolume = micVolume.HasValue ? Math.Clamp(micVolume.Value, 0, 100) : _config.MicrophoneVolume,
             MicrophoneMuted = micMuted ?? _config.MicrophoneMuted,
             MicrophoneBoostDb = micBoostDb.HasValue ? Math.Clamp(micBoostDb.Value, 0, 20) : _config.MicrophoneBoostDb,
-            MicrophoneNoiseSuppression = micNoiseSuppression is "off" or "standard" or "rnnoise"
-                ? micNoiseSuppression : _config.MicrophoneNoiseSuppression,
+            MicrophoneNoiseSuppression = micNoiseSuppression ?? _config.MicrophoneNoiseSuppression,
             MicrophoneAutoSensitivity = micAutoSensitivity ?? _config.MicrophoneAutoSensitivity,
             MicrophoneSensitivityDb = micSensitivityDb.HasValue
                 ? Math.Clamp(micSensitivityDb.Value, -60, 0) : _config.MicrophoneSensitivityDb,
@@ -1695,7 +1694,7 @@ public sealed partial class ObsReplayEngine : IDisposable
         _micFilterOwner = 0;
     }
 
-    // Reuses OBS's built-in obs-filters.dll (noise_suppress_filter with Speex/RNNoise + noise_gate_filter).
+    // Reuses OBS's built-in obs-filters.dll (noise_suppress_filter with RNNoise + noise_gate_filter).
     private void ApplyMicrophoneFilters()
     {
         if (_microphoneSource == 0)
@@ -1706,17 +1705,15 @@ public sealed partial class ObsReplayEngine : IDisposable
         if (_micFilterOwner != 0 && _micFilterOwner != _microphoneSource)
             DetachMicrophoneFilters();
 
-        string ns = _config.MicrophoneNoiseSuppression;
-        if (ns is "standard" or "rnnoise")
+        bool ns = _config.MicrophoneNoiseSuppression;
+        if (ns)
         {
             nint s = ObsNative.obs_data_create();
             if (s != 0)
             {
                 try
                 {
-                    ObsNative.obs_data_set_string(s, "method", ns == "rnnoise" ? "rnnoise" : "speex");
-                    if (ns == "standard")
-                        ObsNative.obs_data_set_int(s, "suppress_level", -30);
+                    ObsNative.obs_data_set_string(s, "method", "rnnoise");
                     if (_micNoiseSuppressFilter == 0)
                     {
                         nint f = ObsNative.obs_source_create(
@@ -1754,7 +1751,7 @@ public sealed partial class ObsReplayEngine : IDisposable
         if (gateOn)
         {
             double openDb = _config.MicrophoneAutoSensitivity
-                ? (ns == "rnnoise" ? -48.0 : -42.0)
+                ? (ns ? -48.0 : -42.0)
                 : _config.MicrophoneSensitivityDb;
             double closeDb = Math.Max(-96.0, openDb - 6.0);
             nint g = ObsNative.obs_data_create();

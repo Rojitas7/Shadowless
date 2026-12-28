@@ -1,0 +1,19 @@
+[package]
+name = "shadowless-dfn"
+version = "0.1.0"
+edition = "2021"
+license = "GPL-2.0-or-later"
+publish = false
+
+[lib]
+crate-type = ["staticlib", "rlib"]
+
+[dependencies]
+deep_filter = { git = "https://github.com/Rikorose/DeepFilterNet.git", rev = "7b14b895fe7fc42cab72b4a4c1e49c982bd6404b", default-features = false, features = ["tract", "default-model-ll"] }
+ndarray = "=0.15.6"
+# Pin tract-* to the exact version in DeepFilterNet's own Cargo.lock (0.21.4).
+# Newer 0.21.x releases broke semver with ndarray 0.16 and Graph::symbol_table -> symbols.
+tract-core = "=0.21.4"
+tract-hir = "=0.21.4"
+tract-onnx = "=0.21.4"
+tract-pulse = "=0.21.4"

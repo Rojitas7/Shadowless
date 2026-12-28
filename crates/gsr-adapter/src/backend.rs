@@ -29,8 +29,8 @@ struct ProbedRecorder {
     info: contracts::EngineInfo,
 }
 
-/// Larger "recorders" are refused rather than snapshotted (the engine is well under 10 MiB).
-const MAX_RECORDER_BYTES: u64 = 64 << 20;
+/// Larger "recorders" are refused rather than snapshotted (includes embedded DeepFilterNet3_ll model).
+const MAX_RECORDER_BYTES: u64 = 96 << 20;
 
 fn pinned_bytes(file: &File) -> std::io::Result<Vec<u8>> {
     use std::os::unix::fs::FileExt;
@@ -573,7 +573,7 @@ impl CaptureBackend for GsrBackend {
             levels.mic_gain.get_or_insert(100);
             levels.mic_mute.get_or_insert(false);
             levels.mic_boost_db.get_or_insert(0);
-            levels.mic_noise_suppression.get_or_insert_default();
+            levels.mic_noise_suppression.get_or_insert(false);
             levels.mic_auto_sensitivity.get_or_insert(true);
             levels.mic_sensitivity_db.get_or_insert(-45);
             effective.config.codec.get_or_insert_with(|| "opus".into());

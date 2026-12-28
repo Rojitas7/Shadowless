@@ -26,8 +26,14 @@ tree=$(git rev-parse HEAD^{tree}); echo "patched tree: $tree"
 # Archive the tree (not the commit, whose id embeds git am's current author time) with a fixed mtime: reproducible.
 [ -z "$tarball" ] || git archive --mtime="$GIT_COMMITTER_DATE" --prefix=shadowless-gsr-"$tag"/ -o "$tarball" "$tree"
 if [ "$build" = 1 ]; then
-  meson setup "$work/build" . --buildtype=release -Dcapabilities=false -Dsystemd=false -Dnvidia_suspend_fix=false
+  repo_root=$(cd -- "$here/../.." && pwd)
+  if [ -z "${SHADOWLESS_DFN_DIR:-}" ]; then
+    RUSTUP_TOOLCHAIN="${RUSTUP_TOOLCHAIN:-stable}" cargo build --release --manifest-path "$repo_root/Cargo.toml" -p shadowless-dfn
+    SHADOWLESS_DFN_DIR="$repo_root/target/release"
+  fi
+  meson setup "$work/build" . --buildtype=release -Dcapabilities=false -Dsystemd=false -Dnvidia_suspend_fix=false -Dshadowless_dfn_dir="$SHADOWLESS_DFN_DIR"
   meson compile -C "$work/build" gpu-screen-recorder gsr-kms-server
+  strip --strip-all "$work/build/gpu-screen-recorder"
   sha256sum "$work/build/gpu-screen-recorder" "$work/build/gsr-kms-server"
   # Which source this binary was built from, for the release record (tools/release/linux/build-release.sh).
   { echo "upstream: $url $tag $commit"; echo "patches: $(cat "$here"/patches/*.patch | sha256sum | cut -d' ' -f1)"

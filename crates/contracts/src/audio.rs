@@ -96,38 +96,11 @@ pub struct AudioMeter {
     pub peak: u16,
 }
 
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub enum MicNoiseSuppression {
-    #[default]
-    Off,
-    Standard,
-    Rnnoise,
-}
-
-impl MicNoiseSuppression {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Off => "off",
-            Self::Standard => "standard",
-            Self::Rnnoise => "rnnoise",
-        }
-    }
-
-    pub fn parse(value: &str) -> Option<Self> {
-        match value.trim().to_ascii_lowercase().as_str() {
-            "off" => Some(Self::Off),
-            "standard" | "speex" => Some(Self::Standard),
-            "rnnoise" => Some(Self::Rnnoise),
-            _ => None,
-        }
-    }
-
-    pub fn code(self) -> u8 {
-        match self {
-            Self::Off => 0,
-            Self::Standard => 1,
-            Self::Rnnoise => 2,
-        }
+pub fn parse_mic_noise_suppression(value: &str) -> Option<bool> {
+    match value.trim().to_ascii_lowercase().as_str() {
+        "off" | "false" | "0" => Some(false),
+        "on" | "true" | "1" | "standard" | "speex" | "rnnoise" => Some(true),
+        _ => None,
     }
 }
 
@@ -138,7 +111,7 @@ pub struct AudioLevels {
     pub mic_gain: Option<u8>,
     pub mic_mute: Option<bool>,
     pub mic_boost_db: Option<u8>,
-    pub mic_noise_suppression: Option<MicNoiseSuppression>,
+    pub mic_noise_suppression: Option<bool>,
     pub mic_auto_sensitivity: Option<bool>,
     pub mic_sensitivity_db: Option<i8>,
     pub game_gain: Option<u8>,

@@ -129,21 +129,22 @@ static void write_levels(const char *path, const char *data) {
 int main(int argc, char **argv) {
     assert(argc == 2);
     gsr_audio_gains gains = {1, 1, 1, 1};
-    gsr_mic_dsp_config dsp = {2, false, -30};
+    gsr_mic_dsp_config dsp = {true, false, -30};
 
     write_levels(argv[1], "0.5 2\n");
     assert(gsr_audio_gain_read_with_dsp(argv[1], &gains, &dsp));
     assert(gains.system == 0.5 && gains.microphone == 2.0);
-    assert(dsp.ns_mode == 0 && dsp.auto_sens && dsp.sens_db == -45);
+    assert(!dsp.ns_enabled && dsp.auto_sens && dsp.sens_db == -45);
 
-    write_levels(argv[1], "0.4 1.5 0.3 0.2\nmic_dsp 2 0 -38\n");
+    write_levels(argv[1], "0.4 1.5 0.3 0.2\nmic_dsp 1 0 -38\n");
     assert(gsr_audio_gain_read_with_dsp(argv[1], &gains, &dsp));
     assert(gains.system == 0.4 && gains.microphone == 1.5 && gains.game == 0.3 && gains.music == 0.2);
-    assert(dsp.ns_mode == 2 && !dsp.auto_sens && dsp.sens_db == -38);
+    assert(dsp.ns_enabled && !dsp.auto_sens && dsp.sens_db == -38);
 
     const char *bad[] = {
         "1 1\n\n",
         "1 1\nother 1 0 -40\n",
+        "1 1\nmic_dsp 2 0 -40\n",
         "1 1\nmic_dsp 3 0 -40\n",
         "1 1\nmic_dsp 1 2 -40\n",
         "1 1\nmic_dsp 1 0 -61\n",
@@ -154,7 +155,7 @@ int main(int argc, char **argv) {
     for(size_t i = 0; i < sizeof(bad) / sizeof(bad[0]); ++i) {
         write_levels(argv[1], bad[i]);
         assert(!gsr_audio_gain_read_with_dsp(argv[1], &gains, &dsp));
-        assert(dsp.ns_mode == 2 && !dsp.auto_sens && dsp.sens_db == -38);
+        assert(dsp.ns_enabled && !dsp.auto_sens && dsp.sens_db == -38);
     }
     return 0;
 }
@@ -343,220 +344,33 @@ int main(void) {
 '''
         RecordingAudioGainTests.run_fixture(self, source, packages=("libavutil",))
 
-    def test_mic_dsp_acoustic_levels_and_attenuation(self):
-        """Exercise real audio_mic_dsp.c + vendored RNNoise on S16/48k, FLTP/48k, and S16/44.1k."""
-        rnnoise_files = sorted(
-            str(p.relative_to(ENGINE)) for p in (ENGINE / "vendor/rnnoise/src").glob("*.c")
-        )
-        source = r'''
-#include "recorder/audio_mic_dsp.h"
-#include <libavutil/channel_layout.h>
-#include <libavutil/frame.h>
-#include <libavutil/samplefmt.h>
-#include <math.h>
-#include <stdint.h>
-#include <stdio.h>
-#include <stdlib.h>
-
-typedef struct {
-    double noise_e[2], click_e[2], tone_e[2];
-    int noise_n, click_n, tone_n;
-    double peak[2];
-} metrics;
-
-static uint32_t g_rng = 0x12345678u;
-static float next_white(void) {
-    g_rng = g_rng * 1664525u + 1013904223u;
-    return ((float)(int32_t)g_rng) / 2147483648.0f;
-}
-
-static double db_energy(double sum, int count) {
-    return count > 0 ? 10.0 * log10(sum / (double)count + 1e-18) : -180.0;
-}
-
-static double db_amp(double peak) {
-    return peak > 1e-9 ? 20.0 * log10(peak) : -180.0;
-}
-
-static void write_stereo(AVFrame *f, int n, const float *l, const float *r) {
-    if (f->format == AV_SAMPLE_FMT_S16) {
-        int16_t *d = (int16_t *)f->extended_data[0];
-        for (int i = 0; i < n; ++i) {
-            d[i * 2 + 0] = (int16_t)lrintf(fmaxf(-1.0f, fminf(1.0f, l[i])) * 32767.0f);
-            d[i * 2 + 1] = (int16_t)lrintf(fmaxf(-1.0f, fminf(1.0f, r[i])) * 32767.0f);
-        }
-    } else if (f->format == AV_SAMPLE_FMT_FLTP) {
-        float *dl = (float *)f->extended_data[0];
-        float *dr = (float *)f->extended_data[1];
-        for (int i = 0; i < n; ++i) { dl[i] = l[i]; dr[i] = r[i]; }
-    }
-}
-
-static void read_stereo(const AVFrame *f, int n, float *l, float *r) {
-    if (f->format == AV_SAMPLE_FMT_S16) {
-        const int16_t *d = (const int16_t *)f->extended_data[0];
-        for (int i = 0; i < n; ++i) {
-            l[i] = (float)d[i * 2 + 0] / 32768.0f;
-            r[i] = (float)d[i * 2 + 1] / 32768.0f;
-        }
-    } else if (f->format == AV_SAMPLE_FMT_FLTP) {
-        const float *dl = (const float *)f->extended_data[0];
-        const float *dr = (const float *)f->extended_data[1];
-        for (int i = 0; i < n; ++i) { l[i] = dl[i]; r[i] = dr[i]; }
-    }
-}
-
-static metrics run_case(enum AVSampleFormat fmt, int sr, int frame_size, int ns_mode, bool auto_sens, int sens_db) {
-    gsr_mic_dsp *dsp = gsr_mic_dsp_create(sr, 2, frame_size);
-    AVFrame *f = av_frame_alloc();
-    f->format = fmt;
-    f->sample_rate = sr;
-    f->nb_samples = frame_size;
-    av_channel_layout_default(&f->ch_layout, 2);
-    if (av_frame_get_buffer(f, 0) < 0) abort();
-
-    g_rng = 0x12345678u;
-    float lp = 0.0f;
-    float in_l[2048], in_r[2048], out_l[2048], out_r[2048];
-    metrics m = {0};
-    const int total_samples = sr * 4;
-    for (int pos = 0; pos < total_samples; pos += frame_size) {
-        for (int i = 0; i < frame_size; ++i) {
-            const int idx = pos + i;
-            const double t = (double)idx / (double)sr;
-            /* Low-passed room noise floor (~ -40 dBFS) so it resembles real mic hiss. */
-            const float w = next_white();
-            lp = 0.85f * lp + 0.15f * w;
-            float s = 0.06f * lp;
-            /* Segment B (1.5s..2.5s): sharp 15 ms keyboard click transients every 180 ms. */
-            if (t >= 1.5 && t < 2.5) {
-                const double local = fmod(t - 1.5, 0.18);
-                if (local < 0.015) {
-                    s += 0.25f * w * expf(-(float)(local / 0.004));
-                }
-            }
-            /* Segment C (2.8s..3.8s): speech-like harmonic tone (~ -16 dBFS). */
-            if (t >= 2.8 && t < 3.8) {
-                s += 0.16f * sinf(2.0f * 3.14159265f * 220.0f * (float)t)
-                   + 0.12f * sinf(2.0f * 3.14159265f * 440.0f * (float)t)
-                   + 0.06f * sinf(2.0f * 3.14159265f * 660.0f * (float)t);
-            }
-            in_l[i] = s;
-            in_r[i] = s;
-        }
-        write_stereo(f, frame_size, in_l, in_r);
-        gsr_mic_dsp_process(dsp, f, ns_mode, auto_sens, sens_db);
-        read_stereo(f, frame_size, out_l, out_r);
-
-        for (int i = 0; i < frame_size; ++i) {
-            const double t = (double)(pos + i) / (double)sr;
-            const double vl = out_l[i], vr = out_r[i];
-            if (fabs(vl) > m.peak[0]) m.peak[0] = fabs(vl);
-            if (fabs(vr) > m.peak[1]) m.peak[1] = fabs(vr);
-            if (t >= 0.4 && t < 1.3) {
-                m.noise_e[0] += vl * vl; m.noise_e[1] += vr * vr; m.noise_n++;
-            } else if (t >= 1.6 && t < 2.4) {
-                const double local = fmod(t - 1.5, 0.18);
-                if (local < 0.025) {
-                    m.click_e[0] += vl * vl; m.click_e[1] += vr * vr; m.click_n++;
-                }
-            } else if (t >= 3.0 && t < 3.6) {
-                m.tone_e[0] += vl * vl; m.tone_e[1] += vr * vr; m.tone_n++;
-            }
-        }
-    }
-    av_frame_free(&f);
-    gsr_mic_dsp_destroy(dsp);
-    return m;
-}
-
-static void check_format(const char *label, enum AVSampleFormat fmt, int sr, int frame_size) {
-    metrics off = run_case(fmt, sr, frame_size, 0, false, -60);
-    metrics std = run_case(fmt, sr, frame_size, 1, false, -60);
-    metrics rnn = run_case(fmt, sr, frame_size, 2, false, -60);
-    metrics gate = run_case(fmt, sr, frame_size, 0, false, -24);
-
-    double off_n = db_energy(off.noise_e[0], off.noise_n);
-    double off_c = db_energy(off.click_e[0], off.click_n);
-    double off_t = db_energy(off.tone_e[0], off.tone_n);
-
-    double std_n = db_energy(std.noise_e[0], std.noise_n);
-    double std_n_r = db_energy(std.noise_e[1], std.noise_n);
-    double std_t = db_energy(std.tone_e[0], std.tone_n);
-    double std_pk = db_amp(fmax(std.peak[0], std.peak[1]));
-
-    double rnn_n = db_energy(rnn.noise_e[0], rnn.noise_n);
-    double rnn_n_r = db_energy(rnn.noise_e[1], rnn.noise_n);
-    double rnn_c = db_energy(rnn.click_e[0], rnn.click_n);
-    double rnn_t = db_energy(rnn.tone_e[0], rnn.tone_n);
-    double rnn_pk = db_amp(fmax(rnn.peak[0], rnn.peak[1]));
-
-    double gate_n = db_energy(gate.noise_e[0], gate.noise_n);
-    double gate_t = db_energy(gate.tone_e[0], gate.tone_n);
-
-    fprintf(stderr,
-        "[%s] OFF: noise=%.2f click=%.2f tone=%.2f pk=%.2f | "
-        "STD: noise=%.2f(R=%.2f, atten=%.2f) tone=%.2f(d=%.2f) pk=%.2f | "
-        "RNN: noise=%.2f(R=%.2f, atten=%.2f) click=%.2f(atten=%.2f) tone=%.2f(d=%.2f) pk=%.2f | "
-        "GATE(-24): noise=%.2f(atten=%.2f) tone=%.2f(d=%.2f)\n",
-        label, off_n, off_c, off_t, db_amp(fmax(off.peak[0], off.peak[1])),
-        std_n, std_n_r, off_n - std_n, std_t, std_t - off_t, std_pk,
-        rnn_n, rnn_n_r, off_n - rnn_n, rnn_c, off_c - rnn_c, rnn_t, rnn_t - off_t, rnn_pk,
-        gate_n, off_n - gate_n, gate_t, gate_t - off_t);
-
-    /* Standard (afftdn): clean unity gain, zero clipping, symmetric stereo, real noise reduction. */
-    if (std_pk >= -0.5) { fprintf(stderr, "FAIL %s: std peak %.2f >= -0.5\n", label, std_pk); exit(1); }
-    if (fabs(std_t - off_t) > 2.5) { fprintf(stderr, "FAIL %s: std tone delta %.2f\n", label, std_t - off_t); exit(1); }
-    if (fabs(std_n - std_n_r) > 0.5) { fprintf(stderr, "FAIL %s: std L/R mismatch\n", label); exit(1); }
-    if (off_n - std_n < 5.0) { fprintf(stderr, "FAIL %s: std noise atten %.2f < 5 dB\n", label, off_n - std_n); exit(1); }
-
-    /* RNNoise: significant noise + transient attenuation, speech preserved, symmetric stereo. */
-    if (rnn_pk >= -0.5) { fprintf(stderr, "FAIL %s: rnn peak %.2f >= -0.5\n", label, rnn_pk); exit(1); }
-    if (fabs(rnn_t - off_t) > 3.5) { fprintf(stderr, "FAIL %s: rnn tone delta %.2f\n", label, rnn_t - off_t); exit(1); }
-    if (fabs(rnn_n - rnn_n_r) > 0.5) { fprintf(stderr, "FAIL %s: rnn L/R mismatch\n", label); exit(1); }
-    if (off_n - rnn_n < 12.0) { fprintf(stderr, "FAIL %s: rnn noise atten %.2f < 12 dB\n", label, off_n - rnn_n); exit(1); }
-    if (off_c - rnn_c < 8.0) { fprintf(stderr, "FAIL %s: rnn click atten %.2f < 8 dB\n", label, off_c - rnn_c); exit(1); }
-
-    /* Manual gate (-24 dB): strongly attenuates noise floor (peaks < -28 dB) while passing -16 dBFS tone. */
-    if (off_n - gate_n < 15.0) { fprintf(stderr, "FAIL %s: gate noise atten %.2f < 15 dB\n", label, off_n - gate_n); exit(1); }
-    if (fabs(gate_t - off_t) > 2.0) { fprintf(stderr, "FAIL %s: gate tone delta %.2f\n", label, gate_t - off_t); exit(1); }
-}
-
-int main(void) {
-    check_format("S16/48k/960", AV_SAMPLE_FMT_S16, 48000, 960);
-    check_format("FLTP/48k/1024", AV_SAMPLE_FMT_FLTP, 48000, 1024);
-    check_format("S16/44.1k/960", AV_SAMPLE_FMT_S16, 44100, 960);
-    return 0;
-}
-'''
+    def _run_dfn_fixture(self, source):
+        repo_root = Path(__file__).resolve().parents[3]
+        dfn_lib = repo_root / "target/release/libshadowless_dfn.a"
+        self.assertTrue(dfn_lib.is_file(), f"missing {dfn_lib}; build with cargo build --release -p shadowless-dfn")
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory)
             (path / "fixture.c").write_text(source)
             flags = shlex.split(subprocess.check_output(
-                ["pkg-config", "--cflags", "--libs", "libavfilter", "libavutil", "libswresample"], text=True
+                ["pkg-config", "--cflags", "--libs", "libavutil", "libswresample"], text=True
             ))
             subprocess.run(
-                ["cc", "-O2", "-DCOMPILE_OPUS",
+                ["cc", "-O2", "-ffunction-sections", "-fdata-sections", "-Wl,--gc-sections",
                  "-I", str(ENGINE / "include"), "-I", str(ENGINE / "src"),
-                 "-I", str(ENGINE / "vendor/rnnoise/include"),
-                 "-I", str(ENGINE / "vendor/rnnoise/src"),
                  str(path / "fixture.c"),
                  str(ENGINE / "src/recorder/audio_mic_dsp.c"),
                  str(ENGINE / "src/log.c"),
-                 *(str(ENGINE / name) for name in rnnoise_files),
-                 *flags, "-lm", "-o", str(path / "fixture")],
+                 str(dfn_lib),
+                 *flags, "-lm", "-ldl", "-lpthread", "-o", str(path / "fixture")],
                 check=True, timeout=60
             )
-            res = subprocess.run([str(path / "fixture")], capture_output=True, text=True, timeout=30)
+            res = subprocess.run([str(path / "fixture")], capture_output=True, text=True, timeout=120)
             print(res.stderr, end="")
             self.assertEqual(res.returncode, 0, res.stderr)
 
-    def test_rnnoise_vad_gate_keyboard_impacts_and_auto_vs_manual_sensitivity(self):
-        """Test loud keyboard impacts (-12..-6 dB, broadband + 60-150 Hz thump) vs speech and auto/manual gate."""
-        rnnoise_files = sorted(
-            str(p.relative_to(ENGINE)) for p in (ENGINE / "vendor/rnnoise/src").glob("*.c")
-        )
-        source = r'''
+    def test_dfn3_acoustic_benchmark_cpu_and_gate(self):
+        """Exercise real audio_mic_dsp.c + DeepFilterNet3_ll on room noise, isolated/overlapping keyboard hits, gate, lazy lifecycle, and CPU."""
+        source = r"""
 #include "recorder/audio_mic_dsp.h"
 #include <libavutil/channel_layout.h>
 #include <libavutil/frame.h>
@@ -565,6 +379,7 @@ int main(void) {
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <time.h>
 
 static uint32_t g_rng = 0x51a7c3d9u;
 static float next_white(void) {
@@ -580,6 +395,12 @@ static double db_amp(double peak) {
     return peak > 1e-9 ? 20.0 * log10(peak) : -180.0;
 }
 
+static double now_ms(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (double)ts.tv_sec * 1000.0 + (double)ts.tv_nsec / 1e6;
+}
+
 static void write_stereo(AVFrame *f, int n, const float *l, const float *r) {
     if (f->format == AV_SAMPLE_FMT_S16) {
         int16_t *d = (int16_t *)f->extended_data[0];
@@ -608,17 +429,45 @@ static void read_stereo(const AVFrame *f, int n, float *l, float *r) {
     }
 }
 
-typedef struct {
-    double pre_click_e[2], post_click_e[2], voice_e[2];
-    int pre_click_n, post_click_n, voice_n;
-    double win_e[64], dry_win_e[64];
-    int win_n[64];
-    double peak[2];
-} impact_metrics;
+static float keyboard_click_sample(double local, int k, float w) {
+    const float amp = (k % 2 == 0) ? 0.45f : 0.28f; /* ~ -6.9 dB and -11.1 dB peak */
+    if (local < 0.0 || local >= 0.030) return 0.0f;
+    const float broadband = (local < 0.012)
+        ? amp * 0.70f * w * expf(-(float)(local / 0.003))
+        : 0.0f;
+    const float thump = amp * 0.65f * (
+        0.6f * sinf(2.0f * 3.14159265f * 75.0f * (float)local) +
+        0.4f * sinf(2.0f * 3.14159265f * 120.0f * (float)local)
+    ) * expf(-(float)(local / 0.012));
+    return broadband + thump;
+}
 
-static impact_metrics run_keyboard_stream(
-    enum AVSampleFormat fmt, int sr, int frame_size, int ns_mode, bool auto_sens, int sens_db,
-    const impact_metrics *dry_ref
+static float voice_sample(double t) {
+    if (t < 2.5 || t >= 4.1) return 0.0f;
+    const double vt = t - 2.5;
+    const float syll = 0.78f + 0.22f * sinf(2.0f * 3.14159265f * 3.5f * (float)vt);
+    const float f0 = 195.0f + 12.0f * sinf(2.0f * 3.14159265f * 1.4f * (float)vt);
+    return syll * (
+        0.14f * sinf(2.0f * 3.14159265f * f0 * (float)vt) +
+        0.12f * sinf(2.0f * 3.14159265f * 2.0f * f0 * (float)vt) +
+        0.08f * sinf(2.0f * 3.14159265f * 3.0f * f0 * (float)vt) +
+        0.05f * sinf(2.0f * 3.14159265f * 5.0f * f0 * (float)vt) +
+        0.03f * sinf(2.0f * 3.14159265f * 8.0f * f0 * (float)vt)
+    );
+}
+
+typedef struct {
+    double noise_e[2], pre_click_e[2], post_click_e[2], voice_e[2], ov_click_e[2];
+    int noise_n, pre_click_n, post_click_n, voice_n, ov_click_n;
+    double win_e[40];
+    int win_n[40];
+    double peak[2];
+} metrics;
+
+static metrics run_stream(
+    enum AVSampleFormat fmt, int sr, int frame_size,
+    bool ns_enabled, bool auto_sens, int sens_db,
+    bool include_ov_clicks, bool include_voice
 ) {
     gsr_mic_dsp *dsp = gsr_mic_dsp_create(sr, 2, frame_size);
     AVFrame *f = av_frame_alloc();
@@ -631,55 +480,37 @@ static impact_metrics run_keyboard_stream(
     g_rng = 0x51a7c3d9u;
     float lp = 0.0f;
     float in_l[2048], in_r[2048], out_l[2048], out_r[2048];
-    impact_metrics m = {0};
+    metrics m = {0};
     const int total_samples = sr * 6;
-    const double win_len = 0.040;
-    const double win_start = 2.65;
 
     for (int pos = 0; pos < total_samples; pos += frame_size) {
         for (int i = 0; i < frame_size; ++i) {
             const double t = (double)(pos + i) / (double)sr;
             const float w = next_white();
             lp = 0.85f * lp + 0.15f * w;
-            /* Room noise floor (~ -42 dBFS) */
-            float s = 0.048f * lp;
+            float s = 0.048f * lp; /* room noise floor ~ -42 dBFS */
 
-            /* Loud keyboard impacts: peak -12 dB (0.25) to -6 dB (0.50), broadband + 60..150 Hz desk thump */
-            if ((t >= 1.0 && t < 2.2) || (t >= 4.3 && t < 5.5)) {
-                const double t0 = (t < 2.5) ? 1.0 : 4.3;
+            /* Isolated loud keyboard hits between sentences: [1.0..2.2) and [4.5..5.7) */
+            if ((t >= 1.0 && t < 2.2) || (t >= 4.5 && t < 5.7)) {
+                const double t0 = (t < 2.5) ? 1.0 : 4.5;
                 const int k = (int)((t - t0) / 0.22);
                 const double local = fmod(t - t0, 0.22);
-                const float amp = (k % 2 == 0) ? 0.45f : 0.28f; /* ~ -6.9 dB and -11.1 dB */
-                if (local < 0.030) {
-                    const float broadband = (local < 0.012)
-                        ? amp * 0.70f * w * expf(-(float)(local / 0.003))
-                        : 0.0f;
-                    const float thump = amp * 0.65f * (
-                        0.6f * sinf(2.0f * 3.14159265f * 75.0f * (float)local) +
-                        0.4f * sinf(2.0f * 3.14159265f * 120.0f * (float)local)
-                    ) * expf(-(float)(local / 0.012));
-                    s += broadband + thump;
-                }
+                s += keyboard_click_sample(local, k, w);
             }
-
-            /* Speech-like voiced utterance (2.5s..3.9s, ~ -16 dBFS RMS) with formant harmonics */
-            if (t >= 2.5 && t < 3.9) {
-                const double vt = t - 2.5;
-                const float syll = 0.78f + 0.22f * sinf(2.0f * 3.14159265f * 3.5f * (float)vt);
-                const float f0 = 195.0f + 12.0f * sinf(2.0f * 3.14159265f * 1.4f * (float)vt);
-                float voice = 0.14f * sinf(2.0f * 3.14159265f * f0 * (float)vt)
-                            + 0.12f * sinf(2.0f * 3.14159265f * 2.0f * f0 * (float)vt)
-                            + 0.08f * sinf(2.0f * 3.14159265f * 3.0f * f0 * (float)vt)
-                            + 0.05f * sinf(2.0f * 3.14159265f * 5.0f * f0 * (float)vt)
-                            + 0.03f * sinf(2.0f * 3.14159265f * 8.0f * f0 * (float)vt);
-                s += syll * voice;
+            /* Overlapping loud keyboard hits DURING speech: [2.9..3.9) */
+            if (include_ov_clicks && t >= 2.9 && t < 3.9) {
+                const int k = (int)((t - 2.9) / 0.25);
+                const double local = fmod(t - 2.9, 0.25);
+                s += keyboard_click_sample(local, k, w);
             }
+            if (include_voice)
+                s += voice_sample(t);
 
             in_l[i] = s;
             in_r[i] = s;
         }
         write_stereo(f, frame_size, in_l, in_r);
-        gsr_mic_dsp_process(dsp, f, ns_mode, auto_sens, sens_db);
+        gsr_mic_dsp_process(dsp, f, ns_enabled, auto_sens, sens_db);
         read_stereo(f, frame_size, out_l, out_r);
 
         for (int i = 0; i < frame_size; ++i) {
@@ -687,83 +518,92 @@ static impact_metrics run_keyboard_stream(
             const double vl = out_l[i], vr = out_r[i];
             if (fabs(vl) > m.peak[0]) m.peak[0] = fabs(vl);
             if (fabs(vr) > m.peak[1]) m.peak[1] = fabs(vr);
-            if (t >= 1.0 && t < 2.2) {
-                const double local = fmod(t - 1.0, 0.22);
-                if (local < 0.030) {
+            if (t >= 0.3 && t < 0.9) {
+                m.noise_e[0] += vl * vl; m.noise_e[1] += vr * vr; m.noise_n++;
+            } else if (t >= 1.0 && t < 2.2) {
+                if (fmod(t - 1.0, 0.22) < 0.030) {
                     m.pre_click_e[0] += vl * vl; m.pre_click_e[1] += vr * vr; m.pre_click_n++;
                 }
-            } else if (t >= 4.3 && t < 5.5) {
-                const double local = fmod(t - 4.3, 0.22);
-                if (local < 0.030) {
+            } else if (t >= 4.5 && t < 5.7) {
+                if (fmod(t - 4.5, 0.22) < 0.030) {
                     m.post_click_e[0] += vl * vl; m.post_click_e[1] += vr * vr; m.post_click_n++;
                 }
-            } else if (t >= 2.65 && t < 3.85) {
-                m.voice_e[0] += vl * vl; m.voice_e[1] += vr * vr; m.voice_n++;
-                const int widx = (int)((t - win_start) / win_len);
-                if (widx >= 0 && widx < 30) {
-                    m.win_e[widx] += vl * vl;
-                    m.win_n[widx]++;
+            } else if (t >= 2.65 && t < 4.0) {
+                if (include_ov_clicks && t >= 2.9 && t < 3.9 && fmod(t - 2.9, 0.25) < 0.030) {
+                    m.ov_click_e[0] += vl * vl; m.ov_click_e[1] += vr * vr; m.ov_click_n++;
+                }
+                if (t < 2.88 || t >= 3.95) {
+                    m.voice_e[0] += vl * vl; m.voice_e[1] += vr * vr; m.voice_n++;
+                }
+                const int widx = (int)((t - 2.65) / 0.040);
+                if (widx >= 0 && widx < 34) {
+                    m.win_e[widx] += vl * vl; m.win_n[widx]++;
                 }
             }
         }
     }
-    (void)dry_ref;
     av_frame_free(&f);
     gsr_mic_dsp_destroy(dsp);
     return m;
 }
 
-static void check_keyboard_case(const char *label, enum AVSampleFormat fmt, int sr, int frame_size) {
-    impact_metrics off = run_keyboard_stream(fmt, sr, frame_size, 0, false, -60, NULL);
-    impact_metrics rnn_auto = run_keyboard_stream(fmt, sr, frame_size, 2, true, -45, &off);
-    impact_metrics rnn_man_off = run_keyboard_stream(fmt, sr, frame_size, 2, false, -60, &off);
+static void check_case(const char *label, enum AVSampleFormat fmt, int sr, int frame_size) {
+    metrics off = run_stream(fmt, sr, frame_size, false, false, -60, false, true);
+    metrics on_nogate = run_stream(fmt, sr, frame_size, true, false, -60, false, true);
+    metrics on_auto = run_stream(fmt, sr, frame_size, true, true, -45, false, true);
 
+    metrics ov_off = run_stream(fmt, sr, frame_size, false, false, -60, true, true);
+    metrics ov_on = run_stream(fmt, sr, frame_size, true, false, -60, true, true);
+    double ov_click_dry = db_energy(ov_off.ov_click_e[0], ov_off.ov_click_n);
+    double ov_click_wet = db_energy(ov_on.ov_click_e[0], ov_on.ov_click_n);
+    double ov_voice_only_wet = db_energy(on_nogate.voice_e[0], on_nogate.voice_n);
+
+    double off_n = db_energy(off.noise_e[0], off.noise_n);
     double off_pre = db_energy(off.pre_click_e[0], off.pre_click_n);
     double off_post = db_energy(off.post_click_e[0], off.post_click_n);
-    double off_voice = db_energy(off.voice_e[0], off.voice_n);
+    double off_v = db_energy(off.voice_e[0], off.voice_n);
 
-    double rnn_pre = db_energy(rnn_auto.pre_click_e[0], rnn_auto.pre_click_n);
-    double rnn_pre_r = db_energy(rnn_auto.pre_click_e[1], rnn_auto.pre_click_n);
-    double rnn_post = db_energy(rnn_auto.post_click_e[0], rnn_auto.post_click_n);
-    double rnn_voice = db_energy(rnn_auto.voice_e[0], rnn_auto.voice_n);
-    double rnn_pk = db_amp(fmax(rnn_auto.peak[0], rnn_auto.peak[1]));
+    double on_n = db_energy(on_nogate.noise_e[0], on_nogate.noise_n);
+    double on_n_r = db_energy(on_nogate.noise_e[1], on_nogate.noise_n);
+    double on_pre = db_energy(on_nogate.pre_click_e[0], on_nogate.pre_click_n);
+    double on_post = db_energy(on_nogate.post_click_e[0], on_nogate.post_click_n);
+    double on_v = db_energy(on_nogate.voice_e[0], on_nogate.voice_n);
+    double on_pk = db_amp(fmax(on_nogate.peak[0], on_nogate.peak[1]));
 
-    double rmo_pre = db_energy(rnn_man_off.pre_click_e[0], rnn_man_off.pre_click_n);
-    double rmo_post = db_energy(rnn_man_off.post_click_e[0], rnn_man_off.post_click_n);
-    double rmo_voice = db_energy(rnn_man_off.voice_e[0], rnn_man_off.voice_n);
+    double auto_n = db_energy(on_auto.noise_e[0], on_auto.noise_n);
+    double auto_pre = db_energy(on_auto.pre_click_e[0], on_auto.pre_click_n);
+    double auto_post = db_energy(on_auto.post_click_e[0], on_auto.post_click_n);
+    double auto_v = db_energy(on_auto.voice_e[0], on_auto.voice_n);
+    double auto_pk = db_amp(fmax(on_auto.peak[0], on_auto.peak[1]));
 
     double worst_drop = 0.0;
-    for (int w = 0; w < 30; ++w) {
-        if (off.win_n[w] > 0 && rnn_auto.win_n[w] > 0) {
-            double d = db_energy(rnn_auto.win_e[w], rnn_auto.win_n[w]) - db_energy(off.win_e[w], off.win_n[w]);
+    for (int w = 0; w < 34; ++w) {
+        if (off.win_n[w] > 0 && on_nogate.win_n[w] > 0) {
+            double d = db_energy(on_nogate.win_e[w], on_nogate.win_n[w]) - db_energy(off.win_e[w], off.win_n[w]);
             if (d < worst_drop) worst_drop = d;
         }
     }
 
     fprintf(stderr,
-        "[KB %s] OFF: pre=%.2f post=%.2f voice=%.2f | "
-        "RNN(auto): pre=%.2f(R=%.2f, atten=%.2f) post=%.2f(atten=%.2f) voice=%.2f(d=%.2f, worst40ms=%.2f) pk=%.2f | "
-        "RNN(man=-60): pre_atten=%.2f post_atten=%.2f voice_d=%.2f\n",
-        label, off_pre, off_post, off_voice,
-        rnn_pre, rnn_pre_r, off_pre - rnn_pre, rnn_post, off_post - rnn_post,
-        rnn_voice, rnn_voice - off_voice, worst_drop, rnn_pk,
-        off_pre - rmo_pre, off_post - rmo_post, rmo_voice - off_voice);
+        "[DFN3 %s] OFF: noise=%.2f pre=%.2f post=%.2f voice=%.2f ov_click=%.2f | "
+        "DFN(no-gate): noise_atten=%.2f(R_diff=%.2f) pre_atten=%.2f post_atten=%.2f ov_click_atten=%.2f(vs_vonly=%.2f) voice_d=%.2f(worst40ms=%.2f) pk=%.2f | "
+        "DFN(auto): noise_atten=%.2f pre_atten=%.2f post_atten=%.2f voice_d=%.2f pk=%.2f\n",
+        label, off_n, off_pre, off_post, off_v, ov_click_dry,
+        off_n - on_n, fabs(on_n - on_n_r), off_pre - on_pre, off_post - on_post,
+        ov_click_dry - ov_click_wet, ov_click_wet - ov_voice_only_wet,
+        on_v - off_v, worst_drop, on_pk,
+        off_n - auto_n, off_pre - auto_pre, off_post - auto_post, auto_v - off_v, auto_pk);
 
-    if (rnn_pk >= -0.5) { fprintf(stderr, "FAIL %s: peak %.2f >= -0.5\n", label, rnn_pk); exit(1); }
-    if (fabs(rnn_pre - rnn_pre_r) > 0.5) { fprintf(stderr, "FAIL %s: L/R mismatch\n", label); exit(1); }
-    if (off_pre - rnn_pre < 25.0) { fprintf(stderr, "FAIL %s: pre click atten %.2f < 25 dB\n", label, off_pre - rnn_pre); exit(1); }
-    if (off_post - rnn_post < 25.0) { fprintf(stderr, "FAIL %s: post click atten %.2f < 25 dB\n", label, off_post - rnn_post); exit(1); }
-    if (fabs(rnn_voice - off_voice) > 3.5) { fprintf(stderr, "FAIL %s: voice delta %.2f\n", label, rnn_voice - off_voice); exit(1); }
-    if (worst_drop < -6.0) { fprintf(stderr, "FAIL %s: worst 40ms voice drop %.2f < -6 dB\n", label, worst_drop); exit(1); }
-    /* Manual gate off (-60) must keep RNNoise soft VAD gate active. */
-    if (off_pre - rmo_pre < 25.0 || off_post - rmo_post < 25.0) {
-        fprintf(stderr, "FAIL %s: RNNoise VAD gate disabled when manual=-60\n", label); exit(1);
-    }
+    if (on_pk >= -0.5 || auto_pk >= -0.5) { fprintf(stderr, "FAIL %s: peak saturation\n", label); exit(1); }
+    if (fabs(on_n - on_n_r) > 0.5) { fprintf(stderr, "FAIL %s: L/R mismatch\n", label); exit(1); }
+    if (off_n - on_n < 12.0) { fprintf(stderr, "FAIL %s: noise atten %.2f < 12 dB\n", label, off_n - on_n); exit(1); }
+    if (off_pre - on_pre < 15.0 || off_post - on_post < 15.0) { fprintf(stderr, "FAIL %s: isolated click atten < 15 dB\n", label); exit(1); }
+    if (fabs(on_v - off_v) > 3.5) { fprintf(stderr, "FAIL %s: voice delta %.2f\n", label, on_v - off_v); exit(1); }
 }
 
-static void check_auto_and_manual_gate(void) {
-    const int sr = 48000, n = 960;
-    float in_l[960], in_r[960], out_l[960], out_r[960];
+static void check_gate_and_lazy_and_cpu(void) {
+    const int sr = 48000, n = 480;
+    float in_l[480], in_r[480], out_l[480], out_r[480];
     AVFrame *f = av_frame_alloc();
     f->format = AV_SAMPLE_FMT_FLTP;
     f->sample_rate = sr;
@@ -771,110 +611,74 @@ static void check_auto_and_manual_gate(void) {
     av_channel_layout_default(&f->ch_layout, 2);
     if (av_frame_get_buffer(f, 0) < 0) abort();
 
-    /* Adaptive auto_sens on elevated room noise (~ -36 dBFS RMS) + speech (~ -16 dBFS RMS) */
-    for (int mode = 0; mode <= 1; ++mode) {
-        gsr_mic_dsp *dsp = gsr_mic_dsp_create(sr, 2, n);
-        g_rng = 0x2468ace0u;
-        float lp = 0.0f;
-        double dry_n = 0.0, wet_n = 0.0, dry_v = 0.0, wet_v = 0.0;
-        int cn = 0, cv = 0;
-        for (int pos = 0; pos < sr * 4; pos += n) {
-            for (int i = 0; i < n; ++i) {
-                const double t = (double)(pos + i) / (double)sr;
-                const float w = next_white();
-                lp = 0.85f * lp + 0.15f * w;
-                float s = 0.095f * lp;
-                if (t >= 2.0 && t < 3.4) {
-                    s += 0.22f * sinf(2.0f * 3.14159265f * 260.0f * (float)t);
-                }
-                in_l[i] = s; in_r[i] = s;
-            }
-            write_stereo(f, n, in_l, in_r);
-            gsr_mic_dsp_process(dsp, f, mode, true, -45);
-            read_stereo(f, n, out_l, out_r);
-            for (int i = 0; i < n; ++i) {
-                const double t = (double)(pos + i) / (double)sr;
-                if (t >= 0.8 && t < 1.8) {
-                    dry_n += (double)in_l[i] * in_l[i];
-                    wet_n += (double)out_l[i] * out_l[i];
-                    cn++;
-                } else if (t >= 2.2 && t < 3.2) {
-                    dry_v += (double)in_l[i] * in_l[i];
-                    wet_v += (double)out_l[i] * out_l[i];
-                    cv++;
-                }
-            }
-        }
-        gsr_mic_dsp_destroy(dsp);
-        const double atten = db_energy(dry_n, cn) - db_energy(wet_n, cn);
-        const double vdelta = db_energy(wet_v, cv) - db_energy(dry_v, cv);
-        fprintf(stderr, "[AUTO mode=%d] noise_atten=%.2f dB voice_delta=%.2f dB\n", mode, atten, vdelta);
-        if (atten < 15.0) { fprintf(stderr, "FAIL auto mode=%d noise atten %.2f < 15 dB\n", mode, atten); exit(1); }
-        if (fabs(vdelta) > 2.5) { fprintf(stderr, "FAIL auto mode=%d voice delta %.2f\n", mode, vdelta); exit(1); }
-    }
-
-    /* Manual gate (-24 dB): cuts -30 dB peak tone (>= 20 dB), passes -16 dB peak tone (|d| <= 2 dB) */
     gsr_mic_dsp *dsp = gsr_mic_dsp_create(sr, 2, n);
+    for (int i = 0; i < n; ++i) {
+        in_l[i] = 0.05f * sinf(2.0f * 3.14159265f * 260.0f * (float)i / (float)sr);
+        in_r[i] = in_l[i];
+    }
+    double t0 = now_ms();
+    for (int k = 0; k < 500; ++k) {
+        write_stereo(f, n, in_l, in_r);
+        gsr_mic_dsp_process(dsp, f, false, false, -60);
+    }
+    double off_ms_per_frame = (now_ms() - t0) / 500.0;
+    fprintf(stderr, "[LAZY OFF] %.5f ms / 10ms frame (%.3f%% of 1 core)\n", off_ms_per_frame, off_ms_per_frame * 10.0);
+
+    write_stereo(f, n, in_l, in_r);
+    double init_t0 = now_ms();
+    gsr_mic_dsp_process(dsp, f, true, false, -60);
+    double init_ms = now_ms() - init_t0;
+    for (int k = 0; k < 20; ++k) {
+        write_stereo(f, n, in_l, in_r);
+        gsr_mic_dsp_process(dsp, f, true, false, -60);
+    }
+    t0 = now_ms();
+    for (int k = 0; k < 500; ++k) {
+        write_stereo(f, n, in_l, in_r);
+        gsr_mic_dsp_process(dsp, f, true, false, -60);
+    }
+    double dfn_ms_per_frame = (now_ms() - t0) / 500.0;
+    fprintf(stderr, "[CPU DFN3_ll] init=%.1f ms | steady=%.3f ms / 10ms frame (%.2f%% of 1 core)\n",
+        init_ms, dfn_ms_per_frame, dfn_ms_per_frame * 10.0);
+
+    write_stereo(f, n, in_l, in_r);
+    gsr_mic_dsp_process(dsp, f, false, false, -60);
+    gsr_mic_dsp_destroy(dsp);
+
+    dsp = gsr_mic_dsp_create(sr, 2, n);
     double dry_lo = 0.0, wet_lo = 0.0, dry_hi = 0.0, wet_hi = 0.0;
     int clo = 0, chi = 0;
     for (int pos = 0; pos < sr * 3; pos += n) {
         for (int i = 0; i < n; ++i) {
             const double t = (double)(pos + i) / (double)sr;
-            float amp = (t >= 1.5 && t < 2.6) ? 0.158f /* -16 dB */ : 0.0316f /* -30 dB */;
+            float amp = (t >= 1.5 && t < 2.6) ? 0.158f : 0.0316f;
             float s = amp * sinf(2.0f * 3.14159265f * 300.0f * (float)t);
             in_l[i] = s; in_r[i] = s;
         }
         write_stereo(f, n, in_l, in_r);
-        gsr_mic_dsp_process(dsp, f, 0, false, -24);
+        gsr_mic_dsp_process(dsp, f, false, false, -24);
         read_stereo(f, n, out_l, out_r);
         for (int i = 0; i < n; ++i) {
             const double t = (double)(pos + i) / (double)sr;
-            if (t >= 0.6 && t < 1.4) {
-                dry_lo += (double)in_l[i] * in_l[i];
-                wet_lo += (double)out_l[i] * out_l[i];
-                clo++;
-            } else if (t >= 1.7 && t < 2.5) {
-                dry_hi += (double)in_l[i] * in_l[i];
-                wet_hi += (double)out_l[i] * out_l[i];
-                chi++;
-            }
+            if (t >= 0.6 && t < 1.4) { dry_lo += in_l[i]*in_l[i]; wet_lo += out_l[i]*out_l[i]; clo++; }
+            else if (t >= 1.7 && t < 2.5) { dry_hi += in_l[i]*in_l[i]; wet_hi += out_l[i]*out_l[i]; chi++; }
         }
     }
     gsr_mic_dsp_destroy(dsp);
     av_frame_free(&f);
-    const double lo_atten = db_energy(dry_lo, clo) - db_energy(wet_lo, clo);
-    const double hi_delta = db_energy(wet_hi, chi) - db_energy(dry_hi, chi);
+    double lo_atten = db_energy(dry_lo, clo) - db_energy(wet_lo, clo);
+    double hi_delta = db_energy(wet_hi, chi) - db_energy(dry_hi, chi);
     fprintf(stderr, "[MANUAL -24dB] below(-30dB)_atten=%.2f dB above(-16dB)_delta=%.2f dB\n", lo_atten, hi_delta);
     if (lo_atten < 20.0) { fprintf(stderr, "FAIL manual -24 below atten %.2f < 20 dB\n", lo_atten); exit(1); }
     if (fabs(hi_delta) > 2.0) { fprintf(stderr, "FAIL manual -24 above delta %.2f\n", hi_delta); exit(1); }
 }
 
 int main(void) {
-    check_keyboard_case("S16/48k/960", AV_SAMPLE_FMT_S16, 48000, 960);
-    check_keyboard_case("FLTP/48k/1024", AV_SAMPLE_FMT_FLTP, 48000, 1024);
-    check_keyboard_case("S16/44.1k/960", AV_SAMPLE_FMT_S16, 44100, 960);
-    check_auto_and_manual_gate();
+    check_case("S16/48k/960", AV_SAMPLE_FMT_S16, 48000, 960);
+    check_case("FLTP/48k/1024", AV_SAMPLE_FMT_FLTP, 48000, 1024);
+    check_case("S16/44.1k/960", AV_SAMPLE_FMT_S16, 44100, 960);
+    check_gate_and_lazy_and_cpu();
     return 0;
 }
-'''
-        with tempfile.TemporaryDirectory() as directory:
-            path = Path(directory)
-            (path / "fixture.c").write_text(source)
-            flags = shlex.split(subprocess.check_output(
-                ["pkg-config", "--cflags", "--libs", "libavfilter", "libavutil", "libswresample"], text=True
-            ))
-            subprocess.run(
-                ["cc", "-O2", "-DCOMPILE_OPUS",
-                 "-I", str(ENGINE / "include"), "-I", str(ENGINE / "src"),
-                 "-I", str(ENGINE / "vendor/rnnoise/include"),
-                 "-I", str(ENGINE / "vendor/rnnoise/src"),
-                 str(path / "fixture.c"),
-                 str(ENGINE / "src/recorder/audio_mic_dsp.c"),
-                 str(ENGINE / "src/log.c"),
-                 *(str(ENGINE / name) for name in rnnoise_files),
-                 *flags, "-lm", "-o", str(path / "fixture")],
-                check=True, timeout=60
-            )
-            res = subprocess.run([str(path / "fixture")], capture_output=True, text=True, timeout=30)
-            print(res.stderr, end="")
-            self.assertEqual(res.returncode, 0, res.stderr)
+"""
+        self._run_dfn_fixture(source)

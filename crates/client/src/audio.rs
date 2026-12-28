@@ -85,7 +85,7 @@ pub struct EffectiveAudio {
     pub mic_gain: Option<u8>,
     pub mic_mute: Option<bool>,
     pub mic_boost_db: Option<u8>,
-    pub mic_noise_suppression: Option<String>,
+    pub mic_noise_suppression: Option<bool>,
     pub mic_auto_sensitivity: Option<bool>,
     pub mic_sensitivity_db: Option<i8>,
     pub audio_codec: Option<String>,
@@ -277,7 +277,9 @@ fn effective(v: &Value) -> Option<EffectiveAudio> {
         mic_gain: optional(&v["mic_gain"], u8_value)?,
         mic_mute: optional(&v["mic_mute"], Value::as_bool)?,
         mic_boost_db: optional(&v["mic_boost_db"], u8_value)?,
-        mic_noise_suppression: optional(&v["mic_noise_suppression"], string)?,
+        mic_noise_suppression: optional(&v["mic_noise_suppression"], |v| {
+            v.as_bool().or_else(|| v.as_str().and_then(contracts::parse_mic_noise_suppression))
+        })?,
         mic_auto_sensitivity: optional(&v["mic_auto_sensitivity"], Value::as_bool)?,
         mic_sensitivity_db: optional(&v["mic_sensitivity_db"], i8_value)?,
         audio_codec: optional(&v["audio_codec"], string)?,

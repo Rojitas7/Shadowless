@@ -132,6 +132,20 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
+## DeepFilterNet3 (Linux microphone noise suppression)
+
+- Project: https://github.com/Rikorose/DeepFilterNet
+- Source revision: `7b14b895fe7fc42cab72b4a4c1e49c982bd6404b`
+- Model: `DeepFilterNet3_ll_onnx.tar.gz` (low-latency variant, embedded via `default-model-ll`)
+- License: dual-licensed under MIT License or Apache License 2.0 (at your option)
+- Copyright: Hendrik Schröter
+
+On Linux, Shadowless statically links a minimal mono C-ABI wrapper (`crates/dfn-capi`)
+around `deep_filter` (pure-Rust `tract` inference engine pinned to `0.21.4`) into the
+`gpu-screen-recorder` engine binary. Full license texts and crate dependency notices
+are in `licenses/linux/0.4/gpu-screen-recorder/source-licenses/external_licenses/deepfilternet/`
+and `licenses/linux/0.4/CRATES.md`.
+
 ## License texts and development disclosure
 
 Relevant GNU license texts are included in `licenses/`. Exact component notices

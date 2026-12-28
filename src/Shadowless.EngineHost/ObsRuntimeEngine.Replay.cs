@@ -49,11 +49,24 @@ internal sealed partial class ObsRuntimeEngine
         if (_session is not { } session) return new("replay-disabled");
         int? Int(string k) => settings.TryGetProperty(k, out var v) && v.TryGetInt32(out int i) ? i : null;
         bool? Bool(string k) => settings.TryGetProperty(k, out var v) && v.ValueKind is System.Text.Json.JsonValueKind.True or System.Text.Json.JsonValueKind.False ? v.GetBoolean() : null;
-        string? Str(string k) => settings.TryGetProperty(k, out var v) && v.ValueKind == System.Text.Json.JsonValueKind.String ? v.GetString() : null;
+        bool? NoiseSuppression(string k)
+        {
+            if (!settings.TryGetProperty(k, out var v)) return null;
+            if (v.ValueKind is System.Text.Json.JsonValueKind.True or System.Text.Json.JsonValueKind.False)
+                return v.GetBoolean();
+            if (v.ValueKind == System.Text.Json.JsonValueKind.String)
+                return v.GetString()?.Trim().ToLowerInvariant() switch
+                {
+                    "on" or "true" or "1" or "standard" or "speex" or "rnnoise" => true,
+                    "off" or "false" or "0" => false,
+                    _ => null,
+                };
+            return null;
+        }
         session.Engine.UpdateAudioControls(
             Int("systemAudioVolume"), Bool("systemAudioMuted"),
             Int("microphoneVolume"), Bool("microphoneMuted"), Int("microphoneBoostDb"),
-            Str("microphoneNoiseSuppression"), Bool("microphoneAutoSensitivity"), Int("microphoneSensitivityDb"));
+            NoiseSuppression("microphoneNoiseSuppression"), Bool("microphoneAutoSensitivity"), Int("microphoneSensitivityDb"));
         return null;
     }, StopDeadline);
     public ReplayStatus Status() => Invoke(ReadReplayStatus, StopDeadline);
