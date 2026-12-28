@@ -1,4 +1,4 @@
-From b7d5e67ce23a1a54fd6f421b434f9e8b855c0254 Mon Sep 17 00:00:00 2001
+From 5acb6183f47d44a40d4d38aab2ef408c428b06e4 Mon Sep 17 00:00:00 2001
 From: Shadowless <engine@shadowless.invalid>
 Date: Sun, 27 Dec 2026 12:14:40 -0500
 Subject: [PATCH] Microphone noise suppression (afftdn/RNNoise) and gate
@@ -6,10 +6,10 @@ Subject: [PATCH] Microphone noise suppression (afftdn/RNNoise) and gate
 ---
  external_licenses/rnnoise/COPYING   |    31 +
  include/recorder/audio_gain.h       |   120 +-
- include/recorder/audio_mic_dsp.h    |    18 +
+ include/recorder/audio_mic_dsp.h    |    20 +
  meson.build                         |    13 +-
  src/recorder/audio_capture.c        |    22 +-
- src/recorder/audio_mic_dsp.c        |   590 ++
+ src/recorder/audio_mic_dsp.c        |   761 ++
  vendor/rnnoise/include/rnnoise.h    |    71 +
  vendor/rnnoise/src/_kiss_fft_guts.h |   182 +
  vendor/rnnoise/src/arch.h           |   261 +
@@ -28,7 +28,7 @@ Subject: [PATCH] Microphone noise suppression (afftdn/RNNoise) and gate
  vendor/rnnoise/src/rnn_data.h       |    34 +
  vendor/rnnoise/src/rnn_reader.c     |   168 +
  vendor/rnnoise/src/tansig_table.h   |    45 +
- 24 files changed, 15502 insertions(+), 26 deletions(-)
+ 24 files changed, 15675 insertions(+), 26 deletions(-)
  create mode 100644 external_licenses/rnnoise/COPYING
  create mode 100644 include/recorder/audio_mic_dsp.h
  create mode 100644 src/recorder/audio_mic_dsp.c
@@ -253,10 +253,10 @@ index 7735a62..6e648ba 100644
  
 diff --git a/include/recorder/audio_mic_dsp.h b/include/recorder/audio_mic_dsp.h
 new file mode 100644
-index 0000000..1a6cf6d
+index 0000000..c82a440
 --- /dev/null
 +++ b/include/recorder/audio_mic_dsp.h
-@@ -0,0 +1,18 @@
+@@ -0,0 +1,20 @@
 +#ifndef GSR_RECORDER_AUDIO_MIC_DSP_H
 +#define GSR_RECORDER_AUDIO_MIC_DSP_H
 +
@@ -269,9 +269,11 @@ index 0000000..1a6cf6d
 +void gsr_mic_dsp_destroy(gsr_mic_dsp *dsp);
 +
 +/* Process owned microphone PCM in-place BEFORE boost/gain scaling.
-+ * ns_mode: 0=off, 1=standard (FFmpeg afftdn), 2=rnnoise (Xiph RNNoise).
-+ * auto_sens: when true, enables automatic noise gate threshold tuned for ns_mode.
-+ * sens_db: manual gate open threshold in [-60, 0] dB (-60 disables gate when manual). */
++ * ns_mode: 0=off, 1=standard (FFmpeg afftdn), 2=rnnoise (85 Hz HPF + Xiph RNNoise + soft VAD gate).
++ * auto_sens: when true, uses adaptive noise-floor gating for off/standard, and relies on the
++ *   RNNoise soft VAD gate when ns_mode == 2.
++ * sens_db: manual gate open threshold in [-60, 0] dB (-60 disables the amplitude gate when manual;
++ *   the RNNoise soft VAD gate remains active whenever ns_mode == 2). */
 +void gsr_mic_dsp_process(gsr_mic_dsp *dsp, AVFrame *frame, int ns_mode, bool auto_sens, int sens_db);
 +
 +#endif
@@ -415,10 +417,10 @@ index 0131b91..b572f3b 100644
      return NULL;
 diff --git a/src/recorder/audio_mic_dsp.c b/src/recorder/audio_mic_dsp.c
 new file mode 100644
-index 0000000..7de942e
+index 0000000..64cac0a
 --- /dev/null
 +++ b/src/recorder/audio_mic_dsp.c
-@@ -0,0 +1,590 @@
+@@ -0,0 +1,761 @@
 +#include "../../include/recorder/audio_mic_dsp.h"
 +#include "../../include/log.h"
 +#include "rnnoise.h"
@@ -441,6 +443,17 @@ index 0000000..7de942e
 +#define GSR_DSP_MAX_SAMPLES 4096
 +#define GSR_RNN_BUF_CAP 8192
 +
++/* 85 Hz 2nd-order Butterworth high-pass filter before RNNoise */
++#define GSR_HPF_CUTOFF_HZ 85.0
++#define GSR_HPF_Q 0.7071067811865475
++
++/* Soft VAD gate driven by RNNoise frame voice probability (48 kHz / 10 ms frames) */
++#define GSR_VAD_THRESHOLD 0.65f
++#define GSR_VAD_ONSET_FRAMES 3 /* 3 * 10 ms = 30 ms consecutive voice frames to open */
++#define GSR_VAD_HOLD_FRAMES 20 /* 20 * 10 ms = 200 ms */
++#define GSR_VAD_MIN_RMS 0.01f /* -40 dBFS denoised frame RMS floor */
++#define GSR_VAD_FLOOR_GAIN 0.01f /* -40 dB */
++
 +struct gsr_mic_dsp {
 +    int sample_rate;
 +    int channels;
@@ -448,6 +461,12 @@ index 0000000..7de942e
 +
 +    /* Shared planar-float working buffer (all formats normalize here). */
 +    float work[GSR_MIC_DSP_MAX_CH][GSR_DSP_MAX_SAMPLES];
++
++    /* 85 Hz 2nd-order Butterworth HPF (double state for low fc/sr stability) */
++    int hpf_sr;
++    double hpf_b0, hpf_b1, hpf_b2, hpf_a1, hpf_a2;
++    double hpf_z1[GSR_MIC_DSP_MAX_CH];
++    double hpf_z2[GSR_MIC_DSP_MAX_CH];
 +
 +    /* Standard mode: FFmpeg afftdn constrained to planar float32 */
 +    AVFilterGraph *ff_graph;
@@ -472,12 +491,20 @@ index 0000000..7de942e
 +    SwrContext *rnn_swr_down;
 +    float rnn_rs_in[GSR_MIC_DSP_MAX_CH][GSR_RNN_BUF_CAP];
 +    float rnn_rs_out[GSR_MIC_DSP_MAX_CH][GSR_RNN_BUF_CAP];
++    int vad_open_streak;
++    int vad_hold_frames;
++    float vad_gain;
 +
 +    /* Noise gate state (matching OBS noise-gate-filter.c envelope) */
 +    bool gate_open;
 +    float gate_attenuation;
 +    float gate_level;
 +    float gate_held_time;
++
++    /* Adaptive auto-sensitivity noise floor tracker (off/standard modes) */
++    bool auto_floor_init;
++    float auto_noise_floor_db;
++    int last_ns_mode;
 +};
 +
 +static inline float db_to_lin(float db) {
@@ -713,6 +740,49 @@ index 0000000..7de942e
 +    return true;
 +}
 +
++static void reset_hpf(gsr_mic_dsp *dsp) {
++    dsp->hpf_sr = 0;
++    memset(dsp->hpf_z1, 0, sizeof(dsp->hpf_z1));
++    memset(dsp->hpf_z2, 0, sizeof(dsp->hpf_z2));
++}
++
++static void init_hpf(gsr_mic_dsp *dsp, int sr) {
++    if(sr <= 0 || dsp->hpf_sr == sr)
++        return;
++    const double w0 = 2.0 * 3.14159265358979323846 * GSR_HPF_CUTOFF_HZ / (double)sr;
++    const double c = cos(w0);
++    const double s = sin(w0);
++    const double alpha = s / (2.0 * GSR_HPF_Q);
++    const double a0 = 1.0 + alpha;
++    dsp->hpf_b0 = ((1.0 + c) * 0.5) / a0;
++    dsp->hpf_b1 = -(1.0 + c) / a0;
++    dsp->hpf_b2 = ((1.0 + c) * 0.5) / a0;
++    dsp->hpf_a1 = (-2.0 * c) / a0;
++    dsp->hpf_a2 = (1.0 - alpha) / a0;
++    memset(dsp->hpf_z1, 0, sizeof(dsp->hpf_z1));
++    memset(dsp->hpf_z2, 0, sizeof(dsp->hpf_z2));
++    dsp->hpf_sr = sr;
++}
++
++static void process_hpf(gsr_mic_dsp *dsp, int sr, int ch, int n) {
++    if(sr <= 0 || ch <= 0 || ch > GSR_MIC_DSP_MAX_CH || n <= 0)
++        return;
++    init_hpf(dsp, sr);
++    for(int c = 0; c < ch; ++c) {
++        double z1 = dsp->hpf_z1[c], z2 = dsp->hpf_z2[c];
++        for(int i = 0; i < n; ++i) {
++            const double x = (double)dsp->work[c][i];
++            const double y = dsp->hpf_b0 * x + z1;
++            z1 = dsp->hpf_b1 * x - dsp->hpf_a1 * y + z2;
++            z2 = dsp->hpf_b2 * x - dsp->hpf_a2 * y;
++            dsp->work[c][i] = (float)y;
++        }
++        /* Flush tiny subnormals to 0 */
++        dsp->hpf_z1[c] = fabs(z1) < 1e-18 ? 0.0 : z1;
++        dsp->hpf_z2[c] = fabs(z2) < 1e-18 ? 0.0 : z2;
++    }
++}
++
 +static void destroy_rnnoise(gsr_mic_dsp *dsp) {
 +    for(int c = 0; c < GSR_MIC_DSP_MAX_CH; ++c) {
 +        if(dsp->rnn[c]) {
@@ -732,6 +802,10 @@ index 0000000..7de942e
 +    dsp->rnn_sr = 0;
 +    dsp->rnn_in_len = 0;
 +    dsp->rnn_out_len = 0;
++    dsp->vad_open_streak = 0;
++    dsp->vad_hold_frames = 0;
++    dsp->vad_gain = GSR_VAD_FLOOR_GAIN;
++    reset_hpf(dsp);
 +}
 +
 +static SwrContext *create_fltp_resampler(int ch, int in_sr, int out_sr) {
@@ -781,6 +855,9 @@ index 0000000..7de942e
 +    dsp->rnn_ch = ch;
 +    dsp->rnn_sr = sr;
 +    dsp->rnn_in_len = 0;
++    dsp->vad_open_streak = 0;
++    dsp->vad_hold_frames = 0;
++    dsp->vad_gain = GSR_VAD_FLOOR_GAIN;
 +    memset(dsp->rnn_out, 0, sizeof(dsp->rnn_out));
 +    /* Opus uses 960 = 2 * 480 (zero extra prime); AAC uses 1024 (prime one 480-sample block). */
 +    dsp->rnn_out_len = (sr == GSR_RNN_SAMPLE_RATE && (n % GSR_RNN_FRAME) == 0) ? 0 : GSR_RNN_FRAME;
@@ -795,6 +872,7 @@ index 0000000..7de942e
 +    dsp->channels = channels > 0 ? channels : 1;
 +    dsp->frame_size = frame_size > 0 ? frame_size : 960;
 +    dsp->gate_attenuation = 1.0f;
++    dsp->vad_gain = GSR_VAD_FLOOR_GAIN;
 +    return dsp;
 +}
 +
@@ -848,11 +926,56 @@ index 0000000..7de942e
 +    dsp->rnn_in_len += in_n;
 +
 +    while(dsp->rnn_in_len >= GSR_RNN_FRAME && dsp->rnn_out_len + GSR_RNN_FRAME <= GSR_RNN_BUF_CAP) {
++        float max_vad = 0.0f;
++        float max_out_rms = 0.0f;
 +        for(int c = 0; c < ch; ++c) {
-+            rnnoise_process_frame(dsp->rnn[c], dsp->rnn_work, dsp->rnn_in[c]);
-+            for(int i = 0; i < GSR_RNN_FRAME; ++i)
-+                dsp->rnn_out[c][dsp->rnn_out_len + i] = dsp->rnn_work[i] / 32768.0f;
++            const float vad = rnnoise_process_frame(dsp->rnn[c], dsp->rnn_work, dsp->rnn_in[c]);
++            if(isfinite(vad) && vad > max_vad)
++                max_vad = vad;
++            double sum_sq = 0.0;
++            for(int i = 0; i < GSR_RNN_FRAME; ++i) {
++                const float s = dsp->rnn_work[i] / 32768.0f;
++                dsp->rnn_out[c][dsp->rnn_out_len + i] = s;
++                sum_sq += (double)s * (double)s;
++            }
++            const float rms = sqrtf((float)(sum_sq / (double)GSR_RNN_FRAME));
++            if(isfinite(rms) && rms > max_out_rms)
++                max_out_rms = rms;
 +        }
++        const bool voice_frame = (max_vad >= GSR_VAD_THRESHOLD) && (max_out_rms >= GSR_VAD_MIN_RMS);
++        float target_gain;
++        if(voice_frame) {
++            if(dsp->vad_hold_frames > 0) {
++                dsp->vad_hold_frames = GSR_VAD_HOLD_FRAMES;
++                target_gain = 1.0f;
++            } else if(++dsp->vad_open_streak >= GSR_VAD_ONSET_FRAMES) {
++                dsp->vad_open_streak = GSR_VAD_ONSET_FRAMES;
++                dsp->vad_hold_frames = GSR_VAD_HOLD_FRAMES;
++                target_gain = 1.0f;
++            } else {
++                target_gain = GSR_VAD_FLOOR_GAIN;
++            }
++        } else {
++            dsp->vad_open_streak = 0;
++            if(dsp->vad_hold_frames > 0) {
++                dsp->vad_hold_frames--;
++                target_gain = 1.0f;
++            } else {
++                target_gain = GSR_VAD_FLOOR_GAIN;
++            }
++        }
++        const float attack_step = (1.0f - GSR_VAD_FLOOR_GAIN) / (0.010f * (float)GSR_RNN_SAMPLE_RATE);
++        const float release_step = (1.0f - GSR_VAD_FLOOR_GAIN) / (0.040f * (float)GSR_RNN_SAMPLE_RATE);
++        float gain = dsp->vad_gain;
++        for(int i = 0; i < GSR_RNN_FRAME; ++i) {
++            if(gain < target_gain)
++                gain = fminf(target_gain, gain + attack_step);
++            else if(gain > target_gain)
++                gain = fmaxf(target_gain, gain - release_step);
++            for(int c = 0; c < ch; ++c)
++                dsp->rnn_out[c][dsp->rnn_out_len + i] *= gain;
++        }
++        dsp->vad_gain = gain;
 +        dsp->rnn_in_len -= GSR_RNN_FRAME;
 +        if(dsp->rnn_in_len > 0) {
 +            for(int c = 0; c < ch; ++c)
@@ -930,14 +1053,52 @@ index 0000000..7de942e
 +        memset(dsp->work[c], 0, (size_t)n * sizeof(float));
 +}
 +
-+static void process_gate(gsr_mic_dsp *dsp, int sr, int ch, int n, int ns_mode, bool auto_sens, int sens_db) {
++static void process_gate(gsr_mic_dsp *dsp, int sr, int ch, int n, bool auto_sens, int sens_db) {
++    if(sr <= 0 || ch <= 0 || n <= 0)
++        return;
 +    if(!auto_sens && sens_db <= -60) {
 +        dsp->gate_open = true;
 +        dsp->gate_attenuation = 1.0f;
 +        dsp->gate_held_time = 0.0f;
 +        return;
 +    }
-+    const float open_db = auto_sens ? (ns_mode == 2 ? -48.0f : -42.0f) : (float)sens_db;
++    float open_db;
++    if(auto_sens) {
++        double sum_sq = 0.0;
++        for(int c = 0; c < ch; ++c) {
++            for(int i = 0; i < n; ++i) {
++                const double v = (double)dsp->work[c][i];
++                sum_sq += v * v;
++            }
++        }
++        const float frame_rms = sqrtf((float)(sum_sq / (double)(ch * n)));
++        const float frame_rms_db = frame_rms > 1e-6f ? 20.0f * log10f(frame_rms) : -120.0f;
++        const float dt = (float)n / (float)sr;
++        if(!dsp->auto_floor_init) {
++            if(frame_rms > 1e-3f) {
++                dsp->auto_noise_floor_db = fmaxf(-60.0f, fminf(-34.0f, frame_rms_db));
++                dsp->auto_floor_init = true;
++            }
++        } else if(frame_rms > 1e-3f) {
++            if(frame_rms_db < dsp->auto_noise_floor_db) {
++                const float alpha = 1.0f - expf(-dt / 0.50f);
++                dsp->auto_noise_floor_db += alpha * (fmaxf(-60.0f, frame_rms_db) - dsp->auto_noise_floor_db);
++            } else if(frame_rms_db < -28.0f) {
++                const float alpha = 1.0f - expf(-dt / 2.00f);
++                const float capped = fminf(frame_rms_db, dsp->auto_noise_floor_db + 15.0f);
++                dsp->auto_noise_floor_db += alpha * (capped - dsp->auto_noise_floor_db);
++            }
++        }
++        if(dsp->auto_floor_init) {
++            dsp->auto_noise_floor_db = fmaxf(-60.0f, fminf(-30.0f, dsp->auto_noise_floor_db));
++            /* +16 dB over RMS accounts for noise crest factor + afftdn ramp-in margin for peak gate */
++            open_db = fmaxf(-50.0f, fminf(-20.0f, dsp->auto_noise_floor_db + 16.0f));
++        } else {
++            open_db = -42.0f;
++        }
++    } else {
++        open_db = (float)sens_db;
++    }
 +    const float close_db = fmaxf(-96.0f, open_db - 6.0f);
 +    const float open_thr = db_to_lin(open_db);
 +    const float close_thr = db_to_lin(close_db);
@@ -954,13 +1115,13 @@ index 0000000..7de942e
 +            float v = fabsf(dsp->work[c][i]);
 +            if(v > cur) cur = v;
 +        }
-+        if(cur > open_thr && !dsp->gate_open)
++        dsp->gate_level = fmaxf(0.0f, fmaxf(dsp->gate_level, cur) - decay_rate);
++        if(cur > open_thr && !dsp->gate_open) {
 +            dsp->gate_open = true;
-+        if(dsp->gate_level < close_thr && dsp->gate_open) {
++        } else if(dsp->gate_level < close_thr && dsp->gate_open) {
 +            dsp->gate_held_time = 0.0f;
 +            dsp->gate_open = false;
 +        }
-+        dsp->gate_level = fmaxf(0.0f, fmaxf(dsp->gate_level, cur) - decay_rate);
 +        if(dsp->gate_open) {
 +            dsp->gate_attenuation = fminf(1.0f, dsp->gate_attenuation + attack_rate);
 +        } else {
@@ -976,12 +1137,17 @@ index 0000000..7de942e
 +void gsr_mic_dsp_process(gsr_mic_dsp *dsp, AVFrame *frame, int ns_mode, bool auto_sens, int sens_db) {
 +    if(!dsp || !frame)
 +        return;
-+    const bool gate_on = auto_sens || sens_db > -60;
++    if(ns_mode != dsp->last_ns_mode) {
++        dsp->auto_floor_init = false;
++        dsp->last_ns_mode = ns_mode;
++    }
++    /* In RNNoise mode, auto_sens is served by the soft VAD gate so quiet speech isn't chopped. */
++    const bool amp_gate_on = (auto_sens && ns_mode != 2) || (!auto_sens && sens_db > -60);
 +    if(ns_mode != 1)
 +        destroy_afftdn(dsp);
 +    if(ns_mode != 2)
 +        destroy_rnnoise(dsp);
-+    if(ns_mode == 0 && !gate_on) {
++    if(ns_mode == 0 && !amp_gate_on) {
 +        dsp->gate_open = true;
 +        dsp->gate_attenuation = 1.0f;
 +        dsp->gate_held_time = 0.0f;
@@ -999,13 +1165,20 @@ index 0000000..7de942e
 +    if(!extract_frame_to_fltp(frame, dsp->work, ch, n))
 +        return;
 +
-+    if(ns_mode == 1)
++    if(ns_mode == 1) {
 +        process_afftdn(dsp, sr, ch, n);
-+    else if(ns_mode == 2)
++    } else if(ns_mode == 2) {
++        process_hpf(dsp, sr, ch, n);
 +        process_rnnoise(dsp, sr, ch, n);
++    }
 +
-+    if(gate_on)
-+        process_gate(dsp, sr, ch, n, ns_mode, auto_sens, sens_db);
++    if(amp_gate_on) {
++        process_gate(dsp, sr, ch, n, auto_sens, sens_db);
++    } else {
++        dsp->gate_open = true;
++        dsp->gate_attenuation = 1.0f;
++        dsp->gate_held_time = 0.0f;
++    }
 +
 +    write_fltp_to_frame(frame, dsp->work, ch, n);
 +}

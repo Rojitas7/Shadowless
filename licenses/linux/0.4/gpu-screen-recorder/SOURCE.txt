@@ -5,6 +5,6 @@ upstream tag: 6.2.1
 upstream commit: 663efa8d52ec9c4914d521be82f67769a456fdc7
 modifications: ordered patch series under usr/share/doc/shadowless/engine/patches/
 corresponding source shipped inside the AppImage: usr/share/doc/shadowless/engine/gsr-source.tar.gz
-gsr-source.tar.gz sha256: f80f8651b12bf246f229cf0aac23feb32127ef389372331015d3210949ad8799
+gsr-source.tar.gz sha256: a64779d39a79c0715367ccd7f74e2779a52a530c58d1090dfbd0a1070fde0f69
 build recipe: usr/share/doc/shadowless/engine/{build.sh,UPSTREAM,PROVENANCE.md}
 Licence texts found in the source tarball are under source-licenses/.
