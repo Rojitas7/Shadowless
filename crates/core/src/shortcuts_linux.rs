@@ -205,6 +205,7 @@ fn run(
         };
         // Wait for a change; a lost portal is retried with bounded backoff (e.g. after a portal restart).
         let mut reloaded = false;
+        let mut portal_lost = false;
         let mut pending_delay: Option<Duration> = None;
         loop {
             let wait = if session.is_none() && !rebind_paused {
@@ -227,6 +228,7 @@ fn run(
                     break;
                 }
                 Ok(Change::PortalLost(reason)) => {
+                    portal_lost = true;
                     if let Some(since) = connected_at {
                         backoff.reset_if_stable(since.elapsed());
                     }
@@ -237,6 +239,7 @@ fn run(
                                 delay.as_secs()
                             );
                             shadowless_diagnostics::note_safe(&msg, &msg);
+                            publish(status, Status::new("none", &format!("GlobalShortcuts portal lost ({reason}); rebinding"), Slot::Unassigned));
                             pending_delay = Some(delay);
                             break;
                         }
@@ -246,7 +249,7 @@ fn run(
                             shadowless_diagnostics::note_safe(msg, msg);
                             publish(status, Status::new("none", "GlobalShortcuts portal lost; rebind paused after retries", Slot::Unassigned));
                             if let Some(s) = &session {
-                                s.close();
+                                s.abandon();
                             }
                             hypr.remove();
                         }
@@ -275,7 +278,11 @@ fn run(
             }
         }
         if let Some(session) = session {
-            session.close();
+            if should_send_remote_close(portal_lost) {
+                session.close();
+            } else {
+                session.abandon();
+            }
         }
         if reloaded {
             // The reload already dropped our binds; unbinding by key now could remove a user bind the new config added.
@@ -313,7 +320,15 @@ struct Session {
     closing: Arc<AtomicBool>,
 }
 
+fn should_send_remote_close(portal_lost: bool) -> bool {
+    !portal_lost
+}
+
 impl Session {
+    fn abandon(&self) {
+        self.closing.store(true, Ordering::Release);
+    }
+
     fn close(&self) {
         self.closing.store(true, Ordering::Release);
         let _ = self.conn.call_method(Some(SERVICE), self.handle.as_str(), Some("org.freedesktop.portal.Session"), "Close", &());
@@ -386,7 +401,9 @@ fn connect(
     hyprland: bool,
     hypr: &mut Hypr,
 ) -> Result<Session, String> {
-    let conn = Connection::session().map_err(|e| format!("no session bus: {e}"))?;
+    let conn = zbus::blocking::connection::Builder::session()
+        .and_then(|b| b.method_timeout(Duration::from_secs(5)).build())
+        .map_err(|e| format!("no session bus: {e}"))?;
     // A host application registers its identity; sandboxed ones get it from the sandbox.
     let _ = conn.call_method(
         Some(SERVICE),
@@ -714,6 +731,12 @@ mod tests {
         assert!(backoff.next_delay().is_none());
         backoff.reset_if_stable(Duration::from_secs(STABLE_SESSION_SECS));
         assert_eq!(backoff.next_delay(), Some(Duration::from_secs(1)));
+    }
+
+    #[test]
+    fn lost_portal_session_skips_remote_close() {
+        assert!(should_send_remote_close(false));
+        assert!(!should_send_remote_close(true));
     }
 
     #[test]

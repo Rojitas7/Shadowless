@@ -183,11 +183,9 @@ mod linux {
         if let Ok(iface) = conn.object_server().interface::<_, Item>("/StatusNotifierItem") {
             let emitter = iface.signal_emitter();
             if icon_changed {
-                let _ = zbus::block_on(iface.get().icon_pixmap_changed(emitter));
                 let _ = zbus::block_on(Item::new_icon(emitter));
             }
             if tip_changed {
-                let _ = zbus::block_on(iface.get().tool_tip_changed(emitter));
                 let _ = zbus::block_on(Item::new_tool_tip(emitter));
             }
         }

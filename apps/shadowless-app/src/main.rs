@@ -1077,7 +1077,7 @@ fn sync_tray_state(window: &MainWindow) {
     let recording = window.get_recording();
     let paused = window.get_capture_paused();
     let saving = window.get_action_pending() && replay && error.is_empty();
-    let frame = TRAY_FRAME.with(|f| f.get());
+    let frame = if cfg!(target_os = "linux") && !saving { 0 } else { TRAY_FRAME.with(|f| f.get()) };
 
     let (visual, tip) = if !error.is_empty() {
         (tray_icons::TrayVisual::Error, format!("Shadowless — Error: {error}"))
@@ -1105,7 +1105,12 @@ fn sync_tray_state(window: &MainWindow) {
         }
     });
 
-    if visual.is_animated() {
+    let animate_tray = if cfg!(target_os = "linux") {
+        matches!(visual, tray_icons::TrayVisual::Saving { .. })
+    } else {
+        visual.is_animated()
+    };
+    if animate_tray {
         let step_ms = visual.step_ms();
         let steps = visual.frame_count();
         TRAY_TIMER.with(|slot| {
