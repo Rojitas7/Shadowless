@@ -1,1 +1,0 @@
-MpvQt 1.2.1 (KDE, commit 8a4d1ae). Sources LGPL-2.1-only OR LGPL-3.0-only OR KDE-Accepted-LGPL; example parts MIT. Vendored unmodified except generated mpvqt_export.h (ECM replacement). Evaluation copy: production should link the system/packaged library.
