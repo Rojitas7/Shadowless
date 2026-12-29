@@ -1,0 +1,35 @@
+{
+  "schema": 1,
+  "channels": {
+    "stable": {
+      "windows": {
+        "version": "0.1.0",
+        "build": 1,
+        "runtime_epoch": "0.1.0-r1",
+        "files": [],
+        "full": {
+          "setup": {
+            "url": "https://github.com/Zefth051/Shadowless/releases/download/v0.1.0/Shadowless-0.1.0-Setup-win-x64.exe",
+            "sha256": "6af24ef64e9e94a800bae377ddd43775ccc57018c4d9d06037e46386623e2a02",
+            "size": 142135875
+          },
+          "portable": {
+            "url": "https://github.com/Zefth051/Shadowless/releases/download/v0.1.0/Shadowless-0.1.0-Portable-win-x64.zip",
+            "sha256": "be257bbfc785aaf6f9e3aee17dfad467dedd8c3d3f5bc7da31aea3d5d4d34356",
+            "size": 204877777
+          }
+        }
+      },
+      "linux": {
+        "version": "0.1.0",
+        "build": 1,
+        "full": {
+          "url": "https://github.com/Zefth051/Shadowless/releases/download/v0.1.0/Shadowless-0.1.0-linux-x86_64.AppImage",
+          "sha256": "96dbf03b314966b4090168c3953fd0076d52294c1b0c58db4ecc53903c116bf4",
+          "size": 156301816
+        },
+        "deltas": []
+      }
+    }
+  }
+}
