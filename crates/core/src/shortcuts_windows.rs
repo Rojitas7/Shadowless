@@ -8,7 +8,8 @@ use std::sync::{Arc, Mutex};
 use windows_sys::Win32::Foundation::GetLastError;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{RegisterHotKey, UnregisterHotKey};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    MsgWaitForMultipleObjects, PeekMessageW, MSG, PM_REMOVE, QS_ALLINPUT, WM_HOTKEY,
+    AllowSetForegroundWindow, MsgWaitForMultipleObjects, PeekMessageW, ASFW_ANY, MSG, PM_REMOVE,
+    QS_ALLINPUT, WM_HOTKEY,
 };
 
 const ERROR_HOTKEY_ALREADY_REGISTERED: u32 = 1409;
@@ -84,6 +85,10 @@ fn run(mut triggers: [String; COUNT], rx: Receiver<[String; COUNT]>, status: &Mu
             while PeekMessageW(&mut msg, null_mut(), 0, 0, PM_REMOVE) != 0 {
                 if msg.message == WM_HOTKEY {
                     if let Some(id) = IDS.get((msg.wParam as usize).wrapping_sub(1)) {
+                        if *id == "toggle-overlay" {
+                            // Delegate foreground activation rights from Core to shadowless-app.
+                            AllowSetForegroundWindow(ASFW_ANY);
+                        }
                         activate(id);
                     }
                 }

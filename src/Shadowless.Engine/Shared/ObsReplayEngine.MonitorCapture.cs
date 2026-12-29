@@ -9,7 +9,7 @@ internal sealed class MonitorSourceReadiness(Func<long> tick, Action<int> delay,
         "capture-source-lost: stage=source-ready Display Capture stopped providing a video surface.";
     private long? _missingSince;
 
-    internal bool Wait(Func<bool> hasSize)
+    internal bool Wait(Func<bool> hasSize, Func<bool>? abortEarly = null)
     {
         long deadline = tick() + timeoutMs;
         while (true)
@@ -17,8 +17,9 @@ internal sealed class MonitorSourceReadiness(Func<long> tick, Action<int> delay,
             long remaining = deadline - tick();
             if (remaining < 0) return false;
             if (hasSize()) return true;
+            if (abortEarly?.Invoke() == true) return false;
             if (remaining == 0) return false;
-            delay((int)Math.Min(100, remaining));
+            delay((int)Math.Min(20, remaining));
         }
     }
 
@@ -87,10 +88,12 @@ public sealed partial class ObsReplayEngine
             AvailableMonitorMethods.Contains("wgc") && monitor.Handle != 0,
             preferWgc: false);
         bool outputStarted = false;
+        bool swappedSource = false;
         long selected = MonitorSourceReadiness.Select(_config.DesktopCaptureMethod, methods, method =>
         {
             string name = MonitorCapturePolicy.Name(method);
             long attemptStarted = Environment.TickCount64;
+            ObsLogBridge.ResetCaptureAttemptErrors();
             _desktopVideoSource = CreateMonitorSourceWithMethod(monitor, method);
             Log.Write($"Display capture initialization: method={name}, " +
                 $"requested={_config.DesktopCaptureMethod}, display={monitor.Index}, created={_desktopVideoSource != 0}.");
@@ -100,25 +103,42 @@ public sealed partial class ObsReplayEngine
                 return false;
             }
             CaptureStage = "configured";
+            long createStarted = Environment.TickCount64;
             if (!outputStarted)
             {
                 CreateSources();
                 CreateEncoders();
                 CreateOutput();
                 outputStarted = true;
+                Log.Write($"Display capture initialization: pipeline_create_ms={Environment.TickCount64 - createStarted}.");
             }
             else
             {
                 _videoSource = _desktopVideoSource;
                 ObsNative.obs_set_output_source(0, _videoSource);
+                swappedSource = true;
             }
 
-            bool ready = _monitorReadiness.Wait(HasMonitorVideoSize);
+            long readyStarted = Environment.TickCount64;
+            bool fastAbort = false;
+            bool ready = _monitorReadiness.Wait(HasMonitorVideoSize, () =>
+            {
+                if (method == MonitorCapturePolicy.Dxgi && ObsLogBridge.SawFatalDxgiError)
+                {
+                    fastAbort = true;
+                    return true;
+                }
+                return false;
+            });
             EnsureMonitorPresent(monitor);
-            if (ready) return true;
+            if (ready)
+            {
+                Log.Write($"Display capture initialization: method={name}, stage=source-ready, source_ready_ms={Environment.TickCount64 - readyStarted}.");
+                return true;
+            }
 
             Log.Write($"Display capture initialization: method={name}, stage=source-ready, " +
-                $"timed out after {Environment.TickCount64 - attemptStarted} ms; releasing source.");
+                $"{(fastAbort ? "fast-failed" : "timed out")} after {Environment.TickCount64 - attemptStarted} ms; releasing source.");
             ObsNative.obs_set_output_source(0, 0);
             ObsNative.obs_source_remove(_desktopVideoSource);
             ObsNative.obs_source_release(_desktopVideoSource);
@@ -132,8 +152,11 @@ public sealed partial class ObsReplayEngine
         Log.Write($"Display capture initialization: method={ActiveMonitorMethod}, stage=ready, capture_ready_ms={CaptureReadyMs}.");
 
         ApplyCaptureOverlays(_config.CaptureOverlaysEnabled, _config.CaptureOverlays);
-        // Drop provisional frames from the readiness probes and any abandoned source.
-        RestartReplayWindow();
+        // Only restart the replay window if a fallback source was swapped in after the output started.
+        if (swappedSource)
+        {
+            RestartReplayWindow();
+        }
         _started = true;
         CaptureStage = "recording";
         Log.Write($"Display capture initialization: method={ActiveMonitorMethod}, stage=recording.");

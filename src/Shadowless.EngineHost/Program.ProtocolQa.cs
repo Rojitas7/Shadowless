@@ -376,14 +376,18 @@ public static partial class Program
         var monitor = new FakeMonitorSource();
         using var monitorEngine = new FakeEngine(new Version(10, 0, 22631), monitor: monitor);
         protocol = new ProtocolSession(monitorEngine);
-        JsonElement explicitFailure = await Ask(new { cmd = "replay-start", id = 1,
+        JsonElement dxgiFallback = await Ask(new { cmd = "replay-start", id = 1,
             settings = new { outputDirectory = directory, desktopCaptureMethod = "dxgi" } });
         replay = (await Ask(new { cmd = "status" })).GetProperty("replay");
-        Check("Explicit zero-size source fails at source-ready without activating replay",
-            Error(explicitFailure, "capture-method-init-failed", 1) &&
-            explicitFailure.GetProperty("stage").GetString() == "source-ready" &&
-            replay.GetProperty("state").GetString() == "stopped" &&
-            replay.GetProperty("capture_stage").GetString() == "failed");
+        Check("DXGI falls back cleanly to delayed WGC when DXGI stays at zero",
+            Event(dxgiFallback, "replay-start", 1) &&
+            dxgiFallback.GetProperty("capture_stage").GetString() == "recording" &&
+            dxgiFallback.GetProperty("capture_ready_ms").GetInt64() == 500 &&
+            replay.GetProperty("state").GetString() == "active");
+        _ = await Ask(new { cmd = "replay-stop", id = 100, generation = dxgiFallback.GetProperty("generation").GetInt64() });
+        monitor = new FakeMonitorSource();
+        using var autoMonitorEngine = new FakeEngine(new Version(10, 0, 22631), monitor: monitor);
+        protocol = new ProtocolSession(autoMonitorEngine);
         started = await Ask(new { cmd = "replay-start", id = 2, settings = new { outputDirectory = directory } });
         replay = (await Ask(new { cmd = "status" })).GetProperty("replay");
         Check("Auto acknowledges recording only after a delayed WGC fallback is ready",

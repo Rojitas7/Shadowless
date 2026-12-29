@@ -550,6 +550,18 @@ impl Core {
             Ok(caps) => report.push(format!("capabilities {caps:?}")),
             Err(error) => report.push(format!("capabilities unavailable: {}", error_kind(&error))),
         }
+        #[cfg(windows)]
+        if let Ok(cap_caps) = self.supervisor.capture_capabilities() {
+            if let Some(w) = cap_caps.windows {
+                if !w.gpus.is_empty() {
+                    let names: Vec<String> = w.gpus.iter().map(|g| format!("{} ({})", g.name, g.kind)).collect();
+                    report.push(format!("gpus [{}]", names.join("; ")));
+                }
+                if let Some(active) = w.active_capture_method {
+                    report.push(format!("active_capture_method={active}"));
+                }
+            }
+        }
         if let Ok(state) = self.supervisor.capture_state() {
             report.push(format!("replay_active={} recording_active={}", state.replay_active, state.recording_active));
         }

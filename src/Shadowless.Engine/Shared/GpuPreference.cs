@@ -160,7 +160,13 @@ internal static class MonitorCapturePolicy
     // A fallback is eligible only if we verified support and monitor compatibility.
     internal static IReadOnlyList<long> Resolve(string requested, bool dxgi, bool wgc, bool preferWgc)
     {
-        if (requested == "dxgi" && dxgi) return [Dxgi];
+        if (requested == "dxgi")
+        {
+            // Prefer DXGI first, falling back seamlessly to WGC on hybrid/cross-adapter GPUs.
+            if (dxgi && wgc) return [Dxgi, Wgc];
+            if (dxgi) return [Dxgi];
+            if (wgc) return [Wgc];
+        }
         if (requested == "wgc" && wgc) return [Wgc];
         if (requested == "auto")
         {
@@ -226,6 +232,14 @@ internal static class ObsCaptureProbe
         ObsNative.obs_enter_graphics();
         try { return monitor != 0 && gs_duplicator_get_monitor_index(monitor) >= 0; }
         finally { ObsNative.obs_leave_graphics(); }
+    }
+
+    internal static bool HasProperty(string sourceId, string propertyName)
+    {
+        nint properties = obs_get_source_properties(sourceId);
+        if (properties == 0) return false;
+        try { return obs_properties_get(properties, propertyName) != 0; }
+        finally { obs_properties_destroy(properties); }
     }
 
     internal static IReadOnlyList<string> ReadMethods()

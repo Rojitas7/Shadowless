@@ -331,7 +331,10 @@ fn run(options: launch::Options) -> Result<(), Box<dyn Error>> {
         }
     }
     #[cfg(windows)]
-    position_windows_overlay(&window);
+    {
+        position_windows_overlay(&window);
+        apply_windows_overlay_style(&window, true);
+    }
     window.run()?;
     Ok(())
 }
@@ -2442,40 +2445,85 @@ fn position_windows_overlay(window: &MainWindow) {
 }
 
 #[cfg(windows)]
-fn apply_windows_overlay_style() {
-    use windows_sys::Win32::UI::WindowsAndMessaging::{
-        FindWindowW, GetWindowLongPtrW, GetWindowThreadProcessId, SetForegroundWindow,
-        SetWindowLongPtrW, SetWindowPos, GWL_EXSTYLE, HWND_TOPMOST, SWP_FRAMECHANGED,
-        SWP_SHOWWINDOW, WS_EX_APPWINDOW, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
-    };
+fn windows_overlay_hwnd(window: &MainWindow) -> windows_sys::Win32::Foundation::HWND {
+    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+    use windows_sys::Win32::UI::WindowsAndMessaging::{FindWindowW, GetWindowThreadProcessId};
+    if let Ok(handle) = window.window().window_handle().window_handle() {
+        if let RawWindowHandle::Win32(win32) = handle.as_raw() {
+            return win32.hwnd.get() as windows_sys::Win32::Foundation::HWND;
+        }
+    }
+    // Fallback only if winit has not yet exposed a handle.
     let title: Vec<u16> = "Shadowless\0".encode_utf16().collect();
-    let (x, y, w, h) = windows_overlay_rect();
     unsafe {
         let hwnd = FindWindowW(std::ptr::null(), title.as_ptr());
-        if hwnd.is_null() {
-            return;
+        if !hwnd.is_null() {
+            let mut pid = 0u32;
+            GetWindowThreadProcessId(hwnd, &mut pid);
+            if pid == std::process::id() {
+                return hwnd;
+            }
         }
-        let mut pid = 0u32;
-        GetWindowThreadProcessId(hwnd, &mut pid);
-        if pid != std::process::id() {
-            return;
+    }
+    std::ptr::null_mut()
+}
+
+#[cfg(windows)]
+fn apply_windows_overlay_style(window: &MainWindow, take_focus: bool) {
+    use windows_sys::Win32::System::Threading::{AttachThreadInput, GetCurrentThreadId};
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::SetFocus;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        BringWindowToTop, GetForegroundWindow, GetWindowLongPtrW, GetWindowThreadProcessId,
+        SetForegroundWindow, SetWindowLongPtrW, SetWindowPos, GWL_EXSTYLE, GWL_STYLE,
+        HWND_TOPMOST, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_SHOWWINDOW, WS_BORDER,
+        WS_CLIPCHILDREN, WS_CLIPSIBLINGS, WS_EX_APPWINDOW, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
+        WS_OVERLAPPEDWINDOW, WS_POPUP,
+    };
+    let (x, y, w, h) = windows_overlay_rect();
+    let hwnd = windows_overlay_hwnd(window);
+    if hwnd.is_null() {
+        return;
+    }
+    unsafe {
+        let style = GetWindowLongPtrW(hwnd, GWL_STYLE);
+        let next_style = (style & !((WS_OVERLAPPEDWINDOW | WS_BORDER) as isize))
+            | ((WS_POPUP | WS_CLIPSIBLINGS | WS_CLIPCHILDREN) as isize);
+        if next_style != style {
+            SetWindowLongPtrW(hwnd, GWL_STYLE, next_style);
         }
         let ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
-        let next = (ex | (WS_EX_TOOLWINDOW | WS_EX_TOPMOST) as isize) & !(WS_EX_APPWINDOW as isize);
-        if next != ex {
-            SetWindowLongPtrW(hwnd, GWL_EXSTYLE, next);
+        let next_ex =
+            (ex | (WS_EX_TOOLWINDOW | WS_EX_TOPMOST) as isize) & !(WS_EX_APPWINDOW as isize);
+        if next_ex != ex {
+            SetWindowLongPtrW(hwnd, GWL_EXSTYLE, next_ex);
         }
-        // Always re-assert TOPMOST + exact rcMonitor geometry above Shell_TrayWnd on every open.
-        SetWindowPos(
-            hwnd,
-            HWND_TOPMOST,
-            x,
-            y,
-            w as i32,
-            h as i32,
-            SWP_FRAMECHANGED | SWP_SHOWWINDOW,
-        );
-        let _ = SetForegroundWindow(hwnd);
+        let mut flags = SWP_FRAMECHANGED | SWP_SHOWWINDOW;
+        if !take_focus {
+            flags |= SWP_NOACTIVATE;
+        }
+        SetWindowPos(hwnd, HWND_TOPMOST, x, y, w as i32, h as i32, flags);
+        if take_focus {
+            let _ = BringWindowToTop(hwnd);
+            let _ = SetForegroundWindow(hwnd);
+            let fg = GetForegroundWindow();
+            if fg != hwnd {
+                let fg_tid = if fg.is_null() {
+                    0
+                } else {
+                    GetWindowThreadProcessId(fg, std::ptr::null_mut())
+                };
+                let cur_tid = GetCurrentThreadId();
+                let attached = fg_tid != 0
+                    && fg_tid != cur_tid
+                    && AttachThreadInput(fg_tid, cur_tid, 1) != 0;
+                let _ = BringWindowToTop(hwnd);
+                let _ = SetForegroundWindow(hwnd);
+                let _ = SetFocus(hwnd);
+                if attached {
+                    let _ = AttachThreadInput(fg_tid, cur_tid, 0);
+                }
+            }
+        }
     }
 }
 
@@ -2500,14 +2548,14 @@ fn capture_windows_foreground() {
 
 #[cfg(windows)]
 fn restore_windows_foreground() {
-    use windows_sys::Win32::UI::WindowsAndMessaging::{IsWindow, SetForegroundWindow};
+    use windows_sys::Win32::UI::WindowsAndMessaging::{IsWindow, IsWindowVisible, SetForegroundWindow};
     let raw = PREV_FOREGROUND.with(|p| p.replace(0));
     if raw == 0 {
         return;
     }
     let hwnd = raw as windows_sys::Win32::Foundation::HWND;
     unsafe {
-        if IsWindow(hwnd) != 0 {
+        if IsWindow(hwnd) != 0 && IsWindowVisible(hwnd) != 0 {
             let _ = SetForegroundWindow(hwnd);
         }
     }
@@ -2523,8 +2571,9 @@ pub(crate) fn hide_windows_for_dialog(w: &MainWindow) {
 #[cfg(windows)]
 pub(crate) fn restore_windows_after_dialog(w: &MainWindow) {
     position_windows_overlay(w);
+    apply_windows_overlay_style(w, true);
     let _ = w.show();
-    apply_windows_overlay_style();
+    apply_windows_overlay_style(w, true);
     let input = AUDIO.with(|a| a.borrow().input.clone());
     mic_meter::set_overlay_visible(w, true, &input);
 }
@@ -2569,12 +2618,13 @@ fn apply_overlay_visibility(window: &MainWindow, on: bool) {
         {
             capture_windows_foreground();
             position_windows_overlay(window);
+            apply_windows_overlay_style(window, true);
         }
         let _ = window.show();
         let input = AUDIO.with(|a| a.borrow().input.clone());
         mic_meter::set_overlay_visible(window, true, &input);
         #[cfg(windows)]
-        apply_windows_overlay_style();
+        apply_windows_overlay_style(window, true);
         match AFTER_SHOW.with(std::cell::Cell::take) {
             Some(AfterShow::Settings) => { leave_guarded(window, Nav::Settings, "editor-settings"); }
             Some(AfterShow::Quit) => quit_stage(window),

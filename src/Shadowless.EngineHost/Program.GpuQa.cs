@@ -57,11 +57,12 @@ public static partial class Program
             MonitorCapturePolicy.Resolve("auto", false, true, false).SequenceEqual(new[] { 2L }));
         Check("Auto uses DXGI if WGC is unavailable",
             MonitorCapturePolicy.Resolve("auto", true, false, true).SequenceEqual(new[] { 1L }));
-        Check("Explicit methods do not include a fallback",
-            MonitorCapturePolicy.Resolve("dxgi", true, true, true).SequenceEqual(new[] { 1L }) &&
+        Check("DXGI prefers DXGI and falls back to WGC when available",
+            MonitorCapturePolicy.Resolve("dxgi", true, true, true).SequenceEqual(new[] { 1L, 2L }) &&
+            MonitorCapturePolicy.Resolve("dxgi", false, true, true).SequenceEqual(new[] { 2L }));
+        Check("Explicit WGC does not include a fallback",
             MonitorCapturePolicy.Resolve("wgc", true, true, false).SequenceEqual(new[] { 2L }));
-        Check("Explicit incompatible methods are rejected",
-            HasError("capture-method-unavailable", () => MonitorCapturePolicy.Resolve("dxgi", false, true, true)) &&
+        Check("Explicit incompatible WGC is rejected",
             HasError("capture-method-unavailable", () => MonitorCapturePolicy.Resolve("wgc", true, false, false)));
 
         long now = 0;

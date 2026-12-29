@@ -48,9 +48,17 @@ pub struct ToolPaths {
 
 impl Default for ToolPaths {
     fn default() -> Self {
+        let bundled = |name: &str| {
+            let file = format!("{name}{}", std::env::consts::EXE_SUFFIX);
+            std::env::current_exe()
+                .ok()
+                .and_then(|exe| exe.parent().map(|dir| dir.join(&file)))
+                .filter(|path| path.is_file())
+                .unwrap_or_else(|| file.into())
+        };
         Self {
-            ffmpeg: format!("ffmpeg{}", std::env::consts::EXE_SUFFIX).into(),
-            ffprobe: format!("ffprobe{}", std::env::consts::EXE_SUFFIX).into(),
+            ffmpeg: bundled("ffmpeg"),
+            ffprobe: bundled("ffprobe"),
         }
     }
 }

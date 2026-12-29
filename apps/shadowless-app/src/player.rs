@@ -31,7 +31,24 @@ thread_local! {
 }
 thread_local! { static GPA: std::cell::Cell<Option<*const dyn Fn(&CStr) -> *const c_void>> = const { std::cell::Cell::new(None) }; }
 unsafe extern "C" fn get_proc(_: *mut c_void, name: *const c_char) -> *mut c_void {
-    GPA.with(|g| g.get().map(|f| (*f)(CStr::from_ptr(name)) as *mut c_void).unwrap_or(std::ptr::null_mut()))
+    let p = GPA.with(|g| g.get().map(|f| (*f)(CStr::from_ptr(name)) as *mut c_void).unwrap_or(std::ptr::null_mut()));
+    #[cfg(windows)]
+    {
+        // WGL returns NULL or small sentinel integers (0, 1, 2, 3, -1) for OpenGL 1.1 core functions on some Win10 drivers.
+        let addr = p as usize;
+        if addr <= 3 || addr == usize::MAX {
+            use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
+            let opengl: Vec<u16> = "opengl32.dll\0".encode_utf16().collect();
+            let module = GetModuleHandleW(opengl.as_ptr());
+            if !module.is_null() {
+                if let Some(func) = GetProcAddress(module, name as *const u8) {
+                    return func as *mut c_void;
+                }
+            }
+            return std::ptr::null_mut();
+        }
+    }
+    p
 }
 unsafe extern "C" fn on_update(ctx: *mut c_void) {   // called by mpv from any thread
     let weak = &*(ctx as *const slint::Weak<crate::MainWindow>);
@@ -241,10 +258,17 @@ pub(crate) enum ClipPath { Ok(PathBuf), Missing(PathBuf), Invalid }
 /// `root` is the EFFECTIVE library folder (Core's, after any Settings change), never the launch option and never a display path.
 /// `name` is the library name: `clip.mp4` or `Game/clip.mp4` (one game-folder level; no hidden, empty or parent components).
 pub(crate) fn resolve_clip(root: &Path, name: &str) -> ClipPath {
-    if name.contains('\\') || name.split('/').count() > 2 || name.split('/').any(|c| c.is_empty() || c.starts_with('.')) { return ClipPath::Invalid; }
+    #[cfg(windows)]
+    let normalized = name.replace('\\', "/");
+    #[cfg(not(windows))]
+    let normalized = {
+        if name.contains('\\') { return ClipPath::Invalid; }
+        name.to_owned()
+    };
+    if normalized.split('/').count() > 2 || normalized.split('/').any(|c| c.is_empty() || c.starts_with('.')) { return ClipPath::Invalid; }
     // a display abbreviation ("~/Videos") is not a filesystem path: libmpv would look for a folder literally named "~"
     if root.starts_with("~") { return ClipPath::Invalid; }
-    let file = root.join(name);
+    let file = root.join(&normalized);
     if file.is_file() { ClipPath::Ok(file) } else { ClipPath::Missing(file) }
 }
 fn cstr(s: &str) -> CString { CString::new(s).unwrap() }
@@ -521,7 +545,8 @@ impl Mpv {
         { let mut c = self.props.borrow_mut(); let paused = c.paused; *c = Props { paused, ..Props::default() }; }   // nothing of the previous clip may be shown or read
         self.opened = std::time::Instant::now(); self.awaiting_start.set(true);   // property events of the previous clip still in the queue are ignored until START_FILE
         // a clip that needed the software retry must not make every later clip software-decoded
-        self.retried_sw.set(false); self.set_str("hwdec", &std::env::var("SHADOWLESS_HWDEC").unwrap_or("auto-safe".into()));
+        let default_hwdec = if cfg!(windows) { "auto-copy" } else { "auto-safe" };
+        self.retried_sw.set(false); self.set_str("hwdec", &std::env::var("SHADOWLESS_HWDEC").unwrap_or(default_hwdec.into()));
         eprintln!("player: load {}", base(file));
         self.opening_pause = self.player_page.then_some(resume.is_some());
         self.pause(self.player_page || resume.is_some());
@@ -1121,7 +1146,28 @@ unsafe fn apply_shared_route(m: &mut Mpv, ui: Option<&MainWindow>) {
 pub fn available() -> Result<(), String> {
     #[cfg(windows)]
     {
-        use windows_sys::Win32::System::LibraryLoader::{LoadLibraryExW, LOAD_LIBRARY_SEARCH_DEFAULT_DIRS};
+        use windows_sys::Win32::System::LibraryLoader::{
+            LoadLibraryExW, LOAD_LIBRARY_SEARCH_DEFAULT_DIRS, LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR,
+        };
+        // Prefer libmpv-2.dll bundled next to the executable so PATH conflicts cannot break playback.
+        if let Ok(exe) = std::env::current_exe() {
+            if let Some(dir) = exe.parent() {
+                let bundled = dir.join("libmpv-2.dll");
+                if bundled.is_file() {
+                    let wide: Vec<u16> = bundled.to_string_lossy().encode_utf16().chain([0]).collect();
+                    let module = unsafe {
+                        LoadLibraryExW(
+                            wide.as_ptr(),
+                            std::ptr::null_mut(),
+                            LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_DEFAULT_DIRS,
+                        )
+                    };
+                    if !module.is_null() {
+                        return Ok(());
+                    }
+                }
+            }
+        }
         let name: Vec<u16> = "libmpv-2.dll\0".encode_utf16().collect();
         // SAFETY: a NUL-terminated wide string; the module stays loaded for the delay-load helper to reuse.
         let module = unsafe { LoadLibraryExW(name.as_ptr(), std::ptr::null_mut(), LOAD_LIBRARY_SEARCH_DEFAULT_DIRS) };
@@ -1143,7 +1189,8 @@ pub fn attach(ui: &MainWindow, clips_dir: Option<PathBuf>, core: Option<PathBuf>
             set("msg-level", "all=v");
             set("log-file", &path);
         }
-        set("hwdec", &std::env::var("SHADOWLESS_HWDEC").unwrap_or("auto-safe".into()));
+        let default_hwdec = if cfg!(windows) { "auto-copy" } else { "auto-safe" };
+        set("hwdec", &std::env::var("SHADOWLESS_HWDEC").unwrap_or(default_hwdec.into()));
         set("ao", &std::env::var("SHADOWLESS_AO").unwrap_or(if cfg!(windows) { "wasapi,null" } else { "pipewire,null" }.into()));
     }) }));
     let weak_ptr = Box::into_raw(Box::new(ui.as_weak())) as *mut c_void;

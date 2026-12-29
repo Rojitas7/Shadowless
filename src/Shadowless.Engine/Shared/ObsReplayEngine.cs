@@ -681,7 +681,9 @@ public sealed partial class ObsReplayEngine : IDisposable
 
         try
         {
+            long initStarted = Environment.TickCount64;
             InitializeObs();
+            Log.Write($"OBS initialize_ms={Environment.TickCount64 - initStarted}.");
             if (UsesMonitorReadiness)
                 CaptureStage = "initialised";
             Capabilities = DetectCapabilities();
@@ -1449,10 +1451,14 @@ public sealed partial class ObsReplayEngine : IDisposable
         {
             ObsNative.obs_data_set_int(settings, "method", method);
             ObsNative.obs_data_set_string(settings, "monitor_id", monitor.DeviceId);
+            ObsNative.obs_data_set_int(settings, "monitor", monitor.Index);
             ObsNative.obs_data_set_bool(settings, "capture_cursor", true);
             // Shadowless currently records SDR (NV12/Rec. 709). Request an SDR
             // capture surface so HDR desktops remain visible in SDR output.
             ObsNative.obs_data_set_bool(settings, "force_sdr", true);
+            // Explicitly disable the WGC yellow border when Windows granted Borderless access.
+            if (method == MonitorCaptureMethodWgc && ObsCaptureProbe.HasProperty("monitor_capture", "capture_border"))
+                ObsNative.obs_data_set_bool(settings, "capture_border", false);
             return ObsNative.obs_source_create(
                 ObsCaptureProbe.SourceId, "Shadowless Display Capture", settings, 0);
         }
