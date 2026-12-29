@@ -79,7 +79,7 @@
 2. Launch: `./Shadowless-0.1.0-linux-x86_64.AppImage`
 3. Press `Alt+Z` to open the overlay, enable Instant Replay, and save clips.
 
-Want to build from source or contribute? See [CONTRIBUTING.md](CONTRIBUTING.md) and the project guides in [docs/](docs/).
+Want to build from source or contribute? See [CONTRIBUTING.md](.github/CONTRIBUTING.md) and the project guides in [docs/](docs/).
 
 ---
 
@@ -96,4 +96,4 @@ Want to build from source or contribute? See [CONTRIBUTING.md](CONTRIBUTING.md) 
 ## License & Notices
 
 Shadowless is open-source software licensed under [GNU GPL-2.0-or-later](LICENSE).  
-See [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) for upstream attributions and bundled component licenses, [PRIVACY.md](PRIVACY.md) for privacy details, and [SECURITY.md](SECURITY.md) to report vulnerabilities.
+See [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) for upstream attributions and bundled component licenses, [PRIVACY.md](docs/PRIVACY.md) for privacy details, and [SECURITY.md](.github/SECURITY.md) to report vulnerabilities.
